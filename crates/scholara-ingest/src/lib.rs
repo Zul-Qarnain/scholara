@@ -1,7 +1,9 @@
 //! Zotero interchange import + metadata ingest (Spec 01 §import, Spec 05).
 //!
-//! v0 seam: `ZoteroImporter` trait + `ImportReport`. Translators (Spec 05
-//! Tier-2 `rquickjs`, Tier-1 resolvers) plug in behind this boundary.
+//! v0 seam: `ZoteroImporter` trait + `ImportReport`. Tier-1 resolvers live in
+//! [`resolvers`]; Tier-2 `rquickjs` translators plug in behind this boundary.
+
+pub mod resolvers;
 
 use scholara_models::Item;
 use serde::{Deserialize, Serialize};
@@ -14,6 +16,9 @@ pub enum IngestError {
     /// Database failure.
     #[error("db: {0}")]
     Db(#[from] scholara_db::DbError),
+    /// HTTP failure (resolvers).
+    #[error("http: {0}")]
+    Http(#[from] reqwest::Error),
     /// IO failure (fixture files, storage dir).
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
