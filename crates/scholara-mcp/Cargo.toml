@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 scholara-core = { path = "../scholara-core" }
+scholara-bib = { path = "../scholara-bib" }
 scholara-models = { path = "../scholara-models" }
 rmcp = { workspace = true, features = ["server", "transport-io"] }
 tokio = { workspace = true }

@@ -105,6 +105,22 @@ impl ScholaraMcp {
             Err(e) => Err(McpError::internal_error(e.to_string(), None)),
         }
     }
+
+    fn export_bibliography(&self, args: ExportArgs) -> Result<CallToolResult, McpError> {
+        let mut items = Vec::with_capacity(args.ids.len());
+        for id in &args.ids {
+            match self.engine.get_item(id) {
+                Ok(Some(item)) => items.push(item),
+                Ok(None) => {
+                    return Err(McpError::invalid_params(format!("unknown item {id}"), None));
+                }
+                Err(e) => return Err(McpError::internal_error(e.to_string(), None)),
+            }
+        }
+        let bib = scholara_bib::export_biblatex(&items)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Ok(text(json!({"biblatex": bib})))
+    }
 }
 
 fn internal(msg: impl Into<std::borrow::Cow<'static, str>>) -> McpError {
@@ -150,6 +166,11 @@ struct AddArgs {
 struct GraphArgs {
     id: String,
     depth: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+struct ExportArgs {
+    ids: Vec<String>,
 }
 
 fn tool_def<T: schemars::JsonSchema>(name: &'static str, description: &'static str) -> Tool {
@@ -203,10 +224,7 @@ impl ServerHandler for ScholaraMcp {
                     "Retrieve RAG chunks for a paper (v0: unimplemented)",
                 ),
                 tool_def::<Value>("create_annotation", "Annotate an item (v0: unimplemented)"),
-                tool_def::<Value>(
-                    "export_bibliography",
-                    "Export bibliography (v0: unimplemented)",
-                ),
+                tool_def::<ExportArgs>("export_bibliography", "Export items as BibLaTeX"),
                 tool_def::<Value>("compare_papers", "Compare two papers (v0: unimplemented)"),
             ],
             ..Default::default()
@@ -229,9 +247,7 @@ impl ServerHandler for ScholaraMcp {
             "create_annotation" => Err(internal(
                 "unimplemented in v0: annotation store (spec 01 follow-up)",
             )),
-            "export_bibliography" => Err(internal(
-                "unimplemented in v0: hayagriva export lands with scholara-bib",
-            )),
+            "export_bibliography" => self.export_bibliography(parse(request.arguments)?),
             "compare_papers" => Err(internal(
                 "unimplemented in v0: int8 embeddings land with scholara-ai (spec 02)",
             )),

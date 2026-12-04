@@ -135,5 +135,20 @@ async fn stdio_initialize_list_call() {
     let found_v: serde_json::Value = serde_json::from_str(found_text).unwrap();
     assert_eq!(found_v["items"].as_array().unwrap().len(), 1);
 
+    let added_id = added_v["id"].as_str().unwrap();
+    let exported = p
+        .request(
+            6,
+            "tools/call",
+            serde_json::json!({"name": "export_bibliography", "arguments": {"ids": [added_id]}}),
+        )
+        .await;
+    let exported_text = exported["result"]["content"][0]["text"].as_str().unwrap();
+    let exported_v: serde_json::Value = serde_json::from_str(exported_text).unwrap();
+    assert!(
+        exported_v["biblatex"].as_str().unwrap().contains("Socket"),
+        "got: {exported_text}"
+    );
+
     p.child.kill().await.ok();
 }
