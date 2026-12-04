@@ -1,0 +1,5 @@
+/target/
+**/target/
+.env
+*.log
+.devcontainer/*.log

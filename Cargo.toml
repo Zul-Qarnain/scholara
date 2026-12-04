@@ -1,0 +1,83 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/scholara-models",
+    "crates/scholara-db",
+    "crates/scholara-pdf",
+    "crates/scholara-bib",
+    "crates/scholara-ingest",
+    "crates/scholara-ai",
+    "crates/scholara-sync",
+    "crates/scholara-core",
+    "crates/scholara-ipc",
+    "crates/scholara-mcp",
+    "crates/scholara-connector",
+    "crates/scholara-cli",
+    "crates/scholara-ui",
+]
+default-members = [
+    "crates/scholara-models",
+    "crates/scholara-db",
+    "crates/scholara-pdf",
+    "crates/scholara-bib",
+    "crates/scholara-ingest",
+    "crates/scholara-ai",
+    "crates/scholara-sync",
+    "crates/scholara-core",
+    "crates/scholara-ipc",
+    "crates/scholara-mcp",
+    "crates/scholara-connector",
+    "crates/scholara-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/YOUR_HANDLE/scholara"
+
+[workspace.dependencies]
+# Core & Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+ulid = { version = "1", features = ["serde"] }
+blake3 = "1"
+lru = "0.12"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+mimalloc = "0.1"
+
+# Async & Networking
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+interprocess = { version = "2", features = ["tokio"] }
+
+# Storage, Citations & PDF
+rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite"] }
+sqlite-vec = "0.1"
+hayagriva = "0.9"
+biblatex = "0.10"
+pdfium-render = "0.8"
+
+# MCP & CLI
+rmcp = "0.1"
+clap = { version = "4", features = ["derive"] }
+
+# Ingest & Sync
+rquickjs = { version = "0.9", features = ["bindgen"] }
+scraper = "0.22"
+object_store = "0.11"
+zstd = "0.13"
+
+# Desktop UI (ONLY used by crates/scholara-ui — pin exact versions when initializing M3)
+gpui-component = "0.9"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s" # Optimize for small binary & low instruction-cache footprint

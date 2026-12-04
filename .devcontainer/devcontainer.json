@@ -1,0 +1,30 @@
+{
+  "name": "Scholara (Rust 2-core)",
+  "image": "mcr.microsoft.com/devcontainers/rust:1-bookworm",
+  "hostRequirements": {
+    "cpus": 2,
+    "memory": "8gb",
+    "storage": "32gb"
+  },
+  "shutdownAction": "stopContainer",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml",
+        "skellock.just"
+      ],
+      "settings": {
+        "rust-analyzer.check.command": "clippy",
+        "rust-analyzer.cargo.buildScripts.enable": true
+      }
+    }
+  },
+  "remoteEnv": {
+    "CARGO_TERM_COLOR": "always",
+    "CARGO_INCREMENTAL": "1",
+    "CARGO_NET_RETRY": "10"
+  },
+  "postCreateCommand": "rustup component add clippy rustfmt && cargo fetch",
+  "postStartCommand": "cargo --version && rustc --version && just --version || echo 'just not installed: cargo install just --locked'"
+}
