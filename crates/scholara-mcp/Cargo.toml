@@ -5,3 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+scholara-core = { path = "../scholara-core" }
+scholara-models = { path = "../scholara-models" }
+rmcp = { workspace = true, features = ["server", "transport-io"] }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+schemars = { workspace = true }
+thiserror = { workspace = true }
+
+[[bin]]
+name = "scholara-mcp"
+path = "src/main.rs"

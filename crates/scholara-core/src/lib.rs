@@ -116,6 +116,11 @@ impl AppEngine {
             .list_items_keyset(cursor, limit, filter)?)
     }
 
+    /// Full item by id, or `None`.
+    pub fn get_item(&self, id: &str) -> Result<Option<Item>, CoreError> {
+        Ok(self.db.lock().expect("db mutex poisoned").get_item(id)?)
+    }
+
     /// BLAKE3-hash a file on the bounded heavy pool (max 2 concurrent).
     /// Streaming: constant memory regardless of file size.
     pub async fn hash_file_heavy(&self, path: PathBuf) -> Result<String, CoreError> {

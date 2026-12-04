@@ -8,7 +8,7 @@
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use scholara_models::{Collection, Item, ItemFilter, ItemSummary, OpLogEntry, Page};
+use scholara_models::{Collection, Creator, Item, ItemFilter, ItemSummary, OpLogEntry, Page};
 use std::path::Path;
 use std::sync::Mutex;
 use thiserror::Error;
@@ -645,6 +645,78 @@ impl LibraryDb {
             None
         };
         Ok(Page { items, next_cursor })
+    }
+
+    /// Full item by id, or `None`. Reconstructs creators (position order),
+    /// tags, and collections. Returns soft-deleted rows too (caller filters).
+    pub fn get_item(&self, id: &str) -> Result<Option<Item>, DbError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, item_type, title, date, year, doi, url, deleted, created_at, updated_at FROM items WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<i32>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, bool>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, i64>(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, type_str, title, date, year, doi, url, deleted, created_at, updated_at)) =
+            row
+        else {
+            return Ok(None);
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.given_name, c.family_name, ic.role FROM item_creators ic
+             JOIN creators c ON c.id = ic.creator_id WHERE ic.item_id = ?1 ORDER BY ic.position",
+        )?;
+        let creators = stmt
+            .query_map(params![id], |r| {
+                Ok(Creator {
+                    id: r.get(0)?,
+                    given_name: r.get(1)?,
+                    family_name: r.get(2)?,
+                    role: r.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT tag FROM item_tags WHERE item_id = ?1 ORDER BY tag")?;
+        let tags = stmt
+            .query_map(params![id], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT collection_id FROM item_collections WHERE item_id = ?1 ORDER BY collection_id",
+        )?;
+        let collections = stmt
+            .query_map(params![id], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(Some(Item {
+            id,
+            item_type: type_str.parse().expect("ItemType parse is infallible"),
+            title,
+            date,
+            year,
+            doi,
+            url,
+            creators,
+            tags,
+            collections,
+            created_at,
+            updated_at,
+            deleted,
+        }))
     }
 
     /// Count of `op_log` rows — used by sync + tests.

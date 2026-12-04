@@ -1,0 +1,139 @@
+//! Spec 03 AT2: stdio `initialize` → `tools/list` → `tools/call` round-trip
+//! against the real `scholara-mcp` binary. Newline-delimited JSON-RPC.
+
+use std::process::Stdio;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+struct Proc {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Proc {
+    async fn spawn() -> Self {
+        let db = std::env::temp_dir().join(format!("scholara-mcp-stdio-{}.sqlite", ulid_id()));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_scholara-mcp"))
+            .arg("--db")
+            .arg(&db)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn scholara-mcp");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        }
+    }
+
+    async fn send(&mut self, v: serde_json::Value) {
+        let mut s = serde_json::to_string(&v).unwrap();
+        s.push('\n');
+        self.stdin.write_all(s.as_bytes()).await.unwrap();
+    }
+
+    async fn recv(&mut self) -> serde_json::Value {
+        let mut line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.stdout.read_line(&mut line),
+        )
+        .await
+        .expect("response timeout")
+        .expect("read line");
+        serde_json::from_str(line.trim()).expect("valid json response")
+    }
+
+    async fn request(
+        &mut self,
+        id: i64,
+        method: &str,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
+        self.send(
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        )
+        .await;
+        self.recv().await
+    }
+}
+
+fn ulid_id() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("{ms:013}-000000-mcptest")
+}
+
+#[tokio::test]
+async fn stdio_initialize_list_call() {
+    let mut p = Proc::spawn().await;
+
+    let init = p
+        .request(
+            1,
+            "initialize",
+            serde_json::json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "gate", "version": "0.0.0"},
+            }),
+        )
+        .await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "scholara-mcp");
+
+    p.send(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        .await;
+
+    let list = p.request(2, "tools/list", serde_json::json!({})).await;
+    let tools = list["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 8);
+    assert!(tools.iter().any(|t| t["name"] == "search_library"));
+
+    let empty = p
+        .request(
+            3,
+            "tools/call",
+            serde_json::json!({"name": "search_library", "arguments": {}}),
+        )
+        .await;
+    let text = empty["result"]["content"][0]["text"].as_str().unwrap();
+    let v: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(v["items"].as_array().unwrap().len(), 0);
+
+    let added = p
+        .request(
+            4,
+            "tools/call",
+            serde_json::json!({"name": "add_paper", "arguments": {"title": "Socket Paper"}}),
+        )
+        .await;
+    let added_text = added["result"]["content"][0]["text"].as_str().unwrap();
+    let added_v: serde_json::Value = serde_json::from_str(added_text).unwrap();
+    assert!(
+        added_v["deep_link"]
+            .as_str()
+            .unwrap()
+            .starts_with("scholara://item/")
+    );
+
+    let found = p
+        .request(
+            5,
+            "tools/call",
+            serde_json::json!({"name": "search_library", "arguments": {"query": "socket"}}),
+        )
+        .await;
+    let found_text = found["result"]["content"][0]["text"].as_str().unwrap();
+    let found_v: serde_json::Value = serde_json::from_str(found_text).unwrap();
+    assert_eq!(found_v["items"].as_array().unwrap().len(), 1);
+
+    p.child.kill().await.ok();
+}

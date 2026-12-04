@@ -8,4 +8,17 @@ license.workspace = true
 name = "scholara"
 path = "src/main.rs"
 
+[[bin]]
+name = "scholara-d"
+path = "src/bin/scholara-d.rs"
+
 [dependencies]
+scholara-core = { path = "../scholara-core" }
+scholara-models = { path = "../scholara-models" }
+scholara-ipc = { path = "../scholara-ipc" }
+clap = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+ulid = { workspace = true }
+mimalloc = { workspace = true }
+thiserror = { workspace = true }
