@@ -195,7 +195,8 @@ pub struct Collection {
 
 /// Append-only Hybrid Logical Clock log entry (spec 01 §sync).
 /// Same-transaction write with the row mutation; replayed LWW by
-/// `scholara-sync` for deterministic convergence.
+/// `scholara-sync` for deterministic convergence. `ts` is the physical-ms
+/// component of `hlc` (index-friendly copy for range pulls).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpLogEntry {
     /// HLC string `millis-counter-node`, lexicographically sortable.
@@ -205,11 +206,14 @@ pub struct OpLogEntry {
     pub entity: String,
     /// Entity ULID.
     pub entity_id: String,
-    /// JSON operation payload.
+    /// JSON operation payload (full row snapshot for upserts).
     pub op: serde_json::Value,
+    /// Physical millis from `hlc`; mirrors the `op_log.ts` column.
+    pub ts: i64,
 }
 
 /// Lightweight broadcast event from `scholara-d` over `scholara-ipc`.
+/// Defined here so db/core/ipc share one envelope (revisit if framing diverges).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainEvent {
     /// e.g. "item.upserted", "item.deleted".
