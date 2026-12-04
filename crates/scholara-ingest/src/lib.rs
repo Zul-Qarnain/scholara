@@ -4,6 +4,7 @@
 //! [`resolvers`]; Tier-2 `rquickjs` translators plug in behind this boundary.
 
 pub mod resolvers;
+pub mod translators;
 pub mod zotero;
 
 use scholara_models::Item;
