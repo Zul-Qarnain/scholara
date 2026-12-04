@@ -7,6 +7,12 @@
     "storage": "32gb"
   },
   "shutdownAction": "stopContainer",
+  "features": {
+    "ghcr.io/devcontainers/features/sshd:1": {
+      "version": "latest"
+    },
+    "ghcr.io/devcontainers/features/github-cli:1": {}
+  },
   "customizations": {
     "vscode": {
       "extensions": [
