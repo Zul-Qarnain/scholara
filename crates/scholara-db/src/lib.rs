@@ -420,8 +420,13 @@ impl LibraryDb {
     }
 
     /// Content-addressed blob ingest: streams `src` through BLAKE3, stores at
-    /// `storage_root/ab/cd/<hash>.pdf`, dedups on hash. Returns hex digest.
-    pub fn ingest_blob(&mut self, src: &Path, storage_root: &Path) -> Result<String, DbError> {
+    /// `storage_root/ab/cd/<hash>.pdf`, dedups on hash. Returns the hex digest
+    /// and whether the blob was newly stored (`false` = dedup hit).
+    pub fn ingest_blob(
+        &mut self,
+        src: &Path,
+        storage_root: &Path,
+    ) -> Result<(String, bool), DbError> {
         let mut f = std::fs::File::open(src)?;
         let mut hasher = blake3::Hasher::new();
         hasher.update_reader(&mut f)?;
@@ -443,8 +448,19 @@ impl LibraryDb {
                 "INSERT INTO blobs (hash, size, mime, created_at) VALUES (?1,?2,'application/pdf',?3)",
                 params![hash, size, now_ms()],
             )?;
+            Ok((hash, true))
+        } else {
+            Ok((hash, false))
         }
-        Ok(hash)
+    }
+
+    /// Link an ingested blob hash to an item (idempotent).
+    pub fn link_blob(&mut self, item_id: &str, hash: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO item_blobs (item_id, hash) VALUES (?1,?2) ON CONFLICT DO NOTHING",
+            params![item_id, hash],
+        )?;
+        Ok(())
     }
 
     /// Row writer shared by `insert_item`/`insert_items_batch`: full item
