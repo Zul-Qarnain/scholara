@@ -719,6 +719,159 @@ impl LibraryDb {
         }))
     }
 
+    /// op_log range pull for sync: `hlc > since`, `ORDER BY hlc ASC`, bounded.
+    pub fn read_ops(&self, since: Option<&str>, limit: usize) -> Result<Vec<OpLogEntry>, DbError> {
+        let limit = limit.clamp(1, 5000) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT hlc, node_id, entity, entity_id, op, ts FROM op_log
+             WHERE (?1 IS NULL OR hlc > ?1) ORDER BY hlc ASC LIMIT ?2",
+        )?;
+        let raw = stmt
+            .query_map(params![since, limit], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        raw.into_iter()
+            .map(|(hlc, node_id, entity, entity_id, op, ts)| {
+                Ok(OpLogEntry {
+                    hlc,
+                    node_id,
+                    entity,
+                    entity_id,
+                    op: serde_json::from_str(&op)?,
+                    ts,
+                })
+            })
+            .collect()
+    }
+
+    /// Apply one remote op with last-writer-wins: applies only if `entry.hlc`
+    /// beats the row's last-writer hlc. Records the op under its ORIGINAL hlc
+    /// (PK dedups replays). Returns true when applied. Unknown entities are
+    /// skipped (forward compatibility). Callers must push in hlc order —
+    /// use [`Self::read_ops`].
+    pub fn replay_op(&mut self, entry: &OpLogEntry) -> Result<bool, DbError> {
+        match entry.entity.as_str() {
+            "items" => {
+                if entry.op.get("op").and_then(serde_json::Value::as_str) == Some("delete") {
+                    return self.replay_delete(&entry.entity_id, entry);
+                }
+                let item: Item =
+                    serde_json::from_value(entry.op.clone()).map_err(DbError::OpEncode)?;
+                let cur: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT hlc FROM items WHERE id = ?1",
+                        params![item.id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if cur.as_deref().is_some_and(|h| entry.hlc.as_str() <= h) {
+                    return Ok(false);
+                }
+                let op_json = serde_json::to_string(&entry.op)?;
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                Self::insert_item_rows(&tx, &entry.node_id, &entry.hlc, entry.ts, &op_json, &item)?;
+                tx.execute(
+                    "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts) VALUES (?1,?2,'items',?3,?4,?5)
+                     ON CONFLICT(hlc) DO NOTHING",
+                    params![entry.hlc, entry.node_id, entry.entity_id, op_json, entry.ts],
+                )?;
+                tx.commit()?;
+                self.observe_hlc(&entry.hlc);
+                Ok(true)
+            }
+            "collections" => {
+                let col: Collection =
+                    serde_json::from_value(entry.op.clone()).map_err(DbError::OpEncode)?;
+                let cur: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT hlc FROM collections WHERE id = ?1",
+                        params![col.id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if cur.as_deref().is_some_and(|h| entry.hlc.as_str() <= h) {
+                    return Ok(false);
+                }
+                let op_json = serde_json::to_string(&entry.op)?;
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "INSERT INTO collections (id, name, parent_id, created_at, updated_at, hlc) VALUES (?1,?2,?3,?4,?5,?6)
+                     ON CONFLICT(id) DO UPDATE SET name=excluded.name, parent_id=excluded.parent_id, updated_at=excluded.updated_at, hlc=excluded.hlc",
+                    params![col.id, col.name, col.parent_id, entry.ts, entry.ts, entry.hlc],
+                )?;
+                tx.execute(
+                    "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts) VALUES (?1,?2,'collections',?3,?4,?5)
+                     ON CONFLICT(hlc) DO NOTHING",
+                    params![entry.hlc, entry.node_id, entry.entity_id, op_json, entry.ts],
+                )?;
+                tx.commit()?;
+                self.observe_hlc(&entry.hlc);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Tombstone replay for deletes (shared by [`Self::replay_op`]).
+    fn replay_delete(&mut self, id: &str, entry: &OpLogEntry) -> Result<bool, DbError> {
+        let cur: Option<String> = self
+            .conn
+            .query_row("SELECT hlc FROM items WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if cur.as_deref().is_some_and(|h| entry.hlc.as_str() <= h) {
+            return Ok(false);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let touched = tx.execute(
+            "UPDATE items SET deleted = 1, hlc = ?1 WHERE id = ?2",
+            params![entry.hlc, id],
+        )?;
+        if touched > 0 {
+            tx.execute("DELETE FROM item_tags WHERE item_id = ?1", params![id])?;
+            tx.execute("DELETE FROM item_creators WHERE item_id = ?1", params![id])?;
+            tx.execute(
+                "DELETE FROM item_collections WHERE item_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "INSERT INTO items_fts(items_fts, rowid) VALUES ('delete', (SELECT rowid FROM items WHERE id = ?1))",
+                params![id],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts) VALUES (?1,?2,'items',?3,?4,?5)
+             ON CONFLICT(hlc) DO NOTHING",
+            params![
+                entry.hlc,
+                entry.node_id,
+                entry.entity_id,
+                serde_json::to_string(&entry.op)?,
+                entry.ts
+            ],
+        )?;
+        tx.commit()?;
+        self.observe_hlc(&entry.hlc);
+        Ok(true)
+    }
+
     /// Count of `op_log` rows — used by sync + tests.
     pub fn op_log_len(&self) -> Result<i64, DbError> {
         Ok(self
