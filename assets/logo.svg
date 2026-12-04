@@ -1,5 +1,21 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <rect x="8" y="8" width="240" height="240" rx="48" fill="#1f2937"/>
-  <!-- TEMPORARY placeholder: replaced by the official logo (transparent PNG/SVG) on release. -->
-  <text x="128" y="168" font-family="sans-serif" font-size="120" font-weight="bold" fill="#f9fafb" text-anchor="middle">S</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Scholara logo — S made from an open book">
+  <!-- Scholara logo — clean vector version
+       Transparent background: no <rect> background is drawn.
+       Mark: #F9FAFB off-white, for dark backgrounds / README header.
+       Dark variant: same file with fill/stroke changed to #1F2937.
+       Simplified from the AI raster for legibility at 16px favicon size. -->
+  <g fill="none" stroke="#F9FAFB" stroke-linecap="round">
+    <!-- S, drawn as one open-book stroke -->
+    <path d="M 368 148 C 312 104, 196 104, 172 164 C 148 224, 224 248, 256 272 C 288 296, 364 320, 340 380 C 316 440, 200 440, 144 396" stroke-width="64"/>
+    <!-- Page fan, top-left -->
+    <path d="M 196 168 C 168 148, 146 122, 136 92" stroke-width="12" opacity="0.85"/>
+    <path d="M 212 196 C 178 182, 148 158, 130 126" stroke-width="12" opacity="0.85"/>
+    <path d="M 232 224 C 194 216, 160 196, 138 164" stroke-width="12" opacity="0.85"/>
+    <!-- Page fan, bottom-right -->
+    <path d="M 316 344 C 344 364, 366 390, 376 420" stroke-width="12" opacity="0.85"/>
+    <path d="M 300 316 C 334 330, 364 354, 382 386" stroke-width="12" opacity="0.85"/>
+    <path d="M 280 288 C 318 296, 352 316, 374 348" stroke-width="12" opacity="0.85"/>
+    <!-- Book spine -->
+    <path d="M 256 236 L 256 288" stroke-width="10" opacity="0.9"/>
+  </g>
 </svg>
