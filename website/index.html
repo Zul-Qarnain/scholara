@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Scholara — ultra-lightweight local-first reference manager</title>
+<meta name="description" content="Scholara: open-source, local-first Zotero alternative in Rust. Headless daemon today, native GPU desktop tomorrow." />
+<style>
+  :root { --bg:#1f2937; --bg2:#111827; --card:#283344; --fg:#f9fafb; --mut:#9ca3af; --acc:#7dd3fc; --line:#374151; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  a { color:var(--acc); }
+  header.nav { display:flex; align-items:center; gap:.75rem; padding:1rem 1.5rem; background:var(--bg2); border-bottom:1px solid var(--line); position:sticky; top:0; }
+  header.nav img { height:36px; }
+  header.nav strong { font-size:1.15rem; letter-spacing:.02em; }
+  header.nav .ver { color:var(--mut); font-size:.85rem; border:1px solid var(--line); border-radius:999px; padding:.1rem .6rem; }
+  header.nav nav { margin-left:auto; display:flex; gap:1rem; font-size:.95rem; }
+  .wrap { max-width:960px; margin:0 auto; padding:0 1.5rem; }
+  .hero { text-align:center; padding:4rem 1.5rem 3rem; }
+  .hero img.logo { width:180px; max-width:60vw; }
+  .hero h1 { font-size:2.6rem; margin:1rem 0 .25rem; }
+  .hero p.tag { color:var(--mut); font-size:1.15rem; margin:0 0 1.5rem; }
+  .badges { display:flex; gap:.5rem; justify-content:center; flex-wrap:wrap; }
+  .badges span { border:1px solid var(--line); background:var(--bg2); border-radius:999px; padding:.25rem .8rem; font-size:.85rem; }
+  .badges .warn { border-color:#b45309; color:#fcd34d; }
+  .cta { margin-top:2rem; display:flex; gap:1rem; justify-content:center; flex-wrap:wrap; }
+  .cta a { background:var(--acc); color:#082f49; font-weight:700; text-decoration:none; padding:.7rem 1.4rem; border-radius:.6rem; }
+  .cta a.ghost { background:transparent; color:var(--fg); border:1px solid var(--line); }
+  section { padding:2.5rem 0; border-top:1px solid var(--line); }
+  h2 { font-size:1.6rem; margin:0 0 1rem; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:1rem; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:.75rem; padding:1rem 1.1rem; }
+  .card h3 { margin:.2rem 0 .4rem; font-size:1.05rem; }
+  .card p { margin:.2rem 0; color:var(--mut); font-size:.93rem; }
+  .pill { display:inline-block; font-size:.75rem; border-radius:999px; padding:.05rem .55rem; margin-bottom:.3rem; }
+  .ok { background:#064e3b; color:#6ee7b7; } .part { background:#78350f; color:#fcd34d; } .todo { background:#374151; color:#d1d5db; }
+  pre { background:var(--bg2); border:1px solid var(--line); border-radius:.75rem; padding:1rem 1.2rem; overflow-x:auto; font-size:.87rem; }
+  code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  figure { margin:1rem 0; }
+  figure img { width:100%; border-radius:.75rem; border:1px solid var(--line); }
+  figcaption { color:var(--mut); font-size:.88rem; margin-top:.4rem; }
+  footer { text-align:center; color:var(--mut); font-size:.85rem; padding:2rem 1rem 3rem; border-top:1px solid var(--line); }
+  @media (max-width:640px){ .hero h1{font-size:2rem;} header.nav nav{display:none;} }
+</style>
+</head>
+<body>
+<header class="nav">
+  <img src="../assets/scholara-logo-transparent.png" alt="Scholara logo" />
+  <strong>Scholara</strong><span class="ver">v0.1.0-alpha.1</span>
+  <nav><a href="#features">Features</a><a href="#demo">Demo</a><a href="#ui">UI concept</a><a href="#install">Install</a><a href="#roadmap">Roadmap</a></nav>
+</header>
+
+<div class="hero wrap">
+  <img class="logo" src="../assets/scholara-logo-transparent.png" alt="Scholara logo — S formed by an open book" />
+  <h1>Scholara</h1>
+  <p class="tag">Ultra-lightweight, local-first, open-source reference manager in Rust.<br />Headless daemon today, native GPU desktop tomorrow.</p>
+  <div class="badges">
+    <span class="warn">ALPHA — headless core works, desktop UI in progress</span>
+    <span>Apache-2.0</span><span>Linux · Windows · macOS</span><span>Rust</span>
+  </div>
+  <div class="cta">
+    <a href="#install">Get started</a>
+    <a class="ghost" href="https://github.com/Zul-Qarnain/scholara">GitHub</a>
+  </div>
+</div>
+
+<div class="wrap">
+<section id="features">
+  <h2>What works today</h2>
+  <div class="grid">
+    <div class="card"><span class="pill ok">working</span><h3>Library database</h3><p>SQLite + WAL + FTS5, keyset pagination, 8&nbsp;MB cache cap, mmap reads.</p></div>
+    <div class="card"><span class="pill ok">working</span><h3>HLC sync</h3><p>Deterministic last-writer-wins replay with tombstones and batch pull/push.</p></div>
+    <div class="card"><span class="pill ok">working</span><h3>CLI + daemon</h3><p><code>scholara</code> and <code>scholara-d</code> — add, list, delete, serve.</p></div>
+    <div class="card"><span class="pill ok">working</span><h3>MCP server</h3><p>8 tools over stdio for Claude Code &amp; Desktop. 5 live, 3 explicit v0 stubs.</p></div>
+    <div class="card"><span class="pill ok">working</span><h3>Metadata + BibTeX</h3><p>CrossRef, arXiv, OpenAlex resolvers and BibLaTeX export.</p></div>
+    <div class="card"><span class="pill todo">stub</span><h3>Desktop UI</h3><p>GPUI 3-pane reader is the Spec&nbsp;04 target — see mockup below.</p></div>
+  </div>
+</section>
+
+<section id="demo">
+  <h2>Live demo (real CLI output)</h2>
+<pre><code>$ scholara --db library.sqlite add "Deep Learning" --kind preprint --year 2016
+{"deep_link":"scholara://item/01M90…","hlc":"1796395…","id":"01M90…"}
+
+$ scholara --db library.sqlite list --query deep
+{
+  "items": [{ "id": "01M90…", "title": "Deep Learning",
+              "year": 2016, "creators": "" }],
+  "next_cursor": null
+}</code></pre>
+  <p>Ask your assistant, with the MCP server connected: <em>"search my library for quantum papers and export them as BibLaTeX"</em>.</p>
+</section>
+
+<section id="ui">
+  <h2>Desktop UI — design concept</h2>
+  <figure>
+    <img src="../docs/app-ui-mockup.png" alt="Scholara desktop UI concept: sidebar, paper list, details pane" />
+    <figcaption><strong>Concept, not a screenshot</strong> — the Spec&nbsp;04 target layout (Library sidebar / paper list / Details with abstract, citation, Export BibLaTeX). Mockup flaws: wrong version number, citation typo, clipped citation block.</figcaption>
+  </figure>
+</section>
+
+<section id="install">
+  <h2>Install</h2>
+<pre><code>git clone https://github.com/Zul-Qarnain/scholara.git
+cd scholara
+cargo build --release -p scholara-cli -p scholara-mcp
+# Binaries: target/release/scholara{,-d,-mcp}</code></pre>
+  <p>Prebuilt bundles (Linux x86_64, Windows x86_64, macOS ARM64) publish automatically with every <code>v*</code> tag — see GitHub Releases. No Python package: Scholara is pure Rust by design.</p>
+</section>
+
+<section id="roadmap">
+  <h2>Roadmap</h2>
+  <div class="grid">
+    <div class="card"><span class="pill part">next</span><h3>Browser connector</h3><p>One-click save (extension + Word add-in bridge).</p></div>
+    <div class="card"><span class="pill todo">planned</span><h3>PDF + RAG</h3><p>pdfium text+bbox, int8 vector search, 32&nbsp;MB tile cache.</p></div>
+    <div class="card"><span class="pill todo">planned</span><h3>GPUI desktop</h3><p>Native 3-pane reader from the mockup above.</p></div>
+  </div>
+</section>
+</div>
+
+<footer>
+  Scholara · Apache-2.0 · clean-room implementation (no Zotero/Rotero code) · v0.1.0-alpha.1
+</footer>
+</body>
+</html>

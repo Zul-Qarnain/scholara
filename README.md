@@ -1,7 +1,10 @@
 # Scholara
 
 <p align="center">
-  <img src="assets/logo.svg" alt="Scholara logo" width="128" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/scholara-logo-transparent.png" />
+    <img src="assets/logo.svg" alt="Scholara logo" width="128" />
+  </picture>
 </p>
 
 <p align="center">
@@ -144,10 +147,19 @@ just verify-headless   # fmt --check + clippy -D warnings + tests
 
 ## Screenshots
 
-No GUI exists yet, so there are no screenshots to show. The CLI session
-above is the honest demo of this alpha. Desktop screenshots will appear
-here with the Spec 04 implementation; the logo above is a temporary
-placeholder until the official artwork lands in `assets/logo.svg`.
+No GUI exists yet, so there are no real screenshots. Below is the **UI
+concept** for the future GPUI desktop (Spec 04) — a design target, not a
+screenshot. It correctly shows the planned 3-pane layout (Library sidebar /
+paper list / Details with abstract, citation, Export BibLaTeX, notes,
+attachments), but it carries mockup flaws: a wrong version number, a typo
+in the citation ("Adapttion"), and a clipped citation block. Do not treat
+it as the current app.
+
+![Scholara desktop UI concept (Spec 04 target)](docs/app-ui-mockup.png)
+
+The working alpha is the CLI — see the session transcript under
+[Usage](#usage). The `assets/logo.svg` placeholder (light-mode fallback
+in the header) is replaced by the official artwork.
 
 ---
 
