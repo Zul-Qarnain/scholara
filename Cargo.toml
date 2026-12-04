@@ -51,6 +51,7 @@ mimalloc = "0.1"
 
 # Async & Networking
 tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 axum = "0.8"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
