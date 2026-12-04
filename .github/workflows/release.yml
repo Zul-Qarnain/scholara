@@ -1,0 +1,96 @@
+name: release
+
+# Cut a release: git tag v0.1.0-alpha.1 && git push origin v0.1.0-alpha.1
+# Tags containing alpha/beta/rc publish as GitHub pre-releases.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - name: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p scholara-cli -p scholara-mcp --target ${{ matrix.target }}
+
+      - name: Stage package (unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist/scholara-${{ github.ref_name }}-${{ matrix.name }}
+          cp target/${{ matrix.target }}/release/scholara \
+             target/${{ matrix.target }}/release/scholara-d \
+             target/${{ matrix.target }}/release/scholara-mcp \
+             dist/scholara-${{ github.ref_name }}-${{ matrix.name }}/
+          cp README.md LICENSE NOTICE CHANGELOG.md \
+             dist/scholara-${{ github.ref_name }}-${{ matrix.name }}/
+          tar -czf scholara-${{ github.ref_name }}-${{ matrix.name }}.tar.gz -C dist \
+             scholara-${{ github.ref_name }}-${{ matrix.name }}
+
+      - name: Stage package (windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $d = "dist/scholara-${{ github.ref_name }}-${{ matrix.name }}"
+          New-Item -ItemType Directory -Force -Path $d | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/scholara.exe", `
+                    "target/${{ matrix.target }}/release/scholara-d.exe", `
+                    "target/${{ matrix.target }}/release/scholara-mcp.exe" -Destination $d
+          Copy-Item README.md, LICENSE, NOTICE, CHANGELOG.md -Destination $d
+          Compress-Archive -Path "$d/*" `
+            -DestinationPath "scholara-${{ github.ref_name }}-${{ matrix.name }}.zip"
+
+      - name: Upload artifact bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.name }}
+          path: scholara-${{ github.ref_name }}-${{ matrix.name }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  publish:
+    name: publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
+          merge-multiple: true
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: scholara-*
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') || contains(github.ref, 'rc') }}
+          body: |
+            > Alpha software: the headless core works; desktop UI, PDF/RAG,
+            > and three MCP tools are still stubs. See CHANGELOG.md
+            > "Known limitations" before adopting.

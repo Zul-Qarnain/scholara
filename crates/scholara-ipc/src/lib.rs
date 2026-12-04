@@ -1,4 +1,7 @@
-//! Length-prefixed JSON-RPC 2.0 over a Unix socket (+ `DomainEvent` pushes).
+//! Length-prefixed JSON-RPC 2.0 over a local socket (+ `DomainEvent` pushes).
+//!
+//! Cross-platform transport via `interprocess`: Unix domain socket on Unix,
+//! named pipe on Windows (Spec 03).
 //!
 //! Frame: `u32` little-endian length + UTF-8 JSON (cap 64 MiB). Methods:
 //! `library.list`, `library.upsert`, `library.delete`,
@@ -6,6 +9,12 @@
 //! server streams `{"jsonrpc":"2.0","method":"event","params":{...}}`
 //! until disconnect). `Client` is reused by `scholara-cli` and tests.
 
+use interprocess::local_socket::{
+    GenericFilePath, ListenerOptions, Name, ToFsName,
+    tokio::{Stream, prelude::*},
+};
+#[cfg(not(unix))]
+use interprocess::local_socket::{GenericNamespaced, ToNsName};
 use scholara_core::AppEngine;
 use scholara_models::{Collection, DomainEvent, Item, ItemFilter};
 use serde::{Deserialize, Serialize};
@@ -14,7 +23,6 @@ use std::path::Path;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
 
 /// Max frame body: 64 MiB.
 const MAX_FRAME: u32 = 64 * 1024 * 1024;
@@ -91,15 +99,15 @@ async fn read_frame(r: &mut (impl AsyncReadExt + Unpin)) -> Result<Vec<u8>, IpcE
 
 /// Persistent client: reused for request/response + event streams.
 pub struct Client {
-    reader: tokio::io::ReadHalf<UnixStream>,
-    writer: tokio::io::WriteHalf<UnixStream>,
+    reader: tokio::io::ReadHalf<Stream>,
+    writer: tokio::io::WriteHalf<Stream>,
     next_id: i64,
 }
 
 impl Client {
-    /// Connect to a serving socket.
+    /// Connect to a serving socket (named pipe on Windows).
     pub async fn connect(sock: &Path) -> Result<Self, IpcError> {
-        let stream = UnixStream::connect(sock).await?;
+        let stream = Stream::connect(endpoint_name(sock)?).await?;
         let (reader, writer) = tokio::io::split(stream);
         Ok(Self {
             reader,
@@ -162,7 +170,7 @@ fn bad_params(id: &Value, what: &str) -> Vec<u8> {
     err(id, -32602, format!("invalid params: {what}"))
 }
 
-async fn handle_conn(stream: UnixStream, engine: Arc<AppEngine>) -> Result<(), IpcError> {
+async fn handle_conn(stream: Stream, engine: Arc<AppEngine>) -> Result<(), IpcError> {
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut subscribed: Option<tokio::sync::broadcast::Receiver<DomainEvent>> = None;
     loop {
@@ -247,12 +255,32 @@ async fn handle_conn(stream: UnixStream, engine: Arc<AppEngine>) -> Result<(), I
     }
 }
 
-/// Serve forever on `sock` (removes a stale socket file first).
+/// Platform endpoint for a socket path: filesystem socket on Unix, named
+/// pipe derived from the file stem on Windows.
+fn endpoint_name(sock: &Path) -> std::io::Result<Name<'_>> {
+    #[cfg(unix)]
+    {
+        sock.to_fs_name::<GenericFilePath>()
+    }
+    #[cfg(not(unix))]
+    {
+        let stem = sock
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("scholara");
+        stem.to_ns_name::<GenericNamespaced>()
+    }
+}
+
+/// Serve forever on `sock` (named pipe on Windows).
+/// Removes a stale socket file first (Unix only — no-op elsewhere).
 pub async fn serve(sock: &Path, engine: Arc<AppEngine>) -> Result<(), IpcError> {
     let _ = std::fs::remove_file(sock);
-    let listener = UnixListener::bind(sock)?;
+    let listener = ListenerOptions::new()
+        .name(endpoint_name(sock)?)
+        .create_tokio()?;
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = listener.accept().await?;
         let engine = engine.clone();
         tokio::spawn(async move {
             if let Err(e) = handle_conn(stream, engine).await {

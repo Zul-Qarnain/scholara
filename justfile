@@ -16,6 +16,10 @@ verify-all:
 build-headless:
     cargo build --release -p scholara-cli
 
+# Release-profile check for shippable binaries (scholara, scholara-d, scholara-mcp)
+release-check:
+    cargo build --release -p scholara-cli -p scholara-mcp
+
 # Build native GPUI desktop app
 build-desktop:
     cargo build --release -p scholara-ui
