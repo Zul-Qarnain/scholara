@@ -7,4 +7,5 @@ license.workspace = true
 [dependencies]
 scholara-db = { path = "../scholara-db" }
 scholara-models = { path = "../scholara-models" }
+serde_json = { workspace = true }
 thiserror = { workspace = true }

@@ -6,6 +6,7 @@
 
 use scholara_db::{DbError, LibraryDb};
 use scholara_models::OpLogEntry;
+use std::path::Path;
 use thiserror::Error;
 
 /// Sync errors.
@@ -14,6 +15,12 @@ pub enum SyncError {
     /// Database failure.
     #[error("db: {0}")]
     Db(#[from] DbError),
+    /// Transport IO failure.
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    /// Malformed op file.
+    #[error("bad op file {path}: {msg}")]
+    BadFile { path: String, msg: String },
 }
 
 /// Outcome of one [`push_ops`] batch.
@@ -48,6 +55,51 @@ pub fn push_ops(db: &mut LibraryDb, ops: &[OpLogEntry]) -> Result<SyncReport, Sy
         report.last_hlc = Some(op.hlc.clone());
     }
     Ok(report)
+}
+
+/// Export ops after `since` to a JSONL file (one [`OpLogEntry`] per line).
+/// Returns the number of ops written. S3/R2/WebDAV transports move this
+/// same file format; only the fetch/store differs.
+pub fn export_ops(
+    db: &LibraryDb,
+    path: &Path,
+    since: Option<&str>,
+    limit: usize,
+) -> Result<usize, SyncError> {
+    let ops = pull_ops(db, since, limit)?;
+    let mut out = String::new();
+    for op in &ops {
+        out.push_str(&serde_json::to_string(op).map_err(|e| SyncError::BadFile {
+            path: "<encode>".into(),
+            msg: e.to_string(),
+        })?);
+        out.push('\n');
+    }
+    std::fs::write(path, out)?;
+    Ok(ops.len())
+}
+
+/// Import a JSONL op file through LWW replay. Unknown entities and older
+/// duplicates are skipped and counted, never failed.
+pub fn import_ops(db: &mut LibraryDb, path: &Path) -> Result<SyncReport, SyncError> {
+    let text = std::fs::read_to_string(path)?;
+    let mut ops = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_str(line) {
+            Ok(op) => ops.push(op),
+            Err(e) => {
+                return Err(SyncError::BadFile {
+                    path: path.display().to_string(),
+                    msg: format!("line {}: {e}", n + 1),
+                });
+            }
+        }
+    }
+    push_ops(db, &ops)
 }
 
 #[cfg(test)]
@@ -123,6 +175,35 @@ mod tests {
         let r3 = push_ops(&mut a.db, &ops_b).unwrap();
         assert_eq!(r3.applied, 0);
         assert!(r3.skipped > 0);
+    }
+
+    /// Folder transport: export A to a file, import it into B, converge.
+    #[test]
+    fn folder_transport_round_trip() {
+        let dir = std::env::temp_dir().join(format!("scholara-sync-file-{}", ulid_id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut a = Node::new("fa");
+        let mut b = Node::new("fb");
+        a.put("01ARZ3NDEKTSV4RRFFQ69G5FAA", "Filed Paper");
+        let file = dir.join("ops.jsonl");
+
+        assert_eq!(export_ops(&a.db, &file, None, 1000).unwrap(), 1);
+        let r = import_ops(&mut b.db, &file).unwrap();
+        assert_eq!(r.applied, 1);
+        assert!(r.last_hlc.is_some());
+
+        // Importing twice is a pure no-op.
+        let r2 = import_ops(&mut b.db, &file).unwrap();
+        assert_eq!(r2.applied, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ulid_id() -> String {
+        let n = N.fetch_add(1, Ordering::SeqCst);
+        format!("syncfile-{n}")
     }
 
     /// Deletes converge: a tombstone beats an older upsert on the peer.
