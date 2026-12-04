@@ -5,3 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ulid = { workspace = true }
+scholara-models = { path = "../scholara-models" }
+rusqlite = { workspace = true }
+thiserror = { workspace = true }
+serde_json = { workspace = true }

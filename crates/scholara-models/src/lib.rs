@@ -1,1 +1,261 @@
-//! scholara-models stub — see docs/specs/.
+//! Core domain types for Scholara — items, collections, tags, creators,
+//! keyset pages, filters, HLC op-log entries and domain events.
+//!
+//! Rules: all IDs are ULIDs (time-sortable, good for keyset pagination).
+//! `ItemSummary` is the lightweight list-view row — never ship full
+//! `Item` lists to the UI; always page with [`Page`] + cursor.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Validation / conversion errors for model types.
+#[derive(Debug, Error)]
+pub enum ModelError {
+    /// Required field missing or empty (e.g. blank title).
+    #[error("invalid item: {0}")]
+    InvalidItem(String),
+    /// Cursor string is not a valid ULID.
+    #[error("invalid cursor: {0}")]
+    InvalidCursor(String),
+}
+
+/// Zotero-compatible item types (subset; extend per spec 05 as needed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemType {
+    Book,
+    BookSection,
+    JournalArticle,
+    ConferencePaper,
+    Thesis,
+    Report,
+    WebPage,
+    Preprint,
+    Attachment,
+    Note,
+    /// Forward-compatible catch-all, e.g. `Other("manuscript")`.
+    Other(String),
+}
+
+impl ItemType {
+    /// Stable string stored in SQLite (`item_type` column).
+    #[must_use]
+    pub fn as_str(&self) -> String {
+        match self {
+            Self::Book => "book".into(),
+            Self::BookSection => "book_section".into(),
+            Self::JournalArticle => "journal_article".into(),
+            Self::ConferencePaper => "conference_paper".into(),
+            Self::Thesis => "thesis".into(),
+            Self::Report => "report".into(),
+            Self::WebPage => "web_page".into(),
+            Self::Preprint => "preprint".into(),
+            Self::Attachment => "attachment".into(),
+            Self::Note => "note".into(),
+            Self::Other(s) => format!("other:{s}"),
+        }
+    }
+}
+
+impl std::str::FromStr for ItemType {
+    type Err = std::convert::Infallible;
+
+    /// Parse back from the SQLite `item_type` column. Infallible by design:
+    /// unknown strings become `Other`, so stored data always round-trips.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s {
+            "book" => Self::Book,
+            "book_section" => Self::BookSection,
+            "journal_article" => Self::JournalArticle,
+            "conference_paper" => Self::ConferencePaper,
+            "thesis" => Self::Thesis,
+            "report" => Self::Report,
+            "web_page" => Self::WebPage,
+            "preprint" => Self::Preprint,
+            "attachment" => Self::Attachment,
+            "note" => Self::Note,
+            _ => Self::Other(s.strip_prefix("other:").unwrap_or(s).to_owned()),
+        })
+    }
+}
+
+/// A person attached to an item (author, editor, translator…).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Creator {
+    /// ULID string.
+    pub id: String,
+    pub given_name: String,
+    pub family_name: String,
+    /// e.g. "author", "editor".
+    pub role: String,
+}
+
+impl Creator {
+    /// Display form: "Family, Given".
+    #[must_use]
+    pub fn display(&self) -> String {
+        format!("{}, {}", self.family_name, self.given_name)
+    }
+}
+
+/// Full item record — detail view only, never used for lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Item {
+    /// ULID string (primary key, time-sortable).
+    pub id: String,
+    pub item_type: ItemType,
+    pub title: String,
+    /// Free-form date string ("2024", "2024-03-15"…).
+    pub date: Option<String>,
+    /// Numeric year for sorting/filtering.
+    pub year: Option<i32>,
+    pub doi: Option<String>,
+    pub url: Option<String>,
+    pub creators: Vec<Creator>,
+    pub tags: Vec<String>,
+    /// Collection ULIDs this item belongs to.
+    pub collections: Vec<String>,
+    /// Unix millis.
+    pub created_at: i64,
+    /// Unix millis.
+    pub updated_at: i64,
+    pub deleted: bool,
+}
+
+impl Item {
+    /// Minimal constructor; validates title non-empty.
+    pub fn new(
+        item_type: ItemType,
+        title: impl Into<String>,
+        now_millis: i64,
+    ) -> Result<Self, ModelError> {
+        let title = title.into();
+        if title.trim().is_empty() {
+            return Err(ModelError::InvalidItem("title must not be empty".into()));
+        }
+        let id = ulid::Ulid::new().to_string();
+        Ok(Self {
+            id,
+            item_type,
+            title,
+            date: None,
+            year: None,
+            doi: None,
+            url: None,
+            creators: Vec::new(),
+            tags: Vec::new(),
+            collections: Vec::new(),
+            created_at: now_millis,
+            updated_at: now_millis,
+            deleted: false,
+        })
+    }
+}
+
+/// Lightweight list row — what `list_items_keyset` returns per row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemSummary {
+    pub id: String,
+    pub item_type: ItemType,
+    pub title: String,
+    pub year: Option<i32>,
+    /// Pre-joined creator display names, e.g. "Doe, Jane; Smith, John".
+    pub creators: String,
+}
+
+/// A keyset page: `items.len() <= limit`; `next_cursor` is `None` on last page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<String>,
+}
+
+/// Filters for [`crate`] list queries. All fields optional (AND-combined).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemFilter {
+    /// Substring match on title (case-insensitive).
+    pub query: Option<String>,
+    /// Only items in this collection ULID.
+    pub collection_id: Option<String>,
+    /// Only items carrying this tag.
+    pub tag: Option<String>,
+    /// Only this type.
+    pub item_type: Option<ItemType>,
+    /// Default false — trashed items hidden.
+    pub include_deleted: bool,
+}
+
+/// A user collection (folder). `parent_id` builds the tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Collection {
+    pub id: String,
+    pub name: String,
+    pub parent_id: Option<String>,
+}
+
+/// Append-only Hybrid Logical Clock log entry (spec 01 §sync).
+/// Same-transaction write with the row mutation; replayed LWW by
+/// `scholara-sync` for deterministic convergence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpLogEntry {
+    /// HLC string `millis-counter-node`, lexicographically sortable.
+    pub hlc: String,
+    pub node_id: String,
+    /// Table/entity name, e.g. "items".
+    pub entity: String,
+    /// Entity ULID.
+    pub entity_id: String,
+    /// JSON operation payload.
+    pub op: serde_json::Value,
+}
+
+/// Lightweight broadcast event from `scholara-d` over `scholara-ipc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainEvent {
+    /// e.g. "item.upserted", "item.deleted".
+    pub kind: String,
+    pub entity_id: String,
+    /// HLC of the originating op.
+    pub hlc: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now() -> i64 {
+        1_700_000_000_000
+    }
+
+    #[test]
+    fn item_rejects_blank_title() {
+        assert!(Item::new(ItemType::Book, "   ", now()).is_err());
+    }
+
+    #[test]
+    fn item_type_round_trips() {
+        for t in [
+            ItemType::Book,
+            ItemType::JournalArticle,
+            ItemType::Other("manuscript".into()),
+        ] {
+            assert_eq!(t.as_str().parse(), Ok(t));
+        }
+    }
+
+    #[test]
+    fn page_serde_round_trip() {
+        let p = Page {
+            items: vec![ItemSummary {
+                id: ulid::Ulid::new().to_string(),
+                item_type: ItemType::Preprint,
+                title: "Test".into(),
+                year: Some(2024),
+                creators: "Doe, Jane".into(),
+            }],
+            next_cursor: None,
+        };
+        let s = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<Page<ItemSummary>>(&s).unwrap(), p);
+    }
+}

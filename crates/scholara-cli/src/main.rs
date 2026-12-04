@@ -1,1 +1,3 @@
-fn main() { println!("scholara-cli stub"); }
+fn main() {
+    println!("scholara-cli stub");
+}
