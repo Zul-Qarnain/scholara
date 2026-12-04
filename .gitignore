@@ -2,9 +2,8 @@
 /target/
 **/target/
 **/*.rs.bk
-Cargo.lock
-# (keep Cargo.lock? uncomment next line to track it for binaries)
-# !Cargo.lock
+# NOTE: Cargo.lock IS tracked (required for reproducible --locked CI/release
+# builds of the scholara binaries).
 
 # SQLite / local library data
 *.sqlite
