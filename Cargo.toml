@@ -60,7 +60,7 @@ interprocess = { version = "2", features = ["tokio"] }
 rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite"] }
 sqlite-vec = "0.1"
 hayagriva = "0.9"
-biblatex = "0.10"
+biblatex = "0.11"
 pdfium-render = "0.8"
 
 # MCP & CLI
