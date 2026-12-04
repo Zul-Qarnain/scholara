@@ -1,5 +1,39 @@
+# Rust build output — never push to GitHub
 /target/
 **/target/
+**/*.rs.bk
+Cargo.lock
+# (keep Cargo.lock? uncomment next line to track it for binaries)
+# !Cargo.lock
+
+# SQLite / local library data
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+library.sqlite
+
+# Env & secrets
 .env
+.env.*
+!.env.example
+
+# Logs & bench output
 *.log
+*.profraw
+perf.data*
+
+# Test fixtures / large PDFs (keep specs, ignore local PDFs)
+*.pdf
+!docs/**/*.pdf
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/settings.json
+*.swp
+*~
+
+# Codespace / devcontainer logs
 .devcontainer/*.log
