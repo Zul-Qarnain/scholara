@@ -806,8 +806,7 @@ impl LibraryDb {
             next_idx += 1;
         }
         if let Some(unfiled) = filter.unfiled {
-            let exists =
-                "EXISTS (SELECT 1 FROM item_collections x WHERE x.item_id = i.id)";
+            let exists = "EXISTS (SELECT 1 FROM item_collections x WHERE x.item_id = i.id)";
             if unfiled {
                 conds.push_str(&format!(" AND NOT {exists}"));
             } else {

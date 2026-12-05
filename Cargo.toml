@@ -28,13 +28,13 @@ default-members = [
     "crates/scholara-mcp",
     "crates/scholara-connector",
     "crates/scholara-cli",
+    "crates/scholara-ui",
 ]
 
 [workspace.package]
 version = "0.1.0-alpha.1"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/Zul-Qarnain/scholara"
 
 [workspace.dependencies]
 # Core & Serialization
@@ -44,7 +44,6 @@ thiserror = "2"
 anyhow = "1"
 ulid = { version = "1", features = ["serde"] }
 blake3 = "1"
-lru = "0.12"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 mimalloc = "0.1"
@@ -60,7 +59,6 @@ interprocess = { version = "2", features = ["tokio"] }
 # Storage, Citations & PDF
 rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite"] }
 sqlite-vec = "0.1"
-hayagriva = "0.9"
 biblatex = "0.11"
 pdfium-render = "0.8"
 
@@ -72,15 +70,12 @@ clap = { version = "4", features = ["derive"] }
 # Ingest & Sync
 rquickjs = { version = "0.9", features = ["bindgen"] }
 scraper = "0.22"
-object_store = "0.11"
-zstd = "0.13"
-
 # Desktop UI (ONLY used by crates/scholara-ui — pinned exactly)
 # `gpui-pre` is the crates.io name of Zed's GPUI snapshot that
 # `gpui-component` is compiled against; the two must be the same version or
 # their types will not unify.
-gpui-pre = "=0.3.14"
-gpui-pre-platform = { version = "=0.3.14", features = ["x11", "wayland"] }
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["x11", "wayland"] }
 gpui-component = "=0.11.0"
 
 [profile.release]

@@ -402,6 +402,48 @@ impl PdfTileCache {
             .inner
             .get_or_render(key, expected_len, || render().rgba))
     }
+
+    /// Render a page through the cache, taking the pixel size from the
+    /// rendered page instead of requiring it upfront.
+    ///
+    /// The cached entry starts with an 8-byte header (`width` and `height`,
+    /// little-endian) so a cache hit still knows the pixel size of the tile
+    /// it hands back.
+    pub fn page_tile_rendered_auto(
+        &mut self,
+        item: &str,
+        page: u32,
+        scale_pct: u32,
+        render: impl FnOnce() -> Result<RenderedPage, PdfError>,
+    ) -> Result<RenderedPage, PdfError> {
+        let key = TileKey {
+            item: item.to_owned(),
+            page,
+            scale_pct,
+        };
+        if let Some(cached) = self.inner.get(&key)
+            && let Some(rendered) = framed_to_page(cached)
+        {
+            return Ok(rendered);
+        }
+        let rendered = render()?;
+        let mut framed = Vec::with_capacity(rendered.rgba.len() + 8);
+        framed.extend_from_slice(&rendered.width.to_le_bytes());
+        framed.extend_from_slice(&rendered.height.to_le_bytes());
+        framed.extend_from_slice(&rendered.rgba);
+        self.inner.insert(key.clone(), framed);
+        Ok(rendered)
+    }
+}
+
+/// Rebuild a [`RenderedPage`] from a framed cache entry.
+fn framed_to_page(bytes: &[u8]) -> Option<RenderedPage> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let width = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    let height = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    RenderedPage::new(width, height, bytes[8..].to_vec()).ok()
 }
 
 /// A deterministic in-memory [`PdfBackend`] that never touches PDFium.
