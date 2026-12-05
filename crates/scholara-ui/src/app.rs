@@ -16,19 +16,22 @@
 //! The UI owns no database handle of its own: reads go through
 //! [`LibraryStore`] (read-only) and every mutation is a daemon round trip.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::prelude::*;
 use gpui::{
-    Context, Entity, FontWeight, Render, SharedString, Subscription, Task, Window, div, px,
+    Context, Div, Entity, FontWeight, Render, SharedString, Subscription, Task, Window, div, px,
 };
+use gpui_component::clipboard::Clipboard;
 use gpui_component::input::{Input, InputEvent, InputState};
 
-use scholara_models::{Annotation, Collection, Item, ItemFilter, ItemSummary, Note, SidebarCounts};
+use scholara_models::{
+    Annotation, Collection, Item, ItemFilter, ItemSummary, ItemType, Note, SidebarCounts,
+};
 
 use crate::library::LibraryStore;
 use crate::palette;
-use crate::pdf::PdfPane;
+use crate::pdf::{PdfPane, now_millis, socket_path};
 
 /// Rows fetched per keyset page. The list never loads the whole library.
 const PAGE_SIZE: usize = 50;
@@ -42,6 +45,15 @@ pub enum Scope {
     Favorites,
     /// Items that belong to no collection.
     Unfiled,
+}
+
+/// The dialog that takes over the workspace while it is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Modal {
+    /// Add a paper to the library.
+    AddPaper,
+    /// Show the application settings.
+    Settings,
 }
 
 /// The fonts the shell draws with.
@@ -102,6 +114,21 @@ pub struct ScholaraApp {
     pdf_path: Option<PathBuf>,
     /// What the centre workspace shows.
     workspace: Workspace,
+    /// The dialog that takes over the workspace, if any.
+    modal: Option<Modal>,
+    /// The add-paper form: the title field.
+    add_title: Entity<InputState>,
+    /// The add-paper form: the DOI field.
+    add_doi: Entity<InputState>,
+    /// The add-paper form: the year field.
+    add_year: Entity<InputState>,
+    /// The item type picked in the add-paper form.
+    add_kind: ItemType,
+    /// The last failure of the add-paper form.
+    add_error: Option<String>,
+    /// The in-flight add request. Dropping a `Task` cancels it, so the app
+    /// holds on to it.
+    add_task: Option<Task<()>>,
 }
 
 impl ScholaraApp {
@@ -115,6 +142,11 @@ impl ScholaraApp {
     ) -> Self {
         let search = cx
             .new(|cx| InputState::new(window, cx).placeholder("Search all papers, authors, tags…"));
+        // The add-paper form keeps its own input states so the fields can be
+        // reset when the dialog opens again.
+        let add_title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
+        let add_doi = cx.new(|cx| InputState::new(window, cx).placeholder("DOI (optional)"));
+        let add_year = cx.new(|cx| InputState::new(window, cx).placeholder("Year (optional)"));
 
         let (store, error) = match LibraryStore::open(&db_path) {
             Ok(store) => (Some(store), None),
@@ -145,6 +177,13 @@ impl ScholaraApp {
             pdf: None,
             pdf_path,
             workspace: Workspace::Library,
+            modal: None,
+            add_title,
+            add_doi,
+            add_year,
+            add_kind: ItemType::Preprint,
+            add_error: None,
+            add_task: None,
         };
 
         // Typing in the global search re-filters the library list.
@@ -323,6 +362,21 @@ impl Render for ScholaraApp {
         let entity = cx.entity();
         let search = self.search.clone();
 
+        // A dialog takes over the workspace; the top bar stays, so the app
+        // never loses its frame.
+        let content = match self.modal {
+            Some(Modal::AddPaper) => self.add_paper_modal(entity.clone(), cx),
+            Some(Modal::Settings) => self.settings_modal(entity.clone(), cx),
+            None => div()
+                .flex_1()
+                .flex()
+                .flex_row()
+                .overflow_hidden()
+                .child(self.sidebar(entity.clone(), cx))
+                .child(self.workspace_view(entity.clone(), cx))
+                .child(self.inspector(entity.clone(), cx)),
+        };
+
         div()
             .size_full()
             .bg(palette::app_bg())
@@ -331,16 +385,7 @@ impl Render for ScholaraApp {
             .flex()
             .flex_col()
             .child(self.top_bar(entity.clone(), search, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_row()
-                    .overflow_hidden()
-                    .child(self.sidebar(entity.clone(), cx))
-                    .child(self.workspace_view(entity.clone(), cx))
-                    .child(self.inspector(entity.clone(), cx)),
-            )
+            .child(content)
     }
 }
 
@@ -415,14 +460,39 @@ impl ScholaraApp {
                     .flex_row()
                     .items_center()
                     .gap(px(8.))
-                    .child(
-                        self.action_button("btn-add", "+ Add", entity.clone(), |this, cx| {
-                            this.status_message =
-                                "Add paper — DOI / arXiv / PDF import lands in the next milestone"
-                                    .into();
-                            cx.notify();
-                        }),
-                    )
+                    .child({
+                        // The button owns its own handle so the rest of the
+                        // top bar can keep using the shared one.
+                        let add_entity = entity.clone();
+                        div()
+                            .id("btn-add")
+                            .h(px(32.))
+                            .px(px(12.))
+                            .rounded_md()
+                            .bg(palette::button_bg())
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.))
+                            .text_color(palette::text())
+                            .cursor_pointer()
+                            .child("+ Add")
+                            .on_click(move |_, window, cx| {
+                                add_entity.update(cx, |this, cx| {
+                                    this.add_error = None;
+                                    this.modal = Some(Modal::AddPaper);
+                                    cx.notify();
+                                });
+                                // Every paper starts from an empty form.
+                                add_entity.update(cx, |this, cx| {
+                                    this.add_title
+                                        .update(cx, |state, cx| state.set_value("", window, cx));
+                                    this.add_doi
+                                        .update(cx, |state, cx| state.set_value("", window, cx));
+                                    this.add_year
+                                        .update(cx, |state, cx| state.set_value("", window, cx));
+                                });
+                            })
+                    })
                     .child(
                         self.action_button("btn-sync", "Sync", entity.clone(), |this, cx| {
                             this.status_message = "Sync — no remote configured".into();
@@ -431,6 +501,7 @@ impl ScholaraApp {
                     )
                     .child(
                         div()
+                            .id("btn-settings")
                             .size(px(32.))
                             .rounded_md()
                             .bg(palette::button_bg())
@@ -439,7 +510,14 @@ impl ScholaraApp {
                             .justify_center()
                             .text_color(palette::text_muted())
                             .text_size(px(14.))
-                            .child("⚙"),
+                            .cursor_pointer()
+                            .child("⚙")
+                            .on_click(move |_, _window, cx| {
+                                entity.clone().update(cx, |this, cx| {
+                                    this.modal = Some(Modal::Settings);
+                                    cx.notify();
+                                });
+                            }),
                     ),
             )
             .when(!self.status_message.is_empty(), |this| {
@@ -461,6 +539,297 @@ impl ScholaraApp {
     }
 
     /// A flat, clickable button.
+    /// The "add a paper" dialog.
+    ///
+    /// The form is written through the daemon over IPC: the app itself never
+    /// opens `library.sqlite` for writing (AGENTS.md §3.2).
+    fn add_paper_modal(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> Div {
+        let kinds = [
+            (ItemType::Preprint, "Preprint", "kind-preprint"),
+            (ItemType::JournalArticle, "Journal", "kind-journal"),
+            (ItemType::Book, "Book", "kind-book"),
+        ];
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(palette::app_bg())
+            .p(px(24.))
+            .child(
+                div()
+                    .w(px(560.))
+                    .p(px(20.))
+                    .rounded_lg()
+                    .bg(palette::panel_bg())
+                    .border_1()
+                    .border_color(palette::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Add a paper"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette::text_muted())
+                            .child(
+                                "The daemon owns library.sqlite — this paper is written over IPC.",
+                            ),
+                    )
+                    .child(Input::new(&self.add_title).h(px(34.)))
+                    .child(Input::new(&self.add_doi).h(px(34.)))
+                    .child(Input::new(&self.add_year).h(px(34.)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(palette::text_faint())
+                                    .child("TYPE"),
+                            )
+                            .child({
+                                let mut row = div().flex().flex_row().gap(px(6.));
+                                for (kind, label, id) in kinds.iter() {
+                                    row = row.child(self.kind_button(
+                                        kind.clone(),
+                                        label,
+                                        id,
+                                        entity.clone(),
+                                    ));
+                                }
+                                row
+                            }),
+                    )
+                    .when(self.add_error.is_some(), |this| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .p(px(8.))
+                                .rounded_md()
+                                .bg(palette::code_bg())
+                                .border_1()
+                                .border_color(palette::border())
+                                .text_size(px(11.))
+                                .text_color(palette::text_muted())
+                                .child(self.add_error.clone().unwrap_or_default()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .justify_end()
+                            .child(self.action_button(
+                                "btn-cancel",
+                                "Cancel",
+                                entity.clone(),
+                                |this, cx| {
+                                    this.modal = None;
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.action_button(
+                                "btn-add-confirm",
+                                "Add to library",
+                                entity.clone(),
+                                |this, cx| this.submit_add(cx),
+                            )),
+                    ),
+            )
+    }
+
+    /// A type toggle in the add-paper form.
+    fn kind_button(
+        &self,
+        kind: ItemType,
+        label: &'static str,
+        id: &'static str,
+        entity: Entity<ScholaraApp>,
+    ) -> impl IntoElement {
+        let active = self.add_kind == kind;
+        div()
+            .id(id.to_string())
+            .h(px(26.))
+            .px(px(10.))
+            .rounded_md()
+            .bg(if active {
+                palette::accent()
+            } else {
+                palette::button_bg()
+            })
+            .text_size(px(11.))
+            .text_color(if active {
+                gpui::rgb(0x06121c)
+            } else {
+                palette::text()
+            })
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .child(label)
+            .on_click(move |_, _window, cx| {
+                entity.update(cx, |this, cx| {
+                    this.add_kind = kind.clone();
+                    cx.notify();
+                });
+            })
+    }
+
+    /// The settings dialog.
+    fn settings_modal(&self, entity: Entity<ScholaraApp>, cx: &mut Context<Self>) -> Div {
+        let cache_bytes = self
+            .pdf
+            .as_ref()
+            .map(|pane| pane.read(cx).cache_used_bytes())
+            .unwrap_or(0);
+        let rows: [(&str, String); 4] = [
+            ("Library file", self.db_path.display().to_string()),
+            ("Items loaded", self.items.len().to_string()),
+            ("PDF backend", "PDFium (runtime shared library)".to_string()),
+            (
+                "Page cache",
+                format!("{:.1} MB of 32 MB", cache_bytes as f64 / (1024.0 * 1024.0)),
+            ),
+        ];
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(palette::app_bg())
+            .p(px(24.))
+            .child(
+                div()
+                    .w(px(520.))
+                    .p(px(20.))
+                    .rounded_lg()
+                    .bg(palette::panel_bg())
+                    .border_1()
+                    .border_color(palette::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Settings"),
+                    )
+                    .child({
+                        let mut list = div().flex().flex_col().gap(px(6.));
+                        for (label, value) in rows.iter() {
+                            list = list.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .text_size(px(11.))
+                                    .child(div().text_color(palette::text_faint()).child(*label))
+                                    .child(div().text_color(palette::text()).child(value.clone())),
+                            );
+                        }
+                        list
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .justify_end()
+                            .child(self.action_button(
+                                "btn-clear-cache",
+                                "Clear page cache",
+                                entity.clone(),
+                                |this, cx| {
+                                    if let Some(pane) = &this.pdf {
+                                        pane.update(cx, |pane, cx| pane.clear_cache(cx));
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.action_button(
+                                "btn-close-settings",
+                                "Close",
+                                entity.clone(),
+                                |this, cx| {
+                                    this.modal = None;
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            )
+    }
+
+    /// Send the add-paper form to the daemon.
+    fn submit_add(&mut self, cx: &mut Context<Self>) {
+        let title = self
+            .add_title
+            .read_with(cx, |state, _| state.value().to_string());
+        let doi = self
+            .add_doi
+            .read_with(cx, |state, _| state.value().to_string());
+        let year = self
+            .add_year
+            .read_with(cx, |state, _| state.value().to_string());
+        let title = title.trim().to_string();
+        if title.is_empty() {
+            self.add_error = Some("A title is required.".to_string());
+            cx.notify();
+            return;
+        }
+        let mut item = match Item::new(self.add_kind.clone(), title.clone(), now_millis()) {
+            Ok(item) => item,
+            Err(e) => {
+                self.add_error = Some(e.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let doi = doi.trim();
+        if !doi.is_empty() {
+            item.doi = Some(doi.to_string());
+        }
+        if let Ok(year) = year.trim().parse::<i32>() {
+            item.year = Some(year);
+            item.date = Some(year.to_string());
+        }
+        self.add_error = None;
+        let socket = socket_path();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { upsert_item(&socket, item).await })
+                .await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                Ok(()) => {
+                    this.modal = None;
+                    this.status_message = format!("Added \"{title}\"");
+                    this.reload(cx);
+                }
+                Err(e) => {
+                    this.add_error = Some(e);
+                    cx.notify();
+                }
+            });
+        });
+        self.add_task = Some(task);
+    }
+
     fn action_button(
         &self,
         id: &str,
@@ -1055,19 +1424,13 @@ impl ScholaraApp {
                 .child(citation_text(item)),
         );
 
+        // The copy button puts the BibLaTeX entry on the clipboard.
         body = body.child(
-            div()
-                .w_full()
-                .h(px(28.))
-                .rounded_md()
-                .border_1()
-                .border_color(palette::accent())
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(11.))
-                .text_color(palette::accent())
-                .child("[⌘ Export BibLaTeX]"),
+            div().w_full().flex().justify_center().child(
+                Clipboard::new("export-bibtex")
+                    .label("Export BibLaTeX")
+                    .value(citation_text(item)),
+            ),
         );
 
         body = body.child(
@@ -1115,7 +1478,7 @@ impl ScholaraApp {
             div()
                 .text_size(px(11.))
                 .text_color(palette::text_muted())
-                .child("No attachments yet — + Attach PDF"),
+                .child("No attachments yet"),
         );
 
         body
@@ -1210,4 +1573,25 @@ fn empty_state_text(app: &ScholaraApp) -> String {
         return "No papers match this search.".to_string();
     }
     "This library is empty.".to_string()
+}
+
+/// Send a paper to the daemon over IPC.
+///
+/// The daemon is the only writer of `library.sqlite`, so the desktop app
+/// never opens the database for writing itself.
+async fn upsert_item(socket: &Path, item: Item) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        let mut client = scholara_ipc::Client::connect(socket)
+            .await
+            .map_err(|e| e.to_string())?;
+        client
+            .request("library.upsert", serde_json::json!({ "item": item }))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
 }
