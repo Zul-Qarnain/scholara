@@ -70,7 +70,9 @@ fn main() -> anyhow::Result<()> {
         };
 
         cx.open_window(options, |window, cx| {
-            cx.new(|cx| ScholaraApp::new(db_path.clone(), fonts.clone(), pdf_path.clone(), window, cx))
+            cx.new(|cx| {
+                ScholaraApp::new(db_path.clone(), fonts.clone(), pdf_path.clone(), window, cx)
+            })
         })
         .map_err(|e| anyhow::anyhow!("failed to open the Scholara window: {e}"))
         .expect("the Scholara window could not be opened");

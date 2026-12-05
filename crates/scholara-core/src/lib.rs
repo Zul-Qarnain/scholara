@@ -10,7 +10,9 @@
 //! from async daemons, either call inline (fast) or wrap in `spawn_blocking`.
 
 use scholara_db::{DbError, LibraryDb};
-use scholara_models::{Annotation, Collection, DomainEvent, Item, ItemFilter, ItemSummary, OpLogEntry, Page};
+use scholara_models::{
+    Annotation, Collection, DomainEvent, Item, ItemFilter, ItemSummary, OpLogEntry, Page,
+};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;

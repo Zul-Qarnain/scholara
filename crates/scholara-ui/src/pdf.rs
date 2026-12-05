@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use gpui::prelude::*;
-use gpui::{Context, Entity, FontWeight, Render, Task, Window, div, px};
+use gpui::{Context, Entity, Render, Task, Window, div, px};
 use scholara_models::Annotation;
 use scholara_pdf::{PdfBackend, PdfError, PdfTileCache, RenderedPage};
 
@@ -40,8 +40,14 @@ pub struct PdfPane {
     error: Option<String>,
     /// 32 MB LRU of rendered pages.
     cache: PdfTileCache,
-    /// The in-flight render. Dropping a `Task` cancels it, so we keep it.
+    /// The in-flight open. Dropping a `Task` cancels it, so we keep it.
     task: Option<Task<()>>,
+    /// The in-flight rasterization. It is detached on purpose: a queued
+    /// re-render replaces this handle from inside the running task's own
+    /// callback, and dropping a task cancels it.
+    render_task: Option<Task<()>>,
+    /// Set when a render is requested while one is already in flight.
+    pending_render: bool,
 }
 
 impl PdfPane {
@@ -62,6 +68,8 @@ impl PdfPane {
             error: None,
             cache: PdfTileCache::new(),
             task: None,
+            render_task: None,
+            pending_render: false,
         };
         pane.load(cx);
         pane
@@ -91,6 +99,8 @@ impl PdfPane {
                         this.page_count = pages;
                         this.status = format!("{pages} page(s)");
                         this.error = None;
+                        // The document is open: rasterize the first page.
+                        this.render_page(cx);
                         cx.notify();
                     }
                     Err(e) => {
@@ -106,54 +116,75 @@ impl PdfPane {
 
     /// Rasterize the current page at the current zoom.
     fn render_page(&mut self, cx: &mut Context<Self>) {
-        let Some(mut doc) = self.doc.take() else {
+        let Some(doc) = self.doc.take() else {
+            // A rasterization is already in flight: remember the request so
+            // the newest page and zoom are rendered once it completes.
+            self.pending_render = true;
             return;
         };
         let page = self.page;
         let scale = ZOOM_STEPS[self.zoom];
         let path = self.path.clone();
         let status = self.status.clone();
+        let item = self.path.to_string_lossy().to_string();
+        let scale_pct = (scale * 100.0) as u32;
+        // The 32 MB LRU cache travels with the render: the rasterized page
+        // stays in memory, so coming back to it does not hit PDFium again.
+        let mut cache = std::mem::take(&mut self.cache);
 
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let rendered = match doc.render_page(page, scale) {
-                        Ok(rendered) => rendered,
-                        Err(e) => return Err((doc, e)),
-                    };
-                    let file = match write_page_png(&path, page, scale, &rendered) {
+                    let rendered =
+                        match cache.page_tile_rendered_auto(&item, page, scale_pct, || {
+                            doc.render_page(page, scale)
+                        }) {
+                            Ok(rendered) => rendered,
+                            Err(e) => return Err((doc, cache, e)),
+                        };
+                    let size = (rendered.width, rendered.height);
+                    let file = match write_page_png(&path, page, scale, rendered) {
                         Ok(file) => file,
-                        Err(e) => return Err((doc, e)),
+                        Err(e) => return Err((doc, cache, e)),
                     };
-                    let text = doc
-                        .extract_text(page)
-                        .map(|t| t.text)
-                        .unwrap_or_default();
-                    Ok((doc, file, rendered, text))
+                    let text = doc.extract_text(page).map(|t| t.text).unwrap_or_default();
+                    Ok((doc, cache, file, size, text))
                 })
                 .await;
 
             let _ = this.update(cx, |this: &mut PdfPane, cx| {
                 match result {
-                    Ok((doc, file, rendered, text)) => {
+                    Ok((doc, cache, file, size, text)) => {
                         this.doc = Some(doc);
+                        this.cache = cache;
                         this.image_path = Some(file);
-                        this.image_size = (rendered.width, rendered.height);
+                        this.image_size = size;
                         this.page_text = text;
                         this.error = None;
                         this.status = status;
                         cx.notify();
                     }
-                    Err((doc, e)) => {
+                    Err((doc, cache, e)) => {
                         this.doc = Some(doc);
+                        this.cache = cache;
                         this.error = Some(e.to_string());
                         cx.notify();
                     }
                 }
+                if this.pending_render {
+                    this.pending_render = false;
+                    this.render_page(cx);
+                }
             });
         });
-        self.task = Some(task);
+        // Detach the previous handle first: a queued re-render replaces it
+        // from inside the running task's own callback, and dropping a task
+        // cancels it.
+        if let Some(previous) = self.render_task.take() {
+            previous.detach();
+        }
+        self.render_task = Some(task);
     }
 
     /// Move to another page.
@@ -270,16 +301,32 @@ impl Render for PdfPane {
                         self.page_count.max(1)
                     )),
             )
-            .child(self.tool_button("◀", "prev-page", entity.clone(), |pane, cx| pane.prev_page(cx)))
-            .child(self.tool_button("▶", "next-page", entity.clone(), |pane, cx| pane.next_page(cx)))
-            .child(self.tool_button("−", "zoom-out", entity.clone(), |pane, cx| pane.zoom_by(-1, cx)))
+            .child(
+                self.tool_button("◀", "prev-page", entity.clone(), |pane, cx| {
+                    pane.prev_page(cx)
+                }),
+            )
+            .child(
+                self.tool_button("▶", "next-page", entity.clone(), |pane, cx| {
+                    pane.next_page(cx)
+                }),
+            )
+            .child(
+                self.tool_button("−", "zoom-out", entity.clone(), |pane, cx| {
+                    pane.zoom_by(-1, cx)
+                }),
+            )
             .child(
                 div()
                     .text_size(px(11.))
                     .text_color(palette::text_faint())
                     .child(format!("{:.0}%", self.zoom_factor() * 100.0)),
             )
-            .child(self.tool_button("+", "zoom-in", entity.clone(), |pane, cx| pane.zoom_by(1, cx)))
+            .child(
+                self.tool_button("+", "zoom-in", entity.clone(), |pane, cx| {
+                    pane.zoom_by(1, cx)
+                }),
+            )
             .child(
                 div()
                     .flex_1()
@@ -287,9 +334,12 @@ impl Render for PdfPane {
                     .text_color(palette::text_faint())
                     .child(self.status.clone()),
             )
-            .child(self.tool_button("★ Highlight", "save-highlight", entity.clone(), |pane, cx| {
-                pane.save_highlight(cx)
-            }));
+            .child(self.tool_button(
+                "★ Highlight",
+                "save-highlight",
+                entity.clone(),
+                |pane, cx| pane.save_highlight(cx),
+            ));
 
         let mut body = div()
             .id("pdf-page-scroll")
@@ -383,7 +433,9 @@ impl PdfPane {
 
 /// The monospace family in use, for the extracted text.
 fn mono_family(cx: &mut Context<PdfPane>) -> gpui::SharedString {
-    gpui_component::theme::Theme::global(cx).mono_font_family.clone()
+    gpui_component::theme::Theme::global(cx)
+        .mono_font_family
+        .clone()
 }
 
 /// Open a document with the best available backend.
@@ -416,15 +468,16 @@ fn write_page_png(
     path: &Path,
     page: u32,
     scale: f32,
-    rendered: &RenderedPage,
+    rendered: RenderedPage,
 ) -> Result<PathBuf, PdfError> {
-    let image = image::RgbaImage::from_raw(rendered.width, rendered.height, rendered.rgba.clone())
-        .ok_or_else(|| {
-            PdfError::InvalidBitmap {
-                expected: RenderedPage::expected_len(rendered.width, rendered.height).unwrap_or(0),
-                actual: rendered.rgba.len(),
-            }
-        })?;
+    let size = (rendered.width, rendered.height);
+    let actual = rendered.rgba.len();
+    let image = image::RgbaImage::from_raw(size.0, size.1, rendered.rgba).ok_or_else(|| {
+        PdfError::InvalidBitmap {
+            expected: RenderedPage::expected_len(size.0, size.1).unwrap_or(0),
+            actual,
+        }
+    })?;
 
     let stem = path
         .file_stem()

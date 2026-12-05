@@ -19,12 +19,12 @@
 use std::path::PathBuf;
 
 use gpui::prelude::*;
-use gpui::{Context, Entity, FontWeight, Render, SharedString, Subscription, Task, Window, div, px};
+use gpui::{
+    Context, Entity, FontWeight, Render, SharedString, Subscription, Task, Window, div, px,
+};
 use gpui_component::input::{Input, InputEvent, InputState};
 
-use scholara_models::{
-    Annotation, Collection, Item, ItemFilter, ItemSummary, Note, SidebarCounts,
-};
+use scholara_models::{Annotation, Collection, Item, ItemFilter, ItemSummary, Note, SidebarCounts};
 
 use crate::library::LibraryStore;
 use crate::palette;
@@ -113,9 +113,8 @@ impl ScholaraApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search all papers, authors, tags…")
-        });
+        let search = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Search all papers, authors, tags…"));
 
         let (store, error) = match LibraryStore::open(&db_path) {
             Ok(store) => (Some(store), None),
@@ -151,7 +150,9 @@ impl ScholaraApp {
         // Typing in the global search re-filters the library list.
         let subscription = cx.subscribe(&app.search, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) {
-                let value = this.search.read_with(cx, |state, _| state.value().to_string());
+                let value = this
+                    .search
+                    .read_with(cx, |state, _| state.value().to_string());
                 this.filter.query = (!value.trim().is_empty()).then(|| value.trim().to_string());
                 this.reload(cx);
             }
@@ -510,7 +511,12 @@ impl ScholaraApp {
                     gpui::rgba(0x00000000)
                 })
                 .cursor_pointer()
-                .child(div().w(px(16.)).text_color(palette::text_muted()).child(icon.to_string()))
+                .child(
+                    div()
+                        .w(px(16.))
+                        .text_color(palette::text_muted())
+                        .child(icon.to_string()),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -671,9 +677,27 @@ impl ScholaraApp {
                     .mb(px(4.))
                     .child("LIBRARY"),
             )
-            .child(scope_row("scope-all", "All Papers", "▤", counts.all, Scope::All))
-            .child(scope_row("scope-fav", "Favorites", "★", counts.favorites, Scope::Favorites))
-            .child(scope_row("scope-unfiled", "Unfiled", "▭", counts.unfiled, Scope::Unfiled))
+            .child(scope_row(
+                "scope-all",
+                "All Papers",
+                "▤",
+                counts.all,
+                Scope::All,
+            ))
+            .child(scope_row(
+                "scope-fav",
+                "Favorites",
+                "★",
+                counts.favorites,
+                Scope::Favorites,
+            ))
+            .child(scope_row(
+                "scope-unfiled",
+                "Unfiled",
+                "▭",
+                counts.unfiled,
+                Scope::Unfiled,
+            ))
             .child(
                 div()
                     .text_size(px(10.))
@@ -697,7 +721,11 @@ impl ScholaraApp {
     }
 
     /// The centre workspace: the tab strip plus the active view.
-    fn workspace_view(&self, entity: Entity<ScholaraApp>, cx: &mut Context<Self>) -> impl IntoElement {
+    fn workspace_view(
+        &self,
+        entity: Entity<ScholaraApp>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let library_tab = self.tab(
             "Library",
             self.workspace == Workspace::Library,
@@ -883,33 +911,30 @@ impl ScholaraApp {
             .flex_1()
             .overflow_y_scroll()
             .p(px(16.))
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(720.))
-                    .children(cards)
-                    .when(self.next_cursor.is_some(), |this| {
-                        let entity = entity.clone();
-                        this.child(
-                            div()
-                                .id("load-more")
-                                .mt(px(4.))
-                                .px(px(12.))
-                                .h(px(30.))
-                                .rounded_md()
-                                .bg(palette::button_bg())
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .text_size(px(12.))
-                                .text_color(palette::text_muted())
-                                .child("Load more")
-                                .on_click(move |_, _window, cx| {
-                                    entity.update(cx, |this, cx| this.load_more(cx));
-                                }),
-                        )
-                    }),
-            );
+            .child(div().w_full().max_w(px(720.)).children(cards).when(
+                self.next_cursor.is_some(),
+                |this| {
+                    let entity = entity.clone();
+                    this.child(
+                        div()
+                            .id("load-more")
+                            .mt(px(4.))
+                            .px(px(12.))
+                            .h(px(30.))
+                            .rounded_md()
+                            .bg(palette::button_bg())
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(palette::text_muted())
+                            .child("Load more")
+                            .on_click(move |_, _window, cx| {
+                                entity.update(cx, |this, cx| this.load_more(cx));
+                            }),
+                    )
+                },
+            ));
 
         if self.items.is_empty() {
             body = body.child(
@@ -928,12 +953,7 @@ impl ScholaraApp {
             .flex()
             .flex_col()
             .child(header)
-            .child(
-                div()
-                    .w_full()
-                    .border_b_1()
-                    .border_color(palette::border()),
-            )
+            .child(div().w_full().border_b_1().border_color(palette::border()))
             .child(body)
     }
 
@@ -998,23 +1018,18 @@ impl ScholaraApp {
             );
 
         if !item.tags.is_empty() {
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .children(item.tags.iter().map(|tag| {
-                        div()
-                            .px(px(7.))
-                            .py(px(2.))
-                            .rounded_sm()
-                            .bg(palette::tag_bg())
-                            .text_size(px(10.))
-                            .text_color(palette::tag_text())
-                            .child(format!("#{tag}"))
-                    })),
-            );
+            body = body.child(div().flex().flex_row().flex_wrap().gap(px(6.)).children(
+                item.tags.iter().map(|tag| {
+                    div()
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded_sm()
+                        .bg(palette::tag_bg())
+                        .text_size(px(10.))
+                        .text_color(palette::tag_text())
+                        .child(format!("#{tag}"))
+                }),
+            ));
         }
 
         body = body.child(
@@ -1076,17 +1091,15 @@ impl ScholaraApp {
                 .text_size(px(10.))
                 .text_color(palette::text_muted())
                 .font_family(self.fonts.mono.clone())
-                .child(
-                    if self.notes.is_empty() {
-                        "Key findings …".to_string()
-                    } else {
-                        self.notes
-                            .iter()
-                            .map(|n| n.body.clone())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    },
-                ),
+                .child(if self.notes.is_empty() {
+                    "Key findings …".to_string()
+                } else {
+                    self.notes
+                        .iter()
+                        .map(|n| n.body.clone())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }),
         );
 
         body = body.child(

@@ -21,8 +21,8 @@ fn main() -> anyhow::Result<()> {
             ..Default::default()
         };
         cx.open_window(options, |window, cx| {
-            cx.new(|cx| Probe {
-                _window: window.window_handle().clone(),
+            cx.new(|_cx| Probe {
+                _window: window.window_handle(),
                 counter: 0,
             })
         })
@@ -49,7 +49,11 @@ impl Probe {
 }
 
 impl Render for Probe {
-    fn render(&mut self, _window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        _cx: &mut gpui::Context<Self>,
+    ) -> impl IntoElement {
         div()
             .size_full()
             .bg(rgb(0x0000ff))
@@ -71,5 +75,6 @@ impl Render for Probe {
                     .child("FIXED 300x120 YELLOW"),
             )
             .child(self.opaque_bar())
+            .child(format!("COUNTER {}", self.counter))
     }
 }

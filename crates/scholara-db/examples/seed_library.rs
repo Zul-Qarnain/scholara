@@ -212,7 +212,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let notes = [
-        ("Key finding: Boro yield drops 6-9% under sustained salinity above 8 dS/m.", 0),
+        (
+            "Key finding: Boro yield drops 6-9% under sustained salinity above 8 dS/m.",
+            0,
+        ),
         (
             "Follow-up: 2024 field trial pending; satellite NDVI correlates with yield at r=0.81.",
             1,

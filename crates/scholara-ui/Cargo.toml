@@ -20,12 +20,12 @@ path = "src/main.rs"
 # same crate or the two halves will not share types.
 # 0.3.15 is deliberately avoided: its macro crate uses the still-unstable
 # `str::trim_prefix`, which fails to compile on stable Rust 1.99.
-gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui = { workspace = true }
 # The windowing backend lives in its own crate: `gpui` only ships the traits.
 # `x11`/`wayland` are NOT default: without them the platform runs headless
 # and never opens a window.
-gpui-platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["x11", "wayland"] }
-gpui-component = "=0.11.0"
+gpui-platform = { workspace = true }
+gpui-component = { workspace = true }
 
 mimalloc = { workspace = true }
 anyhow = { workspace = true }

@@ -18,7 +18,7 @@ use interprocess::local_socket::{
 #[cfg(not(unix))]
 use interprocess::local_socket::{GenericNamespaced, ToNsName};
 use scholara_core::AppEngine;
-use scholara_models::{Collection, DomainEvent, Item, ItemFilter, Annotation };
+use scholara_models::{Annotation, Collection, DomainEvent, Item, ItemFilter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -261,8 +261,16 @@ async fn handle_conn(stream: Stream, engine: Arc<AppEngine>) -> Result<(), IpcEr
                         let (Some(ann_v), Some(now)) = (req.params.get("annotation"), req.params.get("now_millis").and_then(Value::as_i64)) else {
                             let b = bad_params(&req.id, "need annotation + now_millis"); write_frame(&mut writer, &b).await?; continue;
                         };
-                        let ann: Annotation = serde_json::from_value(ann_v.clone())
+                        let mut ann: Annotation = serde_json::from_value(ann_v.clone())
                             .map_err(|e| IpcError::Protocol(format!("bad annotation: {e}")))?;
+                        // The client may leave the stamps empty: the daemon owns
+                        // them, so fill them in from the request clock.
+                        if ann.created_at == 0 {
+                            ann.created_at = now;
+                        }
+                        if ann.updated_at == 0 {
+                            ann.updated_at = now;
+                        }
                         match engine.upsert_annotation(&ann) {
                             Ok(()) => { let b = ok(&req.id, serde_json::json!({"saved": true})); write_frame(&mut writer, &b).await?; }
                             Err(e) => { let b = err(&req.id, -32000, e.to_string()); write_frame(&mut writer, &b).await?; }
