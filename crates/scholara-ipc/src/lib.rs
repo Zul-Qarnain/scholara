@@ -12,9 +12,13 @@
 pub mod backend;
 
 use interprocess::local_socket::{
-    GenericFilePath, ListenerOptions, Name, ToFsName,
+    ListenerOptions, Name,
     tokio::{Stream, prelude::*},
 };
+// Unix domain sockets and Windows named pipes need different name types, so
+// each import is only used on the platform it belongs to.
+#[cfg(unix)]
+use interprocess::local_socket::{GenericFilePath, ToFsName};
 #[cfg(not(unix))]
 use interprocess::local_socket::{GenericNamespaced, ToNsName};
 use scholara_core::AppEngine;
