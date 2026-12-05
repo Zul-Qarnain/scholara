@@ -12,7 +12,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use scholara_db::LibraryDb;
-use scholara_models::{Creator, Item, ItemType, Note};
+use scholara_models::{Collection, Creator, Item, ItemType, Note};
 
 fn now_millis() -> i64 {
     SystemTime::now()
@@ -181,6 +181,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     ];
 
+    // Collections, so the sidebar tree has something to show.
+    let mut collection_ids = Vec::new();
+    for name in ["Rice Production", "Climate Adaptation", "ML Methods"] {
+        let collection = Collection {
+            id: ulid(),
+            name: name.to_string(),
+            parent_id: None,
+        };
+        db.upsert_collection(&collection, now)?;
+        collection_ids.push(collection.id);
+    }
+
     let mut ids = Vec::new();
     for seed in seeds {
         let mut item = Item::new(seed.kind, seed.title, now)?;
@@ -190,6 +202,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         item.url = Some(format!("https://doi.org/{}", seed.doi));
         item.creators = seed.creators;
         item.tags = seed.tags.iter().map(|t| (*t).to_string()).collect();
+        // Spread the items over the collections, round-robin.
+        item.collections = vec![collection_ids[ids.len() % collection_ids.len()].clone()];
         db.insert_item(&item)?;
         if seed.favorite {
             db.set_favorite(&item.id, true)?;

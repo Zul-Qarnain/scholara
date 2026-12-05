@@ -163,6 +163,8 @@ pub struct ItemSummary {
     pub creators: String,
     /// Starred in the library (the sidebar "Favorites" filter).
     pub is_favorite: bool,
+    /// Tags carried by the item, for the coloured pills in the library list.
+    pub tags: Vec<String>,
 }
 
 /// A keyset page: `items.len() <= limit`; `next_cursor` is `None` on last page.
@@ -328,6 +330,7 @@ mod tests {
     fn page_serde_round_trip() {
         let p = Page {
             items: vec![ItemSummary {
+                tags: Vec::new(),
                 id: ulid::Ulid::new().to_string(),
                 item_type: ItemType::Preprint,
                 title: "Test".into(),
