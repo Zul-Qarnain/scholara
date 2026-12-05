@@ -685,6 +685,24 @@ impl ScholaraApp {
                         .text_color(palette::text_muted())
                         .child(item_meta(item)),
                 )
+                .child(
+                    div()
+                        .mt(px(6.))
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .children(item.tags.iter().take(5).map(|tag| {
+                            div()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded_sm()
+                                .bg(palette::tag_bg())
+                                .text_size(px(10.))
+                                .text_color(palette::tag_text())
+                                .child(format!("#{tag}"))
+                        })),
+                )
                 .on_click(move |_, _window, cx| {
                     entity.update(cx, |this, cx| this.select(id.clone(), cx));
                 })

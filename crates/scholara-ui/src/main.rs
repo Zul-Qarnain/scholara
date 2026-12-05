@@ -51,6 +51,9 @@ fn main() -> anyhow::Result<()> {
     let db_path = db_path.clone();
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_comp::init(cx);
+        // The shell is dark slate (docs/app-ui-mockup.png); the component
+        // library defaults to a light theme.
+        gpui_comp::theme::Theme::change(gpui_comp::theme::ThemeMode::Dark, None, cx);
         let fonts = resolve_fonts(cx);
 
         let options = gpui::WindowOptions {

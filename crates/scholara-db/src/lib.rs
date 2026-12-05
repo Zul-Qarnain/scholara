@@ -820,7 +820,8 @@ impl LibraryDb {
         let sql = format!(
             "SELECT i.id, i.item_type, i.title, i.year,
                     COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators,
-                    i.is_favorite
+                    i.is_favorite,
+                    COALESCE((SELECT GROUP_CONCAT(t.tag, ', ') FROM item_tags t WHERE t.item_id = i.id), '') AS tags
              FROM items i
              LEFT JOIN item_creators ic ON ic.item_id = i.id
              LEFT JOIN creators c ON c.id = ic.creator_id
@@ -844,6 +845,12 @@ impl LibraryDb {
                 year: r.get(3)?,
                 creators: r.get(4)?,
                 is_favorite: r.get::<_, i64>(5)? != 0,
+                tags: r
+                    .get::<_, String>(6)?
+                    .split(", ")
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+                    .collect(),
             });
         }
         let next_cursor = if items.len() > limit {
