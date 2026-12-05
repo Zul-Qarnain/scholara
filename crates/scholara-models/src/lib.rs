@@ -183,6 +183,11 @@ pub struct ItemFilter {
     pub tag: Option<String>,
     /// Only this type.
     pub item_type: Option<ItemType>,
+    /// Only starred (`true`) or only unstarred (`false`) items.
+    pub favorites: Option<bool>,
+    /// Only items that belong to no collection at all (`true`), or only items
+    /// that belong to at least one collection (`false`).
+    pub unfiled: Option<bool>,
     /// Default false — trashed items hidden.
     pub include_deleted: bool,
 }

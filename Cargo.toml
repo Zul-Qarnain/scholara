@@ -75,8 +75,13 @@ scraper = "0.22"
 object_store = "0.11"
 zstd = "0.13"
 
-# Desktop UI (ONLY used by crates/scholara-ui — pin exact versions when initializing M3)
-gpui-component = "0.9"
+# Desktop UI (ONLY used by crates/scholara-ui — pinned exactly)
+# `gpui-pre` is the crates.io name of Zed's GPUI snapshot that
+# `gpui-component` is compiled against; the two must be the same version or
+# their types will not unify.
+gpui-pre = "=0.3.14"
+gpui-pre-platform = "=0.3.14"
+gpui-component = "=0.11.0"
 
 [profile.release]
 lto = "thin"

@@ -800,6 +800,20 @@ impl LibraryDb {
             args.push(Box::new(t.as_str()));
             next_idx += 1;
         }
+        if let Some(fav) = filter.favorites {
+            conds.push_str(&format!(" AND i.is_favorite = ?{next_idx}"));
+            args.push(Box::new(i64::from(fav)));
+            next_idx += 1;
+        }
+        if let Some(unfiled) = filter.unfiled {
+            let exists =
+                "EXISTS (SELECT 1 FROM item_collections x WHERE x.item_id = i.id)";
+            if unfiled {
+                conds.push_str(&format!(" AND NOT {exists}"));
+            } else {
+                conds.push_str(&format!(" AND {exists}"));
+            }
+        }
         if !filter.include_deleted {
             conds.push_str(" AND i.deleted = 0");
         }
@@ -1216,6 +1230,26 @@ impl LibraryDb {
             )
             .optional()?;
         Ok(v.unwrap_or(0) != 0)
+    }
+
+    /// All collections, ordered by name. Used by the desktop app's sidebar
+    /// tree (the counts themselves come from [`Self::sidebar_counts`]).
+    pub fn list_collections(&self) -> Result<Vec<Collection>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, parent_id FROM collections ORDER BY name COLLATE NOCASE, id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Collection {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                parent_id: r.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Live counts for the left sidebar: totals, favourites, unfiled items,

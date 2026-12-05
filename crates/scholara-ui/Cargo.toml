@@ -3,5 +3,41 @@ name = "scholara-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Native GPUI desktop app for Scholara"
+
+[lib]
+name = "scholara_ui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "scholara-desktop"
+path = "src/main.rs"
 
 [dependencies]
+# `gpui` is published to crates.io under two names: `gpui` (Zed release
+# snapshots) and `gpui-pre` (the snapshot gpui-component is built against).
+# `gpui-component 0.11` pins `gpui-pre =0.3.14` exactly, so we must use the
+# same crate or the two halves will not share types.
+# 0.3.15 is deliberately avoided: its macro crate uses the still-unstable
+# `str::trim_prefix`, which fails to compile on stable Rust 1.99.
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+# The windowing backend lives in its own crate: `gpui` only ships the traits.
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.14" }
+gpui-component = "=0.11.0"
+# The platform backends (X11 / Wayland / wgpu) live in their own crates;
+# `gpui-pre-platform` picks the right one per OS and exposes `application()`.
+gpui-pre-platform = "=0.3.14"
+
+mimalloc = { workspace = true }
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+scholara-models = { path = "../scholara-models" }
+scholara-db = { path = "../scholara-db" }
+scholara-ipc = { path = "../scholara-ipc" }
+# The PDFium native backend needs the pdfium shared library at run time; the
+# desktop app compiles the trait-only crate for now.
+scholara-pdf = { path = "../scholara-pdf", default-features = false }
