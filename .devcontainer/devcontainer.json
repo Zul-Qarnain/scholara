@@ -1,17 +1,43 @@
 {
-  "name": "Scholara (Rust 2-core)",
+  "name": "Scholara (Rust 4-core)",
   "image": "mcr.microsoft.com/devcontainers/rust:1-bookworm",
   "hostRequirements": {
-    "cpus": 2,
-    "memory": "8gb",
-    "storage": "32gb"
+    "cpus": 4,
+    "memory": "12gb",
+    "storage": "48gb"
   },
   "shutdownAction": "stopContainer",
   "features": {
     "ghcr.io/devcontainers/features/sshd:1": {
       "version": "latest"
     },
-    "ghcr.io/devcontainers/features/github-cli:1": {}
+    "ghcr.io/devcontainers/features/github-cli:1": {},
+    "ghcr.io/devcontainers/features/apt-packages:1": {
+      "update": true,
+      "packages": [
+        "pkg-config",
+        "cmake",
+        "clang",
+        "libssl-dev",
+        "libfontconfig1-dev",
+        "libfreetype6-dev",
+        "libxkbcommon-dev",
+        "libwayland-dev",
+        "libx11-dev",
+        "libxcb1-dev",
+        "libudev-dev",
+        "libexpat1-dev",
+        "zlib1g-dev",
+        "libasound2-dev",
+        "xvfb",
+        "mesa-vulkan-drivers",
+        "vulkan-tools",
+        "imagemagick",
+        "x11-utils",
+        "curl",
+        "jq"
+      ]
+    }
   },
   "customizations": {
     "vscode": {

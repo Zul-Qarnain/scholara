@@ -1,0 +1,82 @@
+//! Read-only access to `library.sqlite` for the desktop app.
+//!
+//! AGENTS.md §3.2: `scholara-d` is the single writer. The desktop app NEVER
+//! opens the library read-write — it reads through [`LibraryDb::open_ro`] and
+//! sends mutations over `scholara-ipc`. Every read here is a plain SQLite
+//! query against the read-only handle.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use scholara_db::{DbError, LibraryDb};
+use scholara_models::{
+    Annotation, Collection, Item, ItemFilter, ItemSummary, Note, Page, SidebarCounts,
+};
+
+/// A read-only handle on the library database.
+#[derive(Clone)]
+pub struct LibraryStore {
+    db: Arc<Mutex<LibraryDb>>,
+    path: PathBuf,
+}
+
+impl LibraryStore {
+    /// Open the library read-only. Fails when the file does not exist — the
+    /// desktop app then shows an empty state instead of creating a second
+    /// writer.
+    pub fn open(path: &Path) -> Result<Self, DbError> {
+        let db = LibraryDb::open_ro(path)?;
+        Ok(Self {
+            db: Arc::new(Mutex::new(db)),
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Path of the library file this store reads.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&LibraryDb) -> T) -> T {
+        // A poisoned mutex means a previous reader panicked; the database
+        // handle is still valid (SQLite connections are not poisoned by a
+        // failed query), so recover instead of taking the whole app down.
+        let guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        f(&guard)
+    }
+
+    /// One keyset page of the library.
+    pub fn page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+        filter: &ItemFilter,
+    ) -> Result<Page<ItemSummary>, DbError> {
+        self.with(|db| db.list_items_keyset(cursor, limit, filter))
+    }
+
+    /// Live sidebar counts (all / favorites / unfiled, per collection, per tag).
+    pub fn counts(&self) -> Result<SidebarCounts, DbError> {
+        self.with(|db| db.sidebar_counts())
+    }
+
+    /// A full item record, for the inspector.
+    pub fn item(&self, id: &str) -> Result<Option<Item>, DbError> {
+        self.with(|db| db.get_item(id))
+    }
+
+    /// Notes attached to an item.
+    pub fn notes(&self, item_id: &str) -> Result<Vec<Note>, DbError> {
+        self.with(|db| db.list_notes(item_id))
+    }
+
+    /// Annotations (highlights) attached to an item.
+    pub fn annotations(&self, item_id: &str) -> Result<Vec<Annotation>, DbError> {
+        self.with(|db| db.list_annotations(item_id))
+    }
+
+    /// All collections, for the sidebar tree.
+    pub fn collections(&self) -> Result<Vec<Collection>, DbError> {
+        self.with(|db| db.list_collections())
+    }
+}
