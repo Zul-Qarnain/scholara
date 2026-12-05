@@ -869,6 +869,45 @@ mod tests {
     }
 
     #[test]
+    fn page_tile_rendered_auto_caches_the_render() {
+        let mut cache = PdfTileCache::new();
+        let mut calls = 0;
+        let first = cache
+            .page_tile_rendered_auto("doc", 0, 100, || {
+                calls += 1;
+                RenderedPage::new(4, 4, vec![7u8; 64])
+            })
+            .unwrap();
+        assert_eq!((first.width, first.height), (4, 4));
+        assert_eq!(calls, 1);
+
+        let second = cache
+            .page_tile_rendered_auto("doc", 0, 100, || {
+                calls += 1;
+                RenderedPage::new(4, 4, vec![9u8; 64])
+            })
+            .unwrap();
+        assert_eq!(calls, 1, "the second render must come from the cache");
+        assert_eq!(second.rgba[0], 7, "the cached pixels are returned");
+
+        // Another page or another document is a miss.
+        cache
+            .page_tile_rendered_auto("doc", 1, 100, || {
+                calls += 1;
+                RenderedPage::new(4, 4, vec![0u8; 64])
+            })
+            .unwrap();
+        cache
+            .page_tile_rendered_auto("other", 0, 100, || {
+                calls += 1;
+                RenderedPage::new(4, 4, vec![0u8; 64])
+            })
+            .unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(cache.len(), 3);
+    }
+
+    #[test]
     fn default_cache_budget_is_32_mb() {
         assert_eq!(TILE_CACHE_CAP_BYTES, 32 * 1024 * 1024);
         let cache = PdfTileCache::new();
