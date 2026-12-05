@@ -284,7 +284,7 @@ impl RenderedPage {
 ///
 /// Implementations must be usable without the native PDFium library so that
 /// the reader (and its tests) can run headless — see [`fake::FakeBackend`].
-pub trait PdfBackend: Sized {
+pub trait PdfBackend: Send + Sync {
     /// Load a document from a file on disk.
     fn open(path: &Path) -> Result<Self, PdfError>;
 

@@ -3448,6 +3448,7 @@ dependencies = [
  "qoi",
  "ravif",
  "rayon",
+ "rgb",
  "tiff",
  "zune-core 0.5.4",
  "zune-jpeg 0.5.15",
@@ -6489,6 +6490,7 @@ dependencies = [
  "gpui-component",
  "gpui-pre",
  "gpui-pre-platform",
+ "image",
  "mimalloc",
  "scholara-db",
  "scholara-ipc",
@@ -6498,6 +6500,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "ulid",
 ]
 
 [[package]]
