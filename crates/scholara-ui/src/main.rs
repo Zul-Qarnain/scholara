@@ -25,7 +25,8 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    gpui_platform::application().run(|cx: &mut App| {
+    let db_path = db_path.clone();
+    gpui_platform::application().run(move |cx: &mut App| {
         gpui_comp::init(cx);
 
         let options = gpui::WindowOptions {
