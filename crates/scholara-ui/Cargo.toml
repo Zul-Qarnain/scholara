@@ -26,13 +26,12 @@ gpui = { package = "gpui-pre", version = "=0.3.14" }
 # and never opens a window.
 gpui-platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["x11", "wayland"] }
 gpui-component = "=0.11.0"
-# The platform backends (X11 / Wayland / wgpu) live in their own crates;
-# `gpui-pre-platform` picks the right one per OS and exposes `application()`.
-gpui-pre-platform = "=0.3.14"
 
 mimalloc = { workspace = true }
 anyhow = { workspace = true }
 serde_json = { workspace = true }
+ulid = { workspace = true }
+image = "0.25"
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -40,6 +39,5 @@ tracing-subscriber = { workspace = true }
 scholara-models = { path = "../scholara-models" }
 scholara-db = { path = "../scholara-db" }
 scholara-ipc = { path = "../scholara-ipc" }
-# The PDFium native backend needs the pdfium shared library at run time; the
-# desktop app compiles the trait-only crate for now.
-scholara-pdf = { path = "../scholara-pdf", default-features = false }
+# The PDFium native backend needs the pdfium shared library at RUN time only.
+scholara-pdf = { path = "../scholara-pdf", features = ["pdfium"] }

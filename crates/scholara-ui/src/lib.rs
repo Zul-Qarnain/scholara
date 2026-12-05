@@ -11,5 +11,7 @@
 pub mod app;
 pub mod library;
 pub mod palette;
+pub mod pdf;
 
-pub use app::{ScholaraApp, Scope};
+pub use app::{ScholaraApp, Scope, Workspace};
+pub use pdf::PdfPane;

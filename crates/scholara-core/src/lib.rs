@@ -10,7 +10,7 @@
 //! from async daemons, either call inline (fast) or wrap in `spawn_blocking`.
 
 use scholara_db::{DbError, LibraryDb};
-use scholara_models::{Collection, DomainEvent, Item, ItemFilter, ItemSummary, OpLogEntry, Page};
+use scholara_models::{Annotation, Collection, DomainEvent, Item, ItemFilter, ItemSummary, OpLogEntry, Page};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -117,6 +117,22 @@ impl AppEngine {
     }
 
     /// Keyset item listing (delegates to `LibraryDb`; never full-scans).
+    /// Save a highlight / annotation.
+    ///
+    /// Only the daemon calls this: the desktop app proxies it over IPC.
+    pub fn upsert_annotation(&self, annotation: &Annotation) -> Result<(), CoreError> {
+        self.db
+            .lock()
+            .expect("db mutex poisoned")
+            .upsert_annotation(annotation)?;
+        let _ = self.events.send(DomainEvent {
+            kind: "annotation.upserted".into(),
+            entity_id: annotation.id.clone(),
+            hlc: String::new(),
+        });
+        Ok(())
+    }
+
     pub fn list_items(
         &self,
         cursor: Option<&str>,

@@ -40,7 +40,7 @@ const MONO_FONT_CANDIDATES: &[&str] = &[
 ];
 
 fn main() -> anyhow::Result<()> {
-    let db_path = parse_args();
+    let (db_path, pdf_path) = parse_args();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -49,6 +49,7 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let db_path = db_path.clone();
+    let pdf_path = pdf_path.clone();
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_comp::init(cx);
         // The shell is dark slate (docs/app-ui-mockup.png); the component
@@ -69,7 +70,7 @@ fn main() -> anyhow::Result<()> {
         };
 
         cx.open_window(options, |window, cx| {
-            cx.new(|cx| ScholaraApp::new(db_path.clone(), fonts.clone(), window, cx))
+            cx.new(|cx| ScholaraApp::new(db_path.clone(), fonts.clone(), pdf_path.clone(), window, cx))
         })
         .map_err(|e| anyhow::anyhow!("failed to open the Scholara window: {e}"))
         .expect("the Scholara window could not be opened");
@@ -109,27 +110,38 @@ fn resolve_fonts(cx: &mut App) -> AppFonts {
     AppFonts { ui, mono }
 }
 
-/// `--db <path>`, else `$SCHOLARA_DB`, else `./library.sqlite`.
-fn parse_args() -> PathBuf {
+/// `--db <path>` (else `$SCHOLARA_DB`, else `./library.sqlite`) and the
+/// optional `--pdf <path>` to open in the centre workspace.
+fn parse_args() -> (PathBuf, Option<PathBuf>) {
+    let mut db_path = std::env::var_os("SCHOLARA_DB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("./library.sqlite"));
+    let mut pdf_path = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--db" => {
                 if let Some(path) = args.next() {
-                    return PathBuf::from(path);
+                    db_path = PathBuf::from(path);
+                }
+            }
+            "--pdf" => {
+                if let Some(path) = args.next() {
+                    pdf_path = Some(PathBuf::from(path));
                 }
             }
             other if other.starts_with("--db=") => {
-                return PathBuf::from(&other["--db=".len()..]);
+                db_path = PathBuf::from(&other["--db=".len()..]);
+            }
+            other if other.starts_with("--pdf=") => {
+                pdf_path = Some(PathBuf::from(&other["--pdf=".len()..]));
             }
             "--help" | "-h" => {
-                println!("scholara-desktop [--db <path>]");
+                println!("scholara-desktop [--db <path>] [--pdf <path>]");
                 std::process::exit(0);
             }
             _ => {}
         }
     }
-    std::env::var_os("SCHOLARA_DB")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("./library.sqlite"))
+    (db_path, pdf_path)
 }

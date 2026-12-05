@@ -28,6 +28,7 @@ use scholara_models::{
 
 use crate::library::LibraryStore;
 use crate::palette;
+use crate::pdf::PdfPane;
 
 /// Rows fetched per keyset page. The list never loads the whole library.
 const PAGE_SIZE: usize = 50;
@@ -58,6 +59,15 @@ pub struct AppFonts {
     pub mono: SharedString,
 }
 
+/// What the centre workspace shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Workspace {
+    /// The paper list.
+    Library,
+    /// An open PDF.
+    Pdf,
+}
+
 /// The root window entity.
 pub struct ScholaraApp {
     store: Option<LibraryStore>,
@@ -86,6 +96,12 @@ pub struct ScholaraApp {
     load_task: Option<Task<()>>,
     /// The families that are actually installed on this machine.
     fonts: AppFonts,
+    /// The open PDF, if any.
+    pdf: Option<Entity<PdfPane>>,
+    /// The document to open at start-up (`--pdf`).
+    pdf_path: Option<PathBuf>,
+    /// What the centre workspace shows.
+    workspace: Workspace,
 }
 
 impl ScholaraApp {
@@ -93,6 +109,7 @@ impl ScholaraApp {
     pub fn new(
         db_path: PathBuf,
         fonts: AppFonts,
+        pdf_path: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -126,6 +143,9 @@ impl ScholaraApp {
             _search_subscription: None,
             load_task: None,
             fonts,
+            pdf: None,
+            pdf_path,
+            workspace: Workspace::Library,
         };
 
         // Typing in the global search re-filters the library list.
@@ -138,8 +158,26 @@ impl ScholaraApp {
         });
 
         app._search_subscription = Some(subscription);
+        if let Some(path) = app.pdf_path.clone() {
+            app.open_pdf(path, cx);
+        }
         app.reload(cx);
         app
+    }
+
+    /// Open a PDF in the centre workspace.
+    fn open_pdf(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !path.exists() {
+            self.status_message = format!("No such PDF: {}", path.display());
+            cx.notify();
+            return;
+        }
+        let item_id = self.selected.as_ref().map(|item| item.id.clone());
+        let pane = cx.new(|cx| PdfPane::open(path, item_id, cx));
+        self.pdf = Some(pane);
+        self.workspace = Workspace::Pdf;
+        self.status_message = format!("Opened {}", path.display());
+        cx.notify();
     }
 
     /// Re-run the current query: counts, collections and the first page.
@@ -298,7 +336,7 @@ impl Render for ScholaraApp {
                     .flex_row()
                     .overflow_hidden()
                     .child(self.sidebar(entity.clone(), cx))
-                    .child(self.library(entity.clone(), cx))
+                    .child(self.workspace_view(entity.clone(), cx))
                     .child(self.inspector(entity.clone(), cx)),
             )
     }
@@ -655,6 +693,97 @@ impl ScholaraApp {
                     .child("TAGS"),
             )
             .children(tag_rows)
+    }
+
+    /// The centre workspace: the tab strip plus the active view.
+    fn workspace_view(&self, entity: Entity<ScholaraApp>, cx: &mut Context<Self>) -> impl IntoElement {
+        let library_tab = self.tab(
+            "Library",
+            self.workspace == Workspace::Library,
+            "tab-library",
+            entity.clone(),
+            |this: &mut ScholaraApp, _cx| this.workspace = Workspace::Library,
+        );
+
+        let pdf_tab = self.pdf.as_ref().map(|pane| {
+            let title = pane.read(cx).title();
+            self.tab(
+                &title,
+                self.workspace == Workspace::Pdf,
+                "tab-pdf",
+                entity.clone(),
+                |this: &mut ScholaraApp, _cx| this.workspace = Workspace::Pdf,
+            )
+        });
+
+        let content: gpui::Div = match self.workspace {
+            Workspace::Library => self.library(entity.clone(), cx),
+            Workspace::Pdf => match &self.pdf {
+                Some(pane) => gpui::Div::new().child(pane.clone()),
+                None => gpui::Div::new().child(
+                    div()
+                        .p(px(16.))
+                        .text_size(px(12.))
+                        .text_color(palette::text_faint())
+                        .child("No document is open."),
+                ),
+            },
+        };
+
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(30.))
+                    .px(px(8.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .border_b_1()
+                    .border_color(palette::border())
+                    .child(library_tab)
+                    .when(pdf_tab.is_some(), |this| this.child(pdf_tab.unwrap())),
+            )
+            .child(content)
+    }
+
+    /// A workspace tab.
+    fn tab(
+        &self,
+        label: &str,
+        active: bool,
+        id: &str,
+        entity: Entity<ScholaraApp>,
+        action: impl Fn(&mut ScholaraApp, &mut Context<Self>) + 'static,
+    ) -> gpui::Div {
+        div()
+            .id(id.to_string())
+            .h(px(22.))
+            .px(px(10.))
+            .rounded_sm()
+            .bg(if active {
+                palette::card_active_bg()
+            } else {
+                gpui::rgba(0x00000000)
+            })
+            .flex()
+            .items_center()
+            .text_size(px(11.))
+            .text_color(if active {
+                palette::text()
+            } else {
+                palette::text_muted()
+            })
+            .cursor_pointer()
+            .child(label.to_string())
+            .on_click(move |_, _window, cx| {
+                entity.update(cx, |this, cx| action(this, cx));
+            })
     }
 
     /// The centre pane: the library list.
