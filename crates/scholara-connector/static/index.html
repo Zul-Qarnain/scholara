@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Scholara — your library</title>
+<link rel="stylesheet" href="/style.css" />
+<link rel="icon" href="/logo.svg" type="image/svg+xml" />
+</head>
+<body>
+<header class="topbar">
+  <img class="brand" src="/logo.svg" alt="Scholara" />
+  <div class="brand-text"><strong>Scholara</strong><span id="ver">local-first</span></div>
+  <div class="searchbox"><input id="q" type="search" placeholder="Search library… (title keywords)" autocomplete="off" /></div>
+  <button id="add-open" class="btn primary" type="button">+ Add</button>
+  <button id="export-all" class="btn" type="button" title="Export visible items as BibLaTeX">Export .bib</button>
+  <span id="net" class="dot ok" title="server status"></span>
+</header>
+
+<div id="addbar" class="addbar hidden">
+  <input id="f-title" placeholder="Paper title (required)" />
+  <select id="f-type">
+    <option value="preprint">preprint</option>
+    <option value="journal_article">journal article</option>
+    <option value="conference_paper">conference paper</option>
+    <option value="book">book</option>
+    <option value="thesis">thesis</option>
+    <option value="report">report</option>
+    <option value="web_page">web page</option>
+  </select>
+  <input id="f-year" placeholder="year" inputmode="numeric" />
+  <input id="f-url" placeholder="URL (optional)" />
+  <button id="add-go" class="btn primary" type="button">Save</button>
+  <button id="add-cancel" class="btn" type="button">Cancel</button>
+  <span id="add-msg" class="msg"></span>
+</div>
+
+<main class="layout">
+  <aside class="side">
+    <h3>Library</h3>
+    <div id="stats" class="stats">—</div>
+    <h3>Tags</h3>
+    <div id="tags" class="tags"><span class="muted">loading…</span></div>
+    <h3>About</h3>
+    <p class="muted small">Local-first. Everything you see lives in <code>library.sqlite</code> on this machine — nothing leaves it.</p>
+  </aside>
+
+  <section class="list">
+    <div class="list-head"><h2 id="list-title">All papers</h2><span id="count" class="muted"></span></div>
+    <div id="items"></div>
+  </section>
+
+  <aside class="details" id="details">
+    <div class="empty">Select a paper to see details.</div>
+  </aside>
+</main>
+
+<script>window.SCHOLARA_TOKEN = "{{SCHOLARA_TOKEN}}";</script>
+<script src="/app.js"></script>
+</body>
+</html>

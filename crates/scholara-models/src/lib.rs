@@ -161,6 +161,8 @@ pub struct ItemSummary {
     pub year: Option<i32>,
     /// Pre-joined creator display names, e.g. "Doe, Jane; Smith, John".
     pub creators: String,
+    /// Starred in the library (the sidebar "Favorites" filter).
+    pub is_favorite: bool,
 }
 
 /// A keyset page: `items.len() <= limit`; `next_cursor` is `None` on last page.
@@ -223,6 +225,76 @@ pub struct DomainEvent {
     pub hlc: String,
 }
 
+/// A user note attached to an item (Markdown body).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    pub id: String,
+    pub item_id: String,
+    pub body: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// A highlight / annotation on a PDF page, grounded by a bounding box.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Annotation {
+    pub id: String,
+    pub item_id: String,
+    /// Chunk this annotation was grounded in, when it came from chunked text.
+    pub chunk_id: Option<i64>,
+    /// 0-based PDF page.
+    pub page: Option<i32>,
+    /// Bounding box as JSON, e.g. `[[x0,y0,x1,y1]]` in PDF points.
+    pub bbox: String,
+    /// The highlighted text.
+    pub text: String,
+    /// Optional user comment on the highlight.
+    pub note: String,
+    pub color: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Live counts for the left sidebar of the library tree.
+///
+/// Computed in one round trip so the sidebar never shows counts from
+/// different snapshots of the database.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidebarCounts {
+    /// Every non-trashed item.
+    pub all: i64,
+    /// Items flagged as favourite.
+    pub favorites: i64,
+    /// Items that belong to no collection.
+    pub unfiled: i64,
+    /// Per-collection counts, keyed by collection id.
+    pub collections: Vec<CollectionCount>,
+    /// Per-tag counts, keyed by tag name.
+    pub tags: Vec<TagCount>,
+}
+
+/// Item count for one collection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionCount {
+    pub collection_id: String,
+    pub count: i64,
+}
+
+/// Item count for one tag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagCount {
+    pub tag: String,
+    pub count: i64,
+}
+
+/// The canonical deep link for an item.
+///
+/// One definition, shared by the MCP server, the connector and the desktop
+/// app — previously each built the string itself and they could drift.
+pub fn deep_link(item_id: &str) -> String {
+    format!("scholara://item/{item_id}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,6 +328,7 @@ mod tests {
                 title: "Test".into(),
                 year: Some(2024),
                 creators: "Doe, Jane".into(),
+                is_favorite: false,
             }],
             next_cursor: None,
         };

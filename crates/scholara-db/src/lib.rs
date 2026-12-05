@@ -8,9 +8,12 @@
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use scholara_models::{Collection, Creator, Item, ItemFilter, ItemSummary, OpLogEntry, Page};
+use scholara_models::{
+    Annotation, Collection, CollectionCount, Creator, Item, ItemFilter, ItemSummary, Note,
+    OpLogEntry, Page, SidebarCounts, TagCount,
+};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 use thiserror::Error;
 
 /// Database errors.
@@ -25,6 +28,10 @@ pub enum DbError {
     /// Path does not exist (read-only open cannot create it).
     #[error("not found: {0}")]
     NotFound(String),
+    /// Vector search unavailable (sqlite-vec extension failed to register).
+    /// Callers should fall back to FTS-only ranking.
+    #[error("vector search unavailable")]
+    VecUnavailable,
     /// JSON serialization of op payload failed.
     #[error("op encode: {0}")]
     OpEncode(#[from] serde_json::Error),
@@ -53,6 +60,8 @@ pub struct LibraryDb {
     conn: Connection,
     node_id: String,
     hlc: Mutex<HlcState>,
+    /// True when the `chunks_vec` table is usable (sqlite-vec registered).
+    vec_enabled: bool,
 }
 
 const SCHEMA: &str = r#"
@@ -72,6 +81,7 @@ CREATE TABLE IF NOT EXISTS items (
     doi TEXT,
     url TEXT,
     deleted INTEGER NOT NULL DEFAULT 0,
+    is_favorite INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -149,7 +159,103 @@ CREATE TRIGGER items_au AFTER UPDATE ON items WHEN new.deleted = 0 BEGIN
     INSERT INTO items_fts(items_fts, rowid, title, doi) VALUES ('delete', old.rowid, old.title, old.doi);
     INSERT INTO items_fts(rowid, title, doi) VALUES (new.rowid, new.title, new.doi);
 END;
+CREATE TABLE IF NOT EXISTS chunks (
+    chunk_id INTEGER PRIMARY KEY,
+    item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    idx INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    bbox TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS idx_chunks_item ON chunks(item_id, idx);
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(text, content='chunks', content_rowid='rowid', tokenize='porter');
+CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+    INSERT INTO chunks_fts(rowid, text) VALUES (new.rowid, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+END;
+CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+    INSERT INTO chunks_fts(rowid, text) VALUES (new.rowid, new.text);
+END;
+CREATE TABLE IF NOT EXISTS notes (
+    id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    body TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notes_item ON notes(item_id);
+CREATE TABLE IF NOT EXISTS annotations (
+    id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    chunk_id INTEGER REFERENCES chunks(chunk_id) ON DELETE SET NULL,
+    page INTEGER,
+    bbox TEXT NOT NULL DEFAULT '[]',
+    text TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    color TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_annotations_item ON annotations(item_id);
+CREATE INDEX IF NOT EXISTS idx_annotations_chunk ON annotations(chunk_id);
 "#;
+
+static VEC_INIT: Once = Once::new();
+
+/// Register the statically-linked `sqlite-vec` extension on this process's
+/// bundled SQLite (idempotent). MUST run before `Connection::open`:
+/// `sqlite3_auto_extension` only fires for connections opened afterwards.
+fn register_vec_extension() {
+    VEC_INIT.call_once(|| unsafe {
+        let entry: *const () = sqlite_vec::sqlite3_vec_init as *const ();
+        let entry_fn: Option<
+            unsafe extern "C" fn(
+                *mut rusqlite::ffi::sqlite3,
+                *mut *mut i8,
+                *const rusqlite::ffi::sqlite3_api_routines,
+            ) -> i32,
+        > = std::mem::transmute(entry);
+        rusqlite::ffi::sqlite3_auto_extension(entry_fn);
+    });
+}
+
+/// True when `vec_version()` answers on this connection.
+fn vec_available(conn: &Connection) -> bool {
+    conn.query_row("SELECT vec_version()", [], |r| r.get::<_, String>(0))
+        .is_ok()
+}
+
+/// Create (or migrate) the `chunks_vec` virtual table and report whether
+/// vector search is usable.
+///
+/// The distance metric is pinned to `cosine`. sqlite-vec's default metric
+/// for int8 columns is L2, which ranks by vector MAGNITUDE rather than
+/// direction — every embedding here is scaled to a fixed ±127 range, so L2
+/// and cosine disagree about which chunks are actually similar.
+///
+/// A pre-existing table created without the metric is dropped and recreated:
+/// `chunks_vec` is a DERIVED index (embeddings are recomputed from
+/// `chunks`), so rebuilding it costs CPU, never data.
+fn ensure_vec_table(conn: &Connection) -> Result<bool, DbError> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'chunks_vec'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(sql) = existing
+        && !sql.contains("distance_metric=cosine")
+    {
+        conn.execute_batch("DROP TABLE IF EXISTS chunks_vec")?;
+    }
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(chunk_id INTEGER PRIMARY KEY, embedding int8[384] distance_metric=cosine)",
+    )?;
+    Ok(vec_available(conn))
+}
 
 /// `ALTER TABLE ... ADD COLUMN` has no `IF NOT EXISTS`; tolerate re-runs.
 fn add_column(conn: &Connection, ddl: &str) -> Result<(), DbError> {
@@ -187,6 +293,14 @@ fn now_ms() -> i64 {
 
 impl HlcState {
     /// Resume just past the largest stored HLC so reopened DBs never regress.
+    ///
+    /// Corrupt entries are ignored rather than trusted. `MAX(hlc)` is a
+    /// lexicographic MAX over TEXT, so a garbage row ("zzz") or a row with an
+    /// absurd timestamp ("9999999999999-000000-x") can win the comparison
+    /// and poison the clock — the latter would push every future HLC into
+    /// the far future and permanently break LWW ordering. Only entries that
+    /// parse AND sit close to wall-clock time are accepted; otherwise the
+    /// clock restarts from now.
     fn from_max_hlc(conn: &Connection) -> Result<Self, DbError> {
         // NB: `MAX()` over zero rows yields one NULL row (not zero rows),
         // so extract `Option<String>` from the cell, then flatten.
@@ -197,14 +311,29 @@ impl HlcState {
             return Ok(Self::default());
         };
         let mut parts = hlc.splitn(3, '-');
-        let ms = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let counter = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        Ok(Self {
-            last_ms: ms,
-            counter,
-        })
+        let ms = parts.next().and_then(|s| s.parse::<i64>().ok());
+        let counter = parts.next().and_then(|s| s.parse::<u64>().ok());
+        let now = now_ms();
+        match (ms, counter) {
+            (Some(ms), Some(counter))
+                if ms <= now + MAX_CLOCK_SKEW_MS && ms >= now - MAX_CLOCK_SKEW_MS =>
+            {
+                Ok(Self {
+                    last_ms: ms,
+                    counter,
+                })
+            }
+            _ => Ok(Self {
+                last_ms: now,
+                counter: 0,
+            }),
+        }
     }
 }
+
+/// How far the stored HLC may deviate from wall-clock time before it is
+/// treated as corrupt. One hour covers real clock skew between peers.
+const MAX_CLOCK_SKEW_MS: i64 = 3_600_000;
 
 /// Escape `%`, `_`, `\` so a user filter is literal, not a pattern.
 fn escape_like(q: &str) -> String {
@@ -219,10 +348,17 @@ fn escape_like(q: &str) -> String {
 }
 
 /// Build a safe FTS5 query: every whitespace token double-quoted, AND-joined.
-/// `None` when the input has no searchable token (caller falls back to LIKE).
+///
+/// Tokens with no alphanumeric character are DROPPED. The unicode61
+/// tokenizer produces no tokens for them (a lone quote, a lone `*`, a lone
+/// `-`), and an FTS5 phrase containing no tokens is a syntax ERROR at query
+/// time — a search for `"` would otherwise fail the whole query. When
+/// nothing searchable remains the answer is `None` and the caller falls
+/// back to a LIKE scan.
 fn fts_query(q: &str) -> Option<String> {
     let toks: Vec<String> = q
         .split_whitespace()
+        .filter(|t| t.chars().any(|c| c.is_alphanumeric()))
         .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
         .collect();
     if toks.is_empty() {
@@ -230,6 +366,21 @@ fn fts_query(q: &str) -> Option<String> {
     } else {
         Some(toks.join(" AND "))
     }
+}
+
+/// Render an int8 embedding as the integer array literal vec0 expects
+/// for int8 columns (`[127,0,...]` — floats are rejected).
+fn int8_to_match(embedding: &[i8; 384]) -> String {
+    let mut s = String::with_capacity(384 * 6);
+    s.push('[');
+    for (i, v) in embedding.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&v.to_string());
+    }
+    s.push(']');
+    s
 }
 
 impl LibraryDb {
@@ -243,6 +394,7 @@ impl LibraryDb {
         {
             std::fs::create_dir_all(parent)?;
         }
+        register_vec_extension();
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -265,12 +417,22 @@ impl LibraryDb {
             &conn,
             "ALTER TABLE collections ADD COLUMN hlc TEXT NOT NULL DEFAULT ''",
         )?;
+        // v1 migration: favourite flag (the schema above already declares it
+        // for fresh databases; `add_column` is a no-op there).
+        add_column(
+            &conn,
+            "ALTER TABLE items ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
+        )?;
         let node_id = meta_get_or_init(&conn)?;
         let hlc = HlcState::from_max_hlc(&conn)?;
+        // Vector table needs the extension registered above; degrade
+        // gracefully (FTS-only ranking) if it ever fails.
+        let vec_enabled = ensure_vec_table(&conn)?;
         Ok(Self {
             conn,
             node_id,
             hlc: Mutex::new(hlc),
+            vec_enabled,
         })
     }
 
@@ -279,6 +441,7 @@ impl LibraryDb {
     /// a read-only open cannot run recovery or create the schema.
     pub fn open_ro(path: impl AsRef<Path>) -> Result<Self, DbError> {
         let path = path.as_ref();
+        register_vec_extension();
         let conn =
             Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| {
                 match &e {
@@ -292,10 +455,12 @@ impl LibraryDb {
         conn.pragma_update(None, "cache_size", -8000)?;
         conn.pragma_update(None, "mmap_size", 268_435_456)?;
         conn.pragma_update(None, "query_only", "ON")?;
+        let vec_enabled = vec_available(&conn);
         Ok(Self {
             conn,
             node_id: "local".to_owned(),
             hlc: Mutex::new(HlcState::default()),
+            vec_enabled,
         })
     }
 
@@ -399,6 +564,17 @@ impl LibraryDb {
             "DELETE FROM item_collections WHERE item_id = ?1",
             params![id],
         )?;
+        // Search side: the vector rows first (they reference `chunks`), then
+        // the chunks themselves — the `chunks_ad` trigger drops the matching
+        // `chunks_fts` entries. Leaving these behind would keep a deleted
+        // paper searchable and keep orphaned embeddings in the KNN index.
+        if self.vec_enabled {
+            tx.execute(
+                "DELETE FROM chunks_vec WHERE chunk_id IN (SELECT chunk_id FROM chunks WHERE item_id = ?1)",
+                params![id],
+            )?;
+        }
+        tx.execute("DELETE FROM chunks WHERE item_id = ?1", params![id])?;
         tx.execute(
             "INSERT INTO items_fts(items_fts, rowid) VALUES ('delete', (SELECT rowid FROM items WHERE id = ?1))",
             params![id],
@@ -629,12 +805,13 @@ impl LibraryDb {
         }
         let sql = format!(
             "SELECT i.id, i.item_type, i.title, i.year,
-                    COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators
+                    COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators,
+                    i.is_favorite
              FROM items i
              LEFT JOIN item_creators ic ON ic.item_id = i.id
              LEFT JOIN creators c ON c.id = ic.creator_id
              WHERE (?1 IS NULL OR i.id > ?1){conds}
-             GROUP BY i.id, i.item_type, i.title, i.year
+             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite
              ORDER BY i.id ASC LIMIT ?{next_idx}"
         );
         let fetch_n = (limit + 1) as i64;
@@ -652,6 +829,7 @@ impl LibraryDb {
                 title: r.get(2)?,
                 year: r.get(3)?,
                 creators: r.get(4)?,
+                is_favorite: r.get::<_, i64>(5)? != 0,
             });
         }
         let next_cursor = if items.len() > limit {
@@ -894,6 +1072,329 @@ impl LibraryDb {
             .conn
             .query_row("SELECT COUNT(*) FROM op_log", [], |r| r.get(0))?)
     }
+
+    /// Whether `chunks_vec` KNN search is available in this process.
+    pub fn vec_enabled(&self) -> bool {
+        self.vec_enabled
+    }
+
+    /// Store one text chunk; returns its `chunk_id` (== FTS rowid).
+    pub fn insert_chunk(
+        &mut self,
+        item_id: &str,
+        idx: i64,
+        text: &str,
+        bbox_json: &str,
+    ) -> Result<i64, DbError> {
+        self.conn.execute(
+            "INSERT INTO chunks (item_id, idx, text, bbox) VALUES (?1,?2,?3,?4)",
+            params![item_id, idx, text, bbox_json],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Store a chunk AND its embedding in ONE transaction.
+    ///
+    /// Writing the text row and the vector row separately can leave a chunk
+    /// with text but no embedding (or the reverse) if the process dies
+    /// between the two statements — that chunk then silently drops out of
+    /// one leg of the hybrid search. Here both rows commit or neither does.
+    pub fn upsert_chunk_with_vec(
+        &mut self,
+        item_id: &str,
+        idx: i64,
+        text: &str,
+        bbox_json: &str,
+        embedding: &[i8; 384],
+    ) -> Result<i64, DbError> {
+        if !self.vec_enabled {
+            return Err(DbError::VecUnavailable);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO chunks (item_id, idx, text, bbox) VALUES (?1,?2,?3,?4)",
+            params![item_id, idx, text, bbox_json],
+        )?;
+        let chunk_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO chunks_vec (chunk_id, embedding) VALUES (?1, vec_int8(?2))",
+            params![chunk_id, int8_to_match(embedding)],
+        )?;
+        tx.commit()?;
+        Ok(chunk_id)
+    }
+
+    /// Full chunk record `(item_id, idx, text)`, or `None`.
+    pub fn get_chunk(&self, chunk_id: i64) -> Result<Option<(String, i64, String)>, DbError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT item_id, idx, text FROM chunks WHERE chunk_id = ?1",
+                params![chunk_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    /// BM25 chunk search over `chunks_fts`; `(chunk_id, rank)` best first.
+    pub fn fts_chunks(&self, query: &str, limit: usize) -> Result<Vec<(i64, f32)>, DbError> {
+        let Some(mq) = fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT rowid, rank FROM chunks_fts WHERE chunks_fts MATCH ?1 ORDER BY rank LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![mq, limit.clamp(1, 5000) as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Store an int8 embedding for a chunk (replace). Requires vec support.
+    /// vec0 has no UPSERT, so this is DELETE + INSERT (single writer: atomic).
+    pub fn upsert_chunk_vec(
+        &mut self,
+        chunk_id: i64,
+        embedding: &[i8; 384],
+    ) -> Result<(), DbError> {
+        if !self.vec_enabled {
+            return Err(DbError::VecUnavailable);
+        }
+        self.conn.execute(
+            "DELETE FROM chunks_vec WHERE chunk_id = ?1",
+            params![chunk_id],
+        )?;
+        self.conn.execute(
+            "INSERT INTO chunks_vec (chunk_id, embedding) VALUES (?1, vec_int8(?2))",
+            params![chunk_id, int8_to_match(embedding)],
+        )?;
+        Ok(())
+    }
+
+    /// KNN over `chunks_vec`; `(chunk_id, distance)` nearest first.
+    pub fn knn_chunks(&self, embedding: &[i8; 384], k: usize) -> Result<Vec<(i64, f32)>, DbError> {
+        if !self.vec_enabled {
+            return Err(DbError::VecUnavailable);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT chunk_id, distance FROM chunks_vec WHERE embedding MATCH vec_int8(?1) ORDER BY distance LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![int8_to_match(embedding), k.clamp(1, 500) as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Star or unstar an item.
+    ///
+    /// This is a local UI preference, not a synced document field, so it
+    /// deliberately does NOT append an `op_log` row — otherwise every click
+    /// of the star would sync to other devices and grow the op log.
+    pub fn set_favorite(&mut self, id: &str, favorite: bool) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE items SET is_favorite = ?2 WHERE id = ?1",
+            params![id, i64::from(favorite)],
+        )?;
+        Ok(())
+    }
+
+    /// True when the item is starred.
+    pub fn is_favorite(&self, id: &str) -> Result<bool, DbError> {
+        let v: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT is_favorite FROM items WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(v.unwrap_or(0) != 0)
+    }
+
+    /// Live counts for the left sidebar: totals, favourites, unfiled items,
+    /// and per-collection / per-tag counts.
+    ///
+    /// Computed in one round trip so the sidebar never mixes counts from
+    /// different database snapshots. Trashed items are excluded everywhere.
+    pub fn sidebar_counts(&self) -> Result<SidebarCounts, DbError> {
+        let all: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM items WHERE deleted = 0", [], |r| {
+                    r.get(0)
+                })?;
+        let favorites: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM items WHERE deleted = 0 AND is_favorite = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let unfiled: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM items i
+             WHERE i.deleted = 0
+               AND NOT EXISTS (SELECT 1 FROM item_collections x WHERE x.item_id = i.id)",
+            [],
+            |r| r.get(0),
+        )?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, COUNT(x.item_id)
+             FROM collections c
+             LEFT JOIN item_collections x ON x.collection_id = c.id
+             LEFT JOIN items i ON i.id = x.item_id AND i.deleted = 0
+             GROUP BY c.id
+             ORDER BY c.name COLLATE NOCASE",
+        )?;
+        let collections = stmt
+            .query_map([], |r| {
+                Ok(CollectionCount {
+                    collection_id: r.get(0)?,
+                    count: r.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT t.name, COUNT(x.item_id)
+             FROM tags t
+             LEFT JOIN item_tags x ON x.tag = t.name
+             LEFT JOIN items i ON i.id = x.item_id AND i.deleted = 0
+             GROUP BY t.name
+             ORDER BY t.name COLLATE NOCASE",
+        )?;
+        let tags = stmt
+            .query_map([], |r| {
+                Ok(TagCount {
+                    tag: r.get(0)?,
+                    count: r.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(SidebarCounts {
+            all,
+            favorites,
+            unfiled,
+            collections,
+            tags,
+        })
+    }
+
+    /// Insert or replace a note (Markdown body) for an item.
+    pub fn upsert_note(&mut self, note: &Note) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO notes (id, item_id, body, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(id) DO UPDATE SET
+               body = excluded.body,
+               updated_at = excluded.updated_at",
+            params![
+                note.id,
+                note.item_id,
+                note.body,
+                note.created_at,
+                note.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// All notes for an item, newest first.
+    pub fn list_notes(&self, item_id: &str) -> Result<Vec<Note>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, item_id, body, created_at, updated_at
+             FROM notes WHERE item_id = ?1 ORDER BY updated_at DESC, id DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![item_id], |r| {
+                Ok(Note {
+                    id: r.get(0)?,
+                    item_id: r.get(1)?,
+                    body: r.get(2)?,
+                    created_at: r.get(3)?,
+                    updated_at: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Delete one note. Returns true when a row was removed.
+    pub fn delete_note(&mut self, id: &str) -> Result<bool, DbError> {
+        let n = self
+            .conn
+            .execute("DELETE FROM notes WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    /// Insert or replace a PDF highlight / annotation.
+    pub fn upsert_annotation(&mut self, ann: &Annotation) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO annotations
+                 (id, item_id, chunk_id, page, bbox, text, note, color, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(id) DO UPDATE SET
+               chunk_id = excluded.chunk_id,
+               page = excluded.page,
+               bbox = excluded.bbox,
+               text = excluded.text,
+               note = excluded.note,
+               color = excluded.color,
+               updated_at = excluded.updated_at",
+            params![
+                ann.id,
+                ann.item_id,
+                ann.chunk_id,
+                ann.page,
+                ann.bbox,
+                ann.text,
+                ann.note,
+                ann.color,
+                ann.created_at,
+                ann.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// All annotations for an item, in page order.
+    pub fn list_annotations(&self, item_id: &str) -> Result<Vec<Annotation>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, item_id, chunk_id, page, bbox, text, note, color, created_at, updated_at
+             FROM annotations WHERE item_id = ?1
+             ORDER BY COALESCE(page, 0) ASC, created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![item_id], |r| {
+                Ok(Annotation {
+                    id: r.get(0)?,
+                    item_id: r.get(1)?,
+                    chunk_id: r.get(2)?,
+                    page: r.get(3)?,
+                    bbox: r.get(4)?,
+                    text: r.get(5)?,
+                    note: r.get(6)?,
+                    color: r.get(7)?,
+                    created_at: r.get(8)?,
+                    updated_at: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Delete one annotation. Returns true when a row was removed.
+    pub fn delete_annotation(&mut self, id: &str) -> Result<bool, DbError> {
+        let n = self
+            .conn
+            .execute("DELETE FROM annotations WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
 }
 
 #[cfg(test)]
@@ -1106,5 +1607,267 @@ mod tests {
             LibraryDb::open_ro("/nonexistent-dir-xyz/library.sqlite"),
             Err(DbError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn vec_extension_loads_and_knns() {
+        let mut t = TempDb::new();
+        assert!(t.db.vec_enabled(), "sqlite-vec failed to register");
+
+        // Two chunks with orthogonal embeddings; KNN must return the exact match first.
+        let ia = scholara_models::Item::new(
+            scholara_models::ItemType::Preprint,
+            "alpha beta",
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let ib = scholara_models::Item::new(
+            scholara_models::ItemType::Preprint,
+            "gamma delta",
+            1_700_000_000_000,
+        )
+        .unwrap();
+        t.db.insert_item(&ia).unwrap();
+        t.db.insert_item(&ib).unwrap();
+        let c1 = t.db.insert_chunk(&ia.id, 0, "alpha beta", "[]").unwrap();
+        let c2 = t.db.insert_chunk(&ib.id, 0, "gamma delta", "[]").unwrap();
+        let mut e1 = [0i8; 384];
+        e1[0] = 127;
+        let mut e2 = [0i8; 384];
+        e2[1] = 127;
+        t.db.upsert_chunk_vec(c1, &e1).unwrap();
+        t.db.upsert_chunk_vec(c2, &e2).unwrap();
+
+        let hits = t.db.knn_chunks(&e1, 2).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0, c1, "exact match must rank first, got {hits:?}");
+        assert!(hits[0].1 <= hits[1].1);
+
+        // FTS sees the same chunks.
+        let fts = t.db.fts_chunks("alpha", 10).unwrap();
+        assert_eq!(fts.len(), 1);
+        assert_eq!(fts[0].0, c1);
+    }
+
+    #[test]
+    fn vec_table_declares_cosine_metric() {
+        let t = TempDb::new();
+        let sql: Option<String> =
+            t.db.conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_vec'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+        assert!(
+            sql.as_deref()
+                .unwrap_or_default()
+                .contains("distance_metric=cosine"),
+            "vec0 table must pin the distance metric, got {sql:?}"
+        );
+    }
+
+    #[test]
+    fn upsert_chunk_with_vec_writes_both_atomically() {
+        let mut t = TempDb::new();
+        let item = sample("Atomic paper", None);
+        t.db.insert_item(&item).unwrap();
+        let mut e = [0i8; 384];
+        e[3] = 127;
+        let chunk_id =
+            t.db.upsert_chunk_with_vec(&item.id, 0, "atomic chunk text", "[]", &e)
+                .unwrap();
+        // Both legs of the hybrid search must see the chunk.
+        assert_eq!(
+            t.db.get_chunk(chunk_id).unwrap().unwrap().2,
+            "atomic chunk text"
+        );
+        let knn = t.db.knn_chunks(&e, 5).unwrap();
+        assert_eq!(knn.len(), 1);
+        assert_eq!(knn[0].0, chunk_id);
+        let fts = t.db.fts_chunks("atomic", 5).unwrap();
+        assert_eq!(fts.len(), 1);
+        assert_eq!(fts[0].0, chunk_id);
+    }
+
+    #[test]
+    fn delete_item_removes_chunks_and_vectors() {
+        let mut t = TempDb::new();
+        let item = sample("Doomed paper", None);
+        t.db.insert_item(&item).unwrap();
+        let mut e = [0i8; 384];
+        e[7] = 127;
+        let chunk_id =
+            t.db.upsert_chunk_with_vec(&item.id, 0, "secret chunk text", "[]", &e)
+                .unwrap();
+        // The chunk is searchable before the delete.
+        assert_eq!(t.db.fts_chunks("secret", 5).unwrap().len(), 1);
+        assert_eq!(t.db.knn_chunks(&e, 5).unwrap().len(), 1);
+
+        t.db.delete_item(&item.id, 1_700_000_000_000).unwrap();
+
+        // No orphan text, no orphan FTS row, no orphan vector.
+        assert!(t.db.get_chunk(chunk_id).unwrap().is_none());
+        assert!(
+            t.db.fts_chunks("secret", 5).unwrap().is_empty(),
+            "FTS must not keep a deleted item's chunks"
+        );
+        if t.db.vec_enabled() {
+            assert!(
+                t.db.knn_chunks(&e, 5).unwrap().is_empty(),
+                "vector index must not keep a deleted item's embeddings"
+            );
+        }
+    }
+
+    #[test]
+    fn fts_lone_quote_falls_back_instead_of_erroring() {
+        let mut t = TempDb::new();
+        t.db.insert_item(&sample("Quoted \"paper\"", None)).unwrap();
+        // A lone quote produces no FTS tokens — the query must degrade to a
+        // LIKE scan instead of raising an FTS5 syntax error.
+        let p =
+            t.db.list_items_keyset(
+                None,
+                10,
+                &ItemFilter {
+                    query: Some("\"".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            p.items.len(),
+            1,
+            "LIKE fallback should match a title containing a quote"
+        );
+        // Pure punctuation: still no error, and no match (no title has it).
+        let p =
+            t.db.list_items_keyset(
+                None,
+                10,
+                &ItemFilter {
+                    query: Some("* -".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(p.items.is_empty());
+        // A normal query still uses FTS and finds the item.
+        let p =
+            t.db.list_items_keyset(
+                None,
+                10,
+                &ItemFilter {
+                    query: Some("Quoted".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(p.items.len(), 1);
+    }
+
+    #[test]
+    fn favorite_flag_round_trips_and_counts() {
+        let mut t = TempDb::new();
+        let a = sample("Starred", None);
+        let b = sample("Plain", None);
+        t.db.insert_item(&a).unwrap();
+        t.db.insert_item(&b).unwrap();
+        assert!(!t.db.is_favorite(&a.id).unwrap());
+        t.db.set_favorite(&a.id, true).unwrap();
+        assert!(t.db.is_favorite(&a.id).unwrap());
+        t.db.set_favorite(&a.id, false).unwrap();
+        assert!(!t.db.is_favorite(&a.id).unwrap());
+
+        t.db.set_favorite(&a.id, true).unwrap();
+        let counts = t.db.sidebar_counts().unwrap();
+        assert_eq!(counts.all, 2);
+        assert_eq!(counts.favorites, 1);
+        // Neither item is in a collection.
+        assert_eq!(counts.unfiled, 2);
+        // The star is visible in the list projection.
+        let p =
+            t.db.list_items_keyset(None, 10, &ItemFilter::default())
+                .unwrap();
+        assert_eq!(p.items.iter().filter(|i| i.is_favorite).count(), 1);
+    }
+
+    #[test]
+    fn notes_round_trip() {
+        let mut t = TempDb::new();
+        let item = sample("Noted paper", None);
+        t.db.insert_item(&item).unwrap();
+        let mut note = Note {
+            id: ulid::Ulid::new().to_string(),
+            item_id: item.id.clone(),
+            body: "# Heading\n\nsome **markdown**".into(),
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_000_000,
+        };
+        t.db.upsert_note(&note).unwrap();
+        let notes = t.db.list_notes(&item.id).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].body.contains("markdown"));
+
+        // Update in place.
+        note.body = "edited".into();
+        note.updated_at = 1_700_000_001_000;
+        t.db.upsert_note(&note).unwrap();
+        let notes = t.db.list_notes(&item.id).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].body, "edited");
+
+        assert!(t.db.delete_note(&note.id).unwrap());
+        assert!(t.db.list_notes(&item.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn annotations_round_trip() {
+        let mut t = TempDb::new();
+        let item = sample("Annotated paper", None);
+        t.db.insert_item(&item).unwrap();
+        let ann = Annotation {
+            id: ulid::Ulid::new().to_string(),
+            item_id: item.id.clone(),
+            chunk_id: None,
+            page: Some(3),
+            bbox: "[[10,20,30,40]]".into(),
+            text: "highlighted span".into(),
+            note: "why this matters".into(),
+            color: Some("#ffcc00".into()),
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_000_000,
+        };
+        t.db.upsert_annotation(&ann).unwrap();
+        let anns = t.db.list_annotations(&item.id).unwrap();
+        assert_eq!(anns.len(), 1);
+        assert_eq!(anns[0].page, Some(3));
+        assert_eq!(anns[0].text, "highlighted span");
+        assert!(t.db.delete_annotation(&ann.id).unwrap());
+        assert!(t.db.list_annotations(&item.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn hlc_resumes_past_corrupt_entry() {
+        // A corrupt op_log row must not poison the clock: MAX() is a
+        // lexicographic MAX over TEXT, so a garbage row can win it.
+        let t = TempDb::new();
+        t.db.conn
+            .execute(
+                "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+                 VALUES ('9999999999999999-999999-x', 'x', 'items', 'i', '{}', 0)",
+                [],
+            )
+            .unwrap();
+        // Reopening must not adopt the absurd timestamp.
+        let st = HlcState::from_max_hlc(&t.db.conn).unwrap();
+        assert!(
+            st.last_ms <= now_ms() + MAX_CLOCK_SKEW_MS,
+            "clock adopted a corrupt entry: {}",
+            st.last_ms
+        );
     }
 }

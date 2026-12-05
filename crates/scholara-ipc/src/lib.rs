@@ -9,6 +9,8 @@
 //! server streams `{"jsonrpc":"2.0","method":"event","params":{...}}`
 //! until disconnect). `Client` is reused by `scholara-cli` and tests.
 
+pub mod backend;
+
 use interprocess::local_socket::{
     GenericFilePath, ListenerOptions, Name, ToFsName,
     tokio::{Stream, prelude::*},
@@ -65,10 +67,27 @@ pub struct RpcError {
 pub struct RpcResponse {
     pub jsonrpc: String,
     pub id: Value,
+    /// The result value.
+    ///
+    /// `deserialize_with = "deserialize_some"` is essential: a plain
+    /// `Option<Value>` deserializes a JSON `null` into `None`, which makes a
+    /// legitimate `null` result (e.g. "no such item") look like a missing
+    /// envelope and fail the client with "bad response envelope".
+    #[serde(default, deserialize_with = "deserialize_some")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
+}
+
+/// Deserialize a possibly-null value into `Some(value)` — keeps an explicit
+/// JSON `null` distinguishable from an absent field.
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 async fn write_frame(w: &mut (impl AsyncWriteExt + Unpin), body: &[u8]) -> Result<(), IpcError> {
@@ -206,6 +225,15 @@ async fn handle_conn(stream: Stream, engine: Arc<AppEngine>) -> Result<(), IpcEr
                             .map_err(|e| IpcError::Protocol(format!("bad item: {e}")))?;
                         match engine.upsert_item(&item) {
                             Ok(entry) => { let b = ok(&req.id, serde_json::to_value(entry)?); write_frame(&mut writer, &b).await?; }
+                            Err(e) => { let b = err(&req.id, -32000, e.to_string()); write_frame(&mut writer, &b).await?; }
+                        }
+                    }
+                    "library.get_item" => {
+                        let Some(id) = req.params.get("id").and_then(Value::as_str) else {
+                            let b = bad_params(&req.id, "need id"); write_frame(&mut writer, &b).await?; continue;
+                        };
+                        match engine.get_item(id) {
+                            Ok(item) => { let b = ok(&req.id, serde_json::to_value(item)?); write_frame(&mut writer, &b).await?; }
                             Err(e) => { let b = err(&req.id, -32000, e.to_string()); write_frame(&mut writer, &b).await?; }
                         }
                     }

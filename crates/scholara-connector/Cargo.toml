@@ -10,14 +10,18 @@ path = "src/main.rs"
 
 [dependencies]
 scholara-core = { path = "../scholara-core" }
+scholara-bib = { path = "../scholara-bib" }
 scholara-models = { path = "../scholara-models" }
+scholara-ipc = { path = "../scholara-ipc" }
 axum = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tower-http = { workspace = true }
 serde = { workspace = true }
+thiserror = { workspace = true }
 serde_json = { workspace = true }
 ulid = { workspace = true }
+mimalloc = { workspace = true }
 
 [dev-dependencies]
 reqwest = { workspace = true }

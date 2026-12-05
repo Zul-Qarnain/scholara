@@ -4,4 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["pdfium"]
+# The native PDFium backend. Compiling this crate never needs the PDFium
+# shared library — only *running* `PdfiumBackend` does. Disable it to build
+# a pure-trait crate (e.g. on a machine without PDFium).
+pdfium = ["dep:pdfium-render"]
+
 [dependencies]
+thiserror = { workspace = true }
+# The `sync` feature makes `Pdfium`/`PdfDocument` `Send + Sync`, which lets the
+# process-wide PDFium bindings live in a `static` (see `pdfium_backend`).
+pdfium-render = { workspace = true, optional = true, features = ["sync"] }
+scholara-ai = { path = "../scholara-ai" }

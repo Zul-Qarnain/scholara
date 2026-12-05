@@ -1,11 +1,18 @@
 //! `scholara` CLI: list/add/delete/collections + foreground IPC serve.
 //!
-//! The daemon (`scholara-d`) is the long-running sibling; this CLI is for
-//! one-shot commands. RAM discipline: stream output, never buffer tables.
+//! Single-writer discipline (AGENTS.md §3.2): `scholara-d` owns
+//! `library.sqlite` for writing. This CLI therefore ROUTES EVERY MUTATION
+//! over `scholara-ipc` to the running daemon and never opens a competing
+//! read-write connection. `--standalone` is the explicit escape hatch for
+//! one-off use with no daemon running — it makes THIS process the sole
+//! writer for the library file.
+//!
+//! Reads are always safe: they open the database READ-ONLY, which does not
+//! conflict with the daemon's writer.
 
 use clap::{Parser, Subcommand};
-use scholara_models::{Collection, Item, ItemFilter};
-use std::path::PathBuf;
+use scholara_models::{Collection, Item, ItemFilter, OpLogEntry, deep_link};
+use std::path::{Path, PathBuf};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -17,6 +24,15 @@ struct Cli {
     /// Library database path.
     #[arg(long, global = true, default_value = "./library.sqlite")]
     db: PathBuf,
+    /// IPC socket of the running `scholara-d` daemon.
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
+    /// Write directly to the database instead of routing through the daemon.
+    ///
+    /// Use this ONLY when no `scholara-d` is running: it makes this process
+    /// the single writer for the library file.
+    #[arg(long, global = true)]
+    standalone: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -29,7 +45,7 @@ enum Cmd {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
-    /// List items (keyset pages as JSON).
+    /// List items (keyset pages as JSON). Read-only.
     List {
         #[arg(long)]
         query: Option<String>,
@@ -54,6 +70,75 @@ enum Cmd {
     },
 }
 
+/// Where a mutation is routed.
+enum Writer {
+    /// Routed to the running daemon over IPC — the daemon is the single writer.
+    Daemon(scholara_ipc::Client),
+    /// This process is the single writer (explicit `--standalone`).
+    Local(scholara_core::AppEngine),
+}
+
+impl Writer {
+    async fn upsert_item(&mut self, item: &Item) -> Result<OpLogEntry, String> {
+        match self {
+            Writer::Daemon(c) => {
+                let v = c
+                    .request("library.upsert", serde_json::json!({ "item": item }))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_value(v).map_err(|e| e.to_string())
+            }
+            Writer::Local(e) => e.upsert_item(item).map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn delete_item(&mut self, id: &str, now_millis: i64) -> Result<OpLogEntry, String> {
+        match self {
+            Writer::Daemon(c) => {
+                let v = c
+                    .request(
+                        "library.delete",
+                        serde_json::json!({ "id": id, "now_millis": now_millis }),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_value(v).map_err(|e| e.to_string())
+            }
+            Writer::Local(e) => e.delete_item(id, now_millis).map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn upsert_collection(
+        &mut self,
+        col: &Collection,
+        now_millis: i64,
+    ) -> Result<OpLogEntry, String> {
+        match self {
+            Writer::Daemon(c) => {
+                let v = c
+                    .request(
+                        "library.collections.upsert",
+                        serde_json::json!({ "collection": col, "now_millis": now_millis }),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_value(v).map_err(|e| e.to_string())
+            }
+            Writer::Local(e) => e
+                .upsert_collection(col, now_millis)
+                .map_err(|e| e.to_string()),
+        }
+    }
+}
+
+/// Everything the command handlers need, split out of `Cli` so the
+/// subcommand's own fields can be moved without borrowing the whole CLI.
+struct Ctx {
+    db: PathBuf,
+    socket: Option<PathBuf>,
+    standalone: bool,
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -69,27 +154,61 @@ fn default_socket() -> PathBuf {
     PathBuf::from(format!("/tmp/scholara-{user}.sock"))
 }
 
+/// Connect to the running daemon, with an actionable error when it is down.
+async fn connect_daemon(sock: &Path, db: &Path) -> Result<scholara_ipc::Client, String> {
+    match scholara_ipc::Client::connect(sock).await {
+        Ok(c) => Ok(c),
+        Err(e) => Err(format!(
+            "no scholara-d listening on {} ({e})\n\
+             hint: start the daemon with `scholara-d --db {}`, or pass --standalone to write directly",
+            sock.display(),
+            db.display()
+        )),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    let engine = scholara_core::AppEngine::open(&cli.db).unwrap_or_else(|e| {
-        eprintln!("open db {}: {e}", cli.db.display());
-        std::process::exit(1);
-    });
-    match cli.cmd {
+    let Cli {
+        db,
+        socket,
+        standalone,
+        cmd,
+    } = cli;
+    let ctx = Ctx {
+        db,
+        socket,
+        standalone,
+    };
+    match cmd {
+        // `serve` IS the daemon: it owns the write connection by definition.
         Cmd::Serve { socket } => {
             let sock = socket.unwrap_or_else(default_socket);
-            eprintln!("scholara serve {} db={}", sock.display(), cli.db.display());
+            let engine = scholara_core::AppEngine::open(&ctx.db).unwrap_or_else(|e| {
+                eprintln!("open db {}: {e}", ctx.db.display());
+                std::process::exit(1);
+            });
+            eprintln!("scholara serve {} db={}", sock.display(), ctx.db.display());
             if let Err(e) = scholara_ipc::serve(&sock, std::sync::Arc::new(engine)).await {
                 eprintln!("serve: {e}");
                 std::process::exit(1);
             }
         }
+        // Reads are read-only: never conflicts with the daemon's writer.
         Cmd::List { query, limit } => {
             let filter = ItemFilter {
                 query,
                 ..Default::default()
             };
+            let engine = scholara_core::AppEngine::open_ro(&ctx.db).unwrap_or_else(|e| {
+                eprintln!(
+                    "open db {} read-only: {e}\nhint: create it first with `scholara-d --db {}`",
+                    ctx.db.display(),
+                    ctx.db.display()
+                );
+                std::process::exit(1);
+            });
             match engine.list_items(None, limit, &filter) {
                 Ok(page) => println!("{}", serde_json::to_string_pretty(&page).unwrap()),
                 Err(e) => {
@@ -98,6 +217,7 @@ async fn main() {
                 }
             }
         }
+        // Mutations: route through the daemon unless --standalone.
         Cmd::Add { title, kind, year } => {
             let item_type = match kind.as_deref() {
                 None => scholara_models::ItemType::Preprint,
@@ -114,10 +234,11 @@ async fn main() {
                 std::process::exit(2);
             });
             item.year = year;
-            match engine.upsert_item(&item) {
+            let mut writer = open_writer(&ctx).await;
+            match writer.upsert_item(&item).await {
                 Ok(entry) => println!(
                     "{}",
-                    serde_json::json!({"id": item.id, "hlc": entry.hlc, "deep_link": format!("scholara://item/{}", item.id)})
+                    serde_json::json!({"id": item.id, "hlc": entry.hlc, "deep_link": deep_link(&item.id)})
                 ),
                 Err(e) => {
                     eprintln!("add: {e}");
@@ -125,26 +246,54 @@ async fn main() {
                 }
             }
         }
-        Cmd::Delete { id } => match engine.delete_item(&id, now_ms()) {
-            Ok(entry) => println!("{}", serde_json::json!({"deleted": id, "hlc": entry.hlc})),
-            Err(e) => {
-                eprintln!("delete: {e}");
-                std::process::exit(1);
+        Cmd::Delete { id } => {
+            let mut writer = open_writer(&ctx).await;
+            match writer.delete_item(&id, now_ms()).await {
+                Ok(entry) => println!("{}", serde_json::json!({"deleted": id, "hlc": entry.hlc})),
+                Err(e) => {
+                    eprintln!("delete: {e}");
+                    std::process::exit(1);
+                }
             }
-        },
+        }
         Cmd::Collection { name, parent } => {
             let col = Collection {
                 id: ulid_id(),
                 name,
                 parent_id: parent,
             };
-            match engine.upsert_collection(&col, now_ms()) {
+            let mut writer = open_writer(&ctx).await;
+            match writer.upsert_collection(&col, now_ms()).await {
                 Ok(entry) => println!("{}", serde_json::json!({"id": col.id, "hlc": entry.hlc})),
                 Err(e) => {
                     eprintln!("collection: {e}");
                     std::process::exit(1);
                 }
             }
+        }
+    }
+}
+
+/// Build the mutation writer: the daemon over IPC, or this process when
+/// `--standalone` says it is the only writer.
+async fn open_writer(ctx: &Ctx) -> Writer {
+    if ctx.standalone {
+        let engine = scholara_core::AppEngine::open(&ctx.db).unwrap_or_else(|e| {
+            eprintln!("open db {}: {e}", ctx.db.display());
+            std::process::exit(1);
+        });
+        eprintln!(
+            "standalone mode: this process is the single writer for {}",
+            ctx.db.display()
+        );
+        return Writer::Local(engine);
+    }
+    let sock = ctx.socket.clone().unwrap_or_else(default_socket);
+    match connect_daemon(&sock, &ctx.db).await {
+        Ok(c) => Writer::Daemon(c),
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
         }
     }
 }

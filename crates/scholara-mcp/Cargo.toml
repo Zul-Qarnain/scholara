@@ -8,12 +8,14 @@ license.workspace = true
 scholara-core = { path = "../scholara-core" }
 scholara-bib = { path = "../scholara-bib" }
 scholara-models = { path = "../scholara-models" }
+scholara-ipc = { path = "../scholara-ipc" }
 rmcp = { workspace = true, features = ["server", "transport-io"] }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = { workspace = true }
 thiserror = { workspace = true }
+mimalloc = { workspace = true }
 
 [[bin]]
 name = "scholara-mcp"

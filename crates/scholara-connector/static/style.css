@@ -1,0 +1,75 @@
+:root {
+  --bg: #1f2937; --bg2: #111827; --card: #283344; --fg: #f9fafb;
+  --mut: #9ca3af; --line: #374151; --acc: #7dd3fc; --good: #6ee7b7; --bad: #fca5a5;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .85em; }
+.muted { color: var(--mut); } .small { font-size: .85rem; }
+
+.topbar { display: flex; align-items: center; gap: .75rem; padding: .7rem 1rem;
+  background: var(--bg2); border-bottom: 1px solid var(--line);
+  position: sticky; top: 0; z-index: 10; }
+.brand { height: 34px; }
+.brand-text { display: flex; flex-direction: column; line-height: 1.1; }
+.brand-text strong { font-size: 1.05rem; }
+.brand-text span { color: var(--mut); font-size: .75rem; }
+.searchbox { flex: 1; max-width: 560px; margin: 0 auto; }
+.searchbox input { width: 100%; padding: .5rem .9rem; border-radius: .6rem;
+  border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--mut); }
+.dot.ok { background: var(--good); } .dot.bad { background: var(--bad); }
+
+.btn { background: transparent; color: var(--fg); border: 1px solid var(--line);
+  border-radius: .55rem; padding: .45rem .9rem; cursor: pointer; font-size: .9rem; }
+.btn:hover { border-color: var(--acc); }
+.btn.primary { background: var(--acc); border-color: var(--acc); color: #082f49; font-weight: 600; }
+
+.addbar { display: flex; gap: .5rem; align-items: center; padding: .7rem 1rem;
+  background: var(--bg2); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.addbar.hidden { display: none; }
+.addbar input, .addbar select { padding: .45rem .6rem; border-radius: .5rem;
+  border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+#f-title { flex: 2; min-width: 200px; } #f-url { flex: 1; min-width: 160px; }
+#f-year { width: 90px; }
+.msg { font-size: .85rem; color: var(--mut); }
+
+.layout { display: grid; grid-template-columns: 240px 1fr 340px; gap: 1rem;
+  padding: 1rem; max-width: 1400px; margin: 0 auto; align-items: start; }
+.side h3, .details h3 { font-size: .8rem; text-transform: uppercase;
+  letter-spacing: .06em; color: var(--mut); margin: 1.2rem 0 .4rem; }
+.side h3:first-child { margin-top: 0; }
+.stats { font-size: 1.6rem; font-weight: 700; }
+.stats small { display: block; font-size: .8rem; color: var(--mut); font-weight: 400; }
+.tags { display: flex; flex-wrap: wrap; gap: .35rem; }
+.tag { background: var(--card); border: 1px solid var(--line); border-radius: 999px;
+  padding: .1rem .6rem; font-size: .8rem; cursor: pointer; }
+.tag:hover, .tag.on { border-color: var(--acc); }
+
+.list-head { display: flex; align-items: baseline; gap: .75rem; }
+.list-head h2 { margin: .2rem 0 1rem; font-size: 1.4rem; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: .7rem;
+  padding: .8rem 1rem; margin-bottom: .7rem; cursor: pointer; }
+.card:hover { border-color: var(--acc); }
+.card.sel { border-color: var(--acc); box-shadow: 0 0 0 1px var(--acc); }
+.card h3 { margin: 0 0 .25rem; font-size: 1.02rem; }
+.card .meta { color: var(--mut); font-size: .85rem; margin-bottom: .4rem; }
+.card .tags { margin-top: .35rem; }
+.pill { display: inline-block; background: #164e63; border-radius: .4rem;
+  padding: 0 .5rem; margin: 0 .25rem .25rem 0; font-size: .78rem; }
+
+.details { background: var(--bg2); border: 1px solid var(--line); border-radius: .7rem;
+  padding: 1rem; position: sticky; top: 70px; max-height: calc(100vh - 90px); overflow: auto; }
+.details .empty { color: var(--mut); }
+.details h2 { font-size: 1.2rem; margin: 0 0 .3rem; }
+.kv { display: grid; grid-template-columns: 90px 1fr; gap: .2rem .6rem; font-size: .88rem; margin: .7rem 0; }
+.kv dt { color: var(--mut); } .kv dd { margin: 0; overflow-wrap: anywhere; }
+.row { display: flex; gap: .5rem; margin-top: .8rem; flex-wrap: wrap; }
+pre.cite { white-space: pre-wrap; background: var(--bg); border: 1px solid var(--line);
+  border-radius: .5rem; padding: .6rem; font-size: .78rem; max-height: 220px; overflow: auto; }
+
+@media (max-width: 1000px) {
+  .layout { grid-template-columns: 1fr; }
+  .details { position: static; max-height: none; }
+}

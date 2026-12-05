@@ -8,6 +8,7 @@ license.workspace = true
 scholara-core = { path = "../scholara-core" }
 scholara-models = { path = "../scholara-models" }
 tokio = { workspace = true }
+tokio-stream = { workspace = true }
 interprocess = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -48,6 +48,20 @@ impl AppEngine {
         })
     }
 
+    /// Open `library.sqlite` READ-ONLY for fast, lock-free reads.
+    ///
+    /// A reader never writes, so it is safe to run alongside the daemon's
+    /// writer — this is the path the CLI and the desktop app use for list
+    /// queries. The file must already exist (created by [`AppEngine::open`]);
+    /// a read-only open cannot create the schema.
+    pub fn open_ro(db_path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        Ok(Self {
+            db: Mutex::new(LibraryDb::open_ro(db_path)?),
+            events: broadcast::channel(64).0,
+            heavy: Arc::new(Semaphore::new(2)),
+        })
+    }
+
     /// Subscribe to `DomainEvent`s broadcast after every committed mutation.
     pub fn subscribe(&self) -> broadcast::Receiver<DomainEvent> {
         self.events.subscribe()

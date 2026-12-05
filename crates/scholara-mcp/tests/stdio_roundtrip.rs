@@ -17,6 +17,9 @@ impl Proc {
         let mut child = Command::new(env!("CARGO_BIN_EXE_scholara-mcp"))
             .arg("--db")
             .arg(&db)
+            // No daemon is running for this test, so the server is the sole
+            // writer of its own database (AGENTS.md §3.2).
+            .arg("--standalone")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

@@ -17,6 +17,7 @@ use rmcp::{
     transport::stdio,
 };
 use scholara_core::AppEngine;
+use scholara_ipc::backend::{LibraryBackend, LocalBackend};
 use scholara_models::ItemType;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,23 +26,33 @@ use std::sync::Arc;
 /// Shared server state.
 #[derive(Clone)]
 pub struct ScholaraMcp {
-    engine: Arc<AppEngine>,
+    backend: Arc<dyn LibraryBackend>,
 }
 
 impl ScholaraMcp {
-    /// Wrap an already-opened engine.
+    /// Wrap an already-opened engine (this process owns the database).
     pub fn new(engine: Arc<AppEngine>) -> Self {
-        Self { engine }
+        Self::with_backend(Arc::new(LocalBackend::new(engine)))
     }
 
-    fn search_library(&self, args: SearchArgs) -> Result<CallToolResult, McpError> {
+    /// Wrap any backend — including the IPC proxy to `scholara-d`.
+    ///
+    /// AGENTS.md §3.2: `scholara-mcp` must not open a second read-write
+    /// connection while `scholara-d` is running.
+    #[must_use]
+    pub fn with_backend(backend: Arc<dyn LibraryBackend>) -> Self {
+        Self { backend }
+    }
+
+    async fn search_library(&self, args: SearchArgs) -> Result<CallToolResult, McpError> {
         let filter = scholara_models::ItemFilter {
             query: args.query,
             ..Default::default()
         };
         let page = self
-            .engine
-            .list_items(None, args.limit.unwrap_or(20).clamp(1, 50), &filter)
+            .backend
+            .list_items(None, args.limit.unwrap_or(20).clamp(1, 50), filter)
+            .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let items: Vec<Value> = page
             .items
@@ -58,12 +69,12 @@ impl ScholaraMcp {
         ))
     }
 
-    fn get_item(&self, args: GetArgs) -> Result<CallToolResult, McpError> {
-        match self.engine.get_item(&args.id) {
-            Ok(Some(item)) => Ok(text(
+    async fn get_item(&self, args: GetArgs) -> Result<CallToolResult, McpError> {
+        match self.backend.get_item(args.id.clone()).await {
+            Ok(Some(item)) if !item.deleted => Ok(text(
                 json!({"item": item, "deep_link": deep_link(&item.id)}),
             )),
-            Ok(None) => Err(McpError::invalid_params(
+            Ok(_) => Err(McpError::invalid_params(
                 format!("unknown item {}", args.id),
                 None,
             )),
@@ -71,7 +82,7 @@ impl ScholaraMcp {
         }
     }
 
-    fn add_paper(&self, args: AddArgs) -> Result<CallToolResult, McpError> {
+    async fn add_paper(&self, args: AddArgs) -> Result<CallToolResult, McpError> {
         let title = args.title.trim().to_owned();
         if title.is_empty() {
             return Err(McpError::invalid_params("title must not be empty", None));
@@ -85,18 +96,20 @@ impl ScholaraMcp {
         let mut item = scholara_models::Item::new(item_type, title, now_ms())
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         item.year = args.year;
+        let item_id = item.id.clone();
         let entry = self
-            .engine
-            .upsert_item(&item)
+            .backend
+            .upsert_item(item)
+            .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         Ok(text(
-            json!({"id": item.id, "hlc": entry.hlc, "deep_link": deep_link(&item.id)}),
+            json!({"id": item_id, "hlc": entry.hlc, "deep_link": deep_link(&item_id)}),
         ))
     }
 
-    fn get_citation_graph(&self, args: GraphArgs) -> Result<CallToolResult, McpError> {
+    async fn get_citation_graph(&self, args: GraphArgs) -> Result<CallToolResult, McpError> {
         let _depth = args.depth.unwrap_or(1).clamp(1, 3);
-        match self.engine.get_item(&args.id) {
+        match self.backend.get_item(args.id.clone()).await {
             Ok(Some(_)) => Ok(text(json!({"nodes": [{"id": args.id}], "edges": []}))),
             Ok(None) => Err(McpError::invalid_params(
                 format!("unknown item {}", args.id),
@@ -106,12 +119,12 @@ impl ScholaraMcp {
         }
     }
 
-    fn export_bibliography(&self, args: ExportArgs) -> Result<CallToolResult, McpError> {
+    async fn export_bibliography(&self, args: ExportArgs) -> Result<CallToolResult, McpError> {
         let mut items = Vec::with_capacity(args.ids.len());
         for id in &args.ids {
-            match self.engine.get_item(id) {
-                Ok(Some(item)) => items.push(item),
-                Ok(None) => {
+            match self.backend.get_item(id.clone()).await {
+                Ok(Some(item)) if !item.deleted => items.push(item),
+                Ok(_) => {
                     return Err(McpError::invalid_params(format!("unknown item {id}"), None));
                 }
                 Err(e) => return Err(McpError::internal_error(e.to_string(), None)),
@@ -237,17 +250,17 @@ impl ServerHandler for ScholaraMcp {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         match request.name.as_ref() {
-            "search_library" => self.search_library(parse(request.arguments)?),
-            "get_item" => self.get_item(parse(request.arguments)?),
-            "add_paper" => self.add_paper(parse(request.arguments)?),
-            "get_citation_graph" => self.get_citation_graph(parse(request.arguments)?),
+            "search_library" => self.search_library(parse(request.arguments)?).await,
+            "get_item" => self.get_item(parse(request.arguments)?).await,
+            "add_paper" => self.add_paper(parse(request.arguments)?).await,
+            "get_citation_graph" => self.get_citation_graph(parse(request.arguments)?).await,
             "get_paper_chunks" => Err(internal(
                 "unimplemented in v0: chunk store lands with scholara-pdf (spec 02)",
             )),
             "create_annotation" => Err(internal(
                 "unimplemented in v0: annotation store (spec 01 follow-up)",
             )),
-            "export_bibliography" => self.export_bibliography(parse(request.arguments)?),
+            "export_bibliography" => self.export_bibliography(parse(request.arguments)?).await,
             "compare_papers" => Err(internal(
                 "unimplemented in v0: int8 embeddings land with scholara-ai (spec 02)",
             )),
@@ -261,7 +274,14 @@ impl ServerHandler for ScholaraMcp {
 
 /// Serve MCP over stdio (default transport per Spec 03).
 pub async fn serve_stdio(engine: Arc<AppEngine>) -> Result<(), std::io::Error> {
-    let service = ScholaraMcp::new(engine)
+    serve_stdio_with_backend(Arc::new(LocalBackend::new(engine))).await
+}
+
+/// Serve MCP over stdio over any backend (local engine or the IPC proxy).
+pub async fn serve_stdio_with_backend(
+    backend: Arc<dyn LibraryBackend>,
+) -> Result<(), std::io::Error> {
+    let service = ScholaraMcp::with_backend(backend)
         .serve(stdio())
         .await
         .map_err(std::io::Error::other)?;
