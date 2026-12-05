@@ -247,9 +247,11 @@ impl ScholaraApp {
 
     /// Select an item and load its detail record.
     fn select(&mut self, id: String, cx: &mut Context<Self>) {
+        tracing::info!(item = %id, "selecting item");
         let Some(store) = self.store.clone() else {
             return;
         };
+        let log_id = id.clone();
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -263,6 +265,7 @@ impl ScholaraApp {
 
             let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
                 let (item, notes, annotations) = result;
+                tracing::info!(item = %log_id, ok = item.is_ok(), "item loaded");
                 if let Ok(item) = item {
                     this.selected = item;
                     this.notes = notes.unwrap_or_default();
@@ -399,6 +402,22 @@ impl ScholaraApp {
                             .child("⚙"),
                     ),
             )
+            .when(!self.status_message.is_empty(), |this| {
+                this.child(
+                    div()
+                        .h(px(24.))
+                        .w_full()
+                        .px(px(16.))
+                        .bg(palette::bar_bg())
+                        .border_t_1()
+                        .border_color(palette::border())
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.))
+                        .text_color(palette::text_muted())
+                        .child(self.status_message.clone()),
+                )
+            })
     }
 
     /// A flat, clickable button.
@@ -704,6 +723,7 @@ impl ScholaraApp {
                         })),
                 )
                 .on_click(move |_, _window, cx| {
+                    tracing::info!(item = %id, "library card clicked");
                     entity.update(cx, |this, cx| this.select(id.clone(), cx));
                 })
         });
