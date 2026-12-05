@@ -118,13 +118,19 @@ impl PdfPane {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let rendered = doc.render_page(page, scale)?;
-                    let file = write_page_png(&path, page, scale, &rendered)?;
+                    let rendered = match doc.render_page(page, scale) {
+                        Ok(rendered) => rendered,
+                        Err(e) => return Err((doc, e)),
+                    };
+                    let file = match write_page_png(&path, page, scale, &rendered) {
+                        Ok(file) => file,
+                        Err(e) => return Err((doc, e)),
+                    };
                     let text = doc
                         .extract_text(page)
                         .map(|t| t.text)
                         .unwrap_or_default();
-                    Ok::<_, PdfError>((doc, file, rendered, text))
+                    Ok((doc, file, rendered, text))
                 })
                 .await;
 
@@ -139,7 +145,7 @@ impl PdfPane {
                         this.status = status;
                         cx.notify();
                     }
-                    Err(e) => {
+                    Err((doc, e)) => {
                         this.doc = Some(doc);
                         this.error = Some(e.to_string());
                         cx.notify();
@@ -152,7 +158,7 @@ impl PdfPane {
 
     /// Move to another page.
     pub fn goto_page(&mut self, page: u32, cx: &mut Context<Self>) {
-        if page >= self.page_count {
+        if page as usize >= self.page_count {
             return;
         }
         self.page = page;
@@ -161,7 +167,7 @@ impl PdfPane {
 
     /// Next page, if there is one.
     pub fn next_page(&mut self, cx: &mut Context<Self>) {
-        if self.page + 1 < self.page_count {
+        if ((self.page + 1) as usize) < self.page_count {
             self.goto_page(self.page + 1, cx);
         }
     }
@@ -244,6 +250,7 @@ impl PdfPane {
 
 impl Render for PdfPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity();
         let toolbar = div()
             .h(px(36.))
             .px(px(10.))
@@ -263,16 +270,16 @@ impl Render for PdfPane {
                         self.page_count.max(1)
                     )),
             )
-            .child(self.tool_button("◀", "prev-page", |pane, cx| pane.prev_page(cx)))
-            .child(self.tool_button("▶", "next-page", |pane, cx| pane.next_page(cx)))
-            .child(self.tool_button("−", "zoom-out", |pane, cx| pane.zoom_by(-1, cx)))
+            .child(self.tool_button("◀", "prev-page", entity.clone(), |pane, cx| pane.prev_page(cx)))
+            .child(self.tool_button("▶", "next-page", entity.clone(), |pane, cx| pane.next_page(cx)))
+            .child(self.tool_button("−", "zoom-out", entity.clone(), |pane, cx| pane.zoom_by(-1, cx)))
             .child(
                 div()
                     .text_size(px(11.))
                     .text_color(palette::text_faint())
                     .child(format!("{:.0}%", self.zoom_factor() * 100.0)),
             )
-            .child(self.tool_button("+", "zoom-in", |pane, cx| pane.zoom_by(1, cx)))
+            .child(self.tool_button("+", "zoom-in", entity.clone(), |pane, cx| pane.zoom_by(1, cx)))
             .child(
                 div()
                     .flex_1()
@@ -280,11 +287,12 @@ impl Render for PdfPane {
                     .text_color(palette::text_faint())
                     .child(self.status.clone()),
             )
-            .child(self.tool_button("★ Highlight", "save-highlight", |pane, cx| {
+            .child(self.tool_button("★ Highlight", "save-highlight", entity.clone(), |pane, cx| {
                 pane.save_highlight(cx)
             }));
 
         let mut body = div()
+            .id("pdf-page-scroll")
             .flex_1()
             .overflow_y_scroll()
             .p(px(16.))
@@ -352,9 +360,9 @@ impl PdfPane {
         &self,
         label: &str,
         id: &str,
+        entity: Entity<PdfPane>,
         action: impl Fn(&mut PdfPane, &mut Context<PdfPane>) + 'static,
     ) -> impl IntoElement {
-        let entity: Entity<PdfPane> = self.entity();
         div()
             .id(id.to_string())
             .h(px(24.))

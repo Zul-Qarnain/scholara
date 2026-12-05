@@ -173,10 +173,11 @@ impl ScholaraApp {
             return;
         }
         let item_id = self.selected.as_ref().map(|item| item.id.clone());
+        let shown = path.clone();
         let pane = cx.new(|cx| PdfPane::open(path, item_id, cx));
         self.pdf = Some(pane);
         self.workspace = Workspace::Pdf;
-        self.status_message = format!("Opened {}", path.display());
+        self.status_message = format!("Opened {}", shown.display());
         cx.notify();
     }
 
@@ -708,7 +709,7 @@ impl ScholaraApp {
         let pdf_tab = self.pdf.as_ref().map(|pane| {
             let title = pane.read(cx).title();
             self.tab(
-                &title,
+                title,
                 self.workspace == Workspace::Pdf,
                 "tab-pdf",
                 entity.clone(),
@@ -719,8 +720,8 @@ impl ScholaraApp {
         let content: gpui::Div = match self.workspace {
             Workspace::Library => self.library(entity.clone(), cx),
             Workspace::Pdf => match &self.pdf {
-                Some(pane) => gpui::Div::new().child(pane.clone()),
-                None => gpui::Div::new().child(
+                Some(pane) => div().child(pane.clone()),
+                None => div().child(
                     div()
                         .p(px(16.))
                         .text_size(px(12.))
@@ -755,12 +756,12 @@ impl ScholaraApp {
     /// A workspace tab.
     fn tab(
         &self,
-        label: &str,
+        label: impl Into<gpui::SharedString>,
         active: bool,
         id: &str,
         entity: Entity<ScholaraApp>,
         action: impl Fn(&mut ScholaraApp, &mut Context<Self>) + 'static,
-    ) -> gpui::Div {
+    ) -> impl IntoElement {
         div()
             .id(id.to_string())
             .h(px(22.))
@@ -780,14 +781,14 @@ impl ScholaraApp {
                 palette::text_muted()
             })
             .cursor_pointer()
-            .child(label.to_string())
+            .child(label.into())
             .on_click(move |_, _window, cx| {
                 entity.update(cx, |this, cx| action(this, cx));
             })
     }
 
     /// The centre pane: the library list.
-    fn library(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn library(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> gpui::Div {
         let selected_id = self.selected.as_ref().map(|i| i.id.clone());
         let title = match self.scope {
             Scope::All => "Library".to_string(),

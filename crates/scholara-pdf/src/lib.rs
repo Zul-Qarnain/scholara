@@ -286,10 +286,17 @@ impl RenderedPage {
 /// the reader (and its tests) can run headless — see [`fake::FakeBackend`].
 pub trait PdfBackend: Send + Sync {
     /// Load a document from a file on disk.
-    fn open(path: &Path) -> Result<Self, PdfError>;
+    ///
+    /// `Self: Sized` keeps the trait object safe: a backend is constructed
+    /// from its concrete type and then used through `dyn PdfBackend`.
+    fn open(path: &Path) -> Result<Self, PdfError>
+    where
+        Self: Sized;
 
     /// Load a document from an in-memory buffer.
-    fn open_bytes(bytes: &[u8]) -> Result<Self, PdfError>;
+    fn open_bytes(bytes: &[u8]) -> Result<Self, PdfError>
+    where
+        Self: Sized;
 
     /// Number of pages in the document.
     fn page_count(&self) -> usize;
