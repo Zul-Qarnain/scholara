@@ -623,4 +623,25 @@ mod tests {
         assert!(cache.map.contains_key(&key(9)));
         assert_eq!(cache.used_bytes(), 3 * 1024);
     }
+
+    #[test]
+    fn tile_cache_get_and_insert_keep_lru_order() {
+        let mut cache = TileCache::new(2 * 1024);
+        let key = |p: u32| TileKey {
+            item: "x".into(),
+            page: p,
+            scale_pct: 100,
+        };
+        cache.insert(key(0), vec![0u8; 1024]);
+        cache.insert(key(1), vec![1u8; 1024]);
+        assert_eq!(cache.get(&key(0)).map(|b| b.len()), Some(1024));
+        assert!(cache.get(&key(2)).is_none(), "missing tiles are not found");
+        // The `get` above made page 0 the most recently used one, so the
+        // overflow evicts page 1 instead.
+        cache.insert(key(2), vec![2u8; 1024]);
+        assert!(cache.map.contains_key(&key(0)), "page 0 was refreshed");
+        assert!(!cache.map.contains_key(&key(1)), "page 1 is the LRU");
+        assert!(cache.map.contains_key(&key(2)));
+        assert_eq!(cache.used_bytes(), 2 * 1024);
+    }
 }
