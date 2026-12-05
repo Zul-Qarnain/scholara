@@ -19,7 +19,7 @@
 use std::path::PathBuf;
 
 use gpui::prelude::*;
-use gpui::{Context, Entity, FontWeight, Render, Subscription, Task, Window, div, px};
+use gpui::{Context, Entity, FontWeight, Render, SharedString, Subscription, Task, Window, div, px};
 use gpui_component::input::{Input, InputEvent, InputState};
 
 use scholara_models::{
@@ -41,6 +41,21 @@ pub enum Scope {
     Favorites,
     /// Items that belong to no collection.
     Unfiled,
+}
+
+/// The fonts the shell draws with.
+///
+/// GPUI's `.SystemUIFont` and hard-coded families like `Sans` are resolved
+/// against the fonts a machine actually has, and fail when none match — on a
+/// bare container that leaves the window unpainted. The desktop app therefore
+/// asks the text system which families exist and picks the first candidate
+/// that does (see `resolve_fonts` in `main.rs`).
+#[derive(Clone, Debug)]
+pub struct AppFonts {
+    /// UI family.
+    pub ui: SharedString,
+    /// Monospace family, for citations and notes.
+    pub mono: SharedString,
 }
 
 /// The root window entity.
@@ -69,11 +84,18 @@ pub struct ScholaraApp {
     /// The in-flight library query. Dropping a `Task` cancels it, so the app
     /// holds on to it; starting a new query replaces (and cancels) the old one.
     load_task: Option<Task<()>>,
+    /// The families that are actually installed on this machine.
+    fonts: AppFonts,
 }
 
 impl ScholaraApp {
     /// Build the shell and load the first page of the library.
-    pub fn new(db_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        db_path: PathBuf,
+        fonts: AppFonts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search all papers, authors, tags…")
         });
@@ -103,6 +125,7 @@ impl ScholaraApp {
             status_message: String::new(),
             _search_subscription: None,
             load_task: None,
+            fonts,
         };
 
         // Typing in the global search re-filters the library list.
@@ -261,7 +284,7 @@ impl Render for ScholaraApp {
             .size_full()
             .bg(palette::app_bg())
             .text_color(palette::text())
-            .font_family("Sans")
+            .font_family(self.fonts.ui.clone())
             .flex()
             .flex_col()
             .child(self.top_bar(entity.clone(), search, cx))
@@ -845,7 +868,7 @@ impl ScholaraApp {
                 .border_color(palette::border())
                 .text_size(px(10.))
                 .text_color(palette::text_muted())
-                .font_family("Mono")
+                .font_family(self.fonts.mono.clone())
                 .child(citation_text(item)),
         );
 
@@ -884,7 +907,7 @@ impl ScholaraApp {
                 .border_color(palette::border())
                 .text_size(px(10.))
                 .text_color(palette::text_muted())
-                .font_family("Mono")
+                .font_family(self.fonts.mono.clone())
                 .child(
                     if self.notes.is_empty() {
                         "Key findings …".to_string()
