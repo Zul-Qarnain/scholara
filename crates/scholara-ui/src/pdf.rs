@@ -388,16 +388,18 @@ fn mono_family(cx: &mut Context<PdfPane>) -> gpui::SharedString {
 
 /// Open a document with the best available backend.
 fn open_document(path: &Path) -> Result<(Box<dyn PdfBackend>, usize), PdfError> {
-    #[cfg(feature = "pdfium")]
-    {
-        if let Ok(doc) = scholara_pdf::pdfium_backend::PdfiumBackend::open(path) {
+    // `scholara-pdf` is compiled with its `pdfium` feature, so the native
+    // backend is always available here; it still needs the PDFium shared
+    // library at RUN time.
+    match scholara_pdf::pdfium_backend::PdfiumBackend::open(path) {
+        Ok(doc) => {
             let pages = doc.page_count();
-            return Ok((Box::new(doc), pages));
+            Ok((Box::new(doc), pages))
         }
+        Err(e) => Err(PdfError::BackendUnavailable(format!(
+            "{e} (install the PDFium shared library, e.g. libpdfium.so on LD_LIBRARY_PATH)"
+        ))),
     }
-    Err(PdfError::BackendUnavailable(
-        "no PDF backend available: install the PDFium shared library (libpdfium.so)".to_string(),
-    ))
 }
 
 /// The first paragraph of the page text, used as the highlight body.
