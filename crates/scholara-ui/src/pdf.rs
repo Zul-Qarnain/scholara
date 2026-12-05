@@ -187,6 +187,18 @@ impl PdfPane {
         self.render_task = Some(task);
     }
 
+    /// Bytes held by the page-tile cache.
+    pub fn cache_used_bytes(&self) -> usize {
+        self.cache.used_bytes()
+    }
+
+    /// Drop every cached page tile.
+    pub fn clear_cache(&mut self, cx: &mut Context<Self>) {
+        self.cache = scholara_pdf::PdfTileCache::new();
+        self.status = "Page cache cleared".to_string();
+        cx.notify();
+    }
+
     /// Move to another page.
     pub fn goto_page(&mut self, page: u32, cx: &mut Context<Self>) {
         if page as usize >= self.page_count {
@@ -518,7 +530,7 @@ async fn save_annotation(socket: &Path, annotation: Annotation) -> Result<(), St
 }
 
 /// The daemon socket, following the CLI convention.
-fn socket_path() -> PathBuf {
+pub(crate) fn socket_path() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
         return PathBuf::from(dir).join("scholara.sock");
     }
@@ -527,7 +539,7 @@ fn socket_path() -> PathBuf {
 }
 
 /// Unix millis.
-fn now_millis() -> i64 {
+pub(crate) fn now_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
