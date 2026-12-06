@@ -4,10 +4,16 @@
 //! named pipe on Windows (Spec 03).
 //!
 //! Frame: `u32` little-endian length + UTF-8 JSON (cap 64 MiB). Methods:
-//! `library.list`, `library.upsert`, `library.delete`,
-//! `library.collections.upsert`, `library.subscribe` (after the ack, the
+//! `library.list`, `library.upsert`, `library.get_item`, `library.delete`,
+//! `library.collections.upsert`, `library.annotation.upsert`,
+//! `library.favorite.set`, `library.note.upsert`, `library.attachment.add`,
+//! `library.sync.run`, `library.subscribe` (after the ack, the
 //! server streams `{"jsonrpc":"2.0","method":"event","params":{...}}`
 //! until disconnect). `Client` is reused by `scholara-cli` and tests.
+//!
+//! Every method that touches SQLite runs its database work on the blocking
+//! pool (`tokio::task::spawn_blocking`) — AGENTS.md: never block a Tokio
+//! worker thread on SQLite.
 
 pub mod backend;
 
@@ -22,10 +28,10 @@ use interprocess::local_socket::{GenericFilePath, ToFsName};
 #[cfg(not(unix))]
 use interprocess::local_socket::{GenericNamespaced, ToNsName};
 use scholara_core::AppEngine;
-use scholara_models::{Annotation, Collection, DomainEvent, Item, ItemFilter};
+use scholara_models::{Annotation, Collection, DomainEvent, Item, ItemFilter, Note};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -193,6 +199,15 @@ fn bad_params(id: &Value, what: &str) -> Vec<u8> {
     err(id, -32602, format!("invalid params: {what}"))
 }
 
+/// Wall-clock milliseconds — the fallback stamp for a client that sends no
+/// `now_millis` of its own.
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
 async fn handle_conn(stream: Stream, engine: Arc<AppEngine>) -> Result<(), IpcError> {
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut subscribed: Option<tokio::sync::broadcast::Receiver<DomainEvent>> = None;
@@ -208,88 +223,17 @@ async fn handle_conn(stream: Stream, engine: Arc<AppEngine>) -> Result<(), IpcEr
                     write_frame(&mut writer, &b).await?;
                     continue;
                 }
-                match req.method.as_str() {
-                    "library.list" => {
-                        let cursor: Option<String> = req.params.get("cursor").and_then(|v| v.as_str()).map(str::to_owned);
-                        let limit: usize = req.params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-                        let filter: ItemFilter = req.params.get("filter")
-                            .map(|v| serde_json::from_value(v.clone()))
-                            .transpose()?
-                            .unwrap_or_default();
-                        match engine.list_items(cursor.as_deref(), limit, &filter) {
-                            Ok(page) => { let b = ok(&req.id, serde_json::to_value(page)?); write_frame(&mut writer, &b).await?; }
-                            Err(e) => { let b = err(&req.id, -32000, e.to_string()); write_frame(&mut writer, &b).await?; }
-                        }
-                    }
-                    "library.upsert" => {
-                        let Some(item_v) = req.params.get("item") else {
-                            let b = bad_params(&req.id, "missing item"); write_frame(&mut writer, &b).await?; continue;
-                        };
-                        let item: Item = serde_json::from_value(item_v.clone())
-                            .map_err(|e| IpcError::Protocol(format!("bad item: {e}")))?;
-                        match engine.upsert_item(&item) {
-                            Ok(entry) => { let b = ok(&req.id, serde_json::to_value(entry)?); write_frame(&mut writer, &b).await?; }
-                            Err(e) => { let b = err(&req.id, -32000, e.to_string()); write_frame(&mut writer, &b).await?; }
-                        }
-                    }
-                    "library.get_item" => {
-                        let Some(id) = req.params.get("id").and_then(Value::as_str) else {
-                            let b = bad_params(&req.id, "need id"); write_frame(&mut writer, &b).await?; continue;
-                        };
-                        match engine.get_item(id) {
-                            Ok(item) => { let b = ok(&req.id, serde_json::to_value(item)?); write_frame(&mut writer, &b).await?; }
-                            Err(e) => { let b = err(&req.id, -32000, e.to_string()); write_frame(&mut writer, &b).await?; }
-                        }
-                    }
-                    "library.delete" => {
-                        let (Some(id), Some(now)) = (req.params.get("id").and_then(Value::as_str), req.params.get("now_millis").and_then(Value::as_i64)) else {
-                            let b = bad_params(&req.id, "need id + now_millis"); write_frame(&mut writer, &b).await?; continue;
-                        };
-                        match engine.delete_item(id, now) {
-                            Ok(entry) => { let b = ok(&req.id, serde_json::to_value(entry)?); write_frame(&mut writer, &b).await?; }
-                            Err(e) => { let b = err(&req.id, -32000, e.to_string()); write_frame(&mut writer, &b).await?; }
-                        }
-                    }
-                    "library.collections.upsert" => {
-                        let (Some(col_v), Some(now)) = (req.params.get("collection"), req.params.get("now_millis").and_then(Value::as_i64)) else {
-                            let b = bad_params(&req.id, "need collection + now_millis"); write_frame(&mut writer, &b).await?; continue;
-                        };
-                        let col: Collection = serde_json::from_value(col_v.clone())
-                            .map_err(|e| IpcError::Protocol(format!("bad collection: {e}")))?;
-                        match engine.upsert_collection(&col, now) {
-                            Ok(entry) => { let b = ok(&req.id, serde_json::to_value(entry)?); write_frame(&mut writer, &b).await?; }
-                            Err(e) => { let b = err(&req.id, -32000, e.to_string()); write_frame(&mut writer, &b).await?; }
-                        }
-                    }
-                    "library.annotation.upsert" => {
-                        let (Some(ann_v), Some(now)) = (req.params.get("annotation"), req.params.get("now_millis").and_then(Value::as_i64)) else {
-                            let b = bad_params(&req.id, "need annotation + now_millis"); write_frame(&mut writer, &b).await?; continue;
-                        };
-                        let mut ann: Annotation = serde_json::from_value(ann_v.clone())
-                            .map_err(|e| IpcError::Protocol(format!("bad annotation: {e}")))?;
-                        // The client may leave the stamps empty: the daemon owns
-                        // them, so fill them in from the request clock.
-                        if ann.created_at == 0 {
-                            ann.created_at = now;
-                        }
-                        if ann.updated_at == 0 {
-                            ann.updated_at = now;
-                        }
-                        match engine.upsert_annotation(&ann) {
-                            Ok(()) => { let b = ok(&req.id, serde_json::json!({"saved": true})); write_frame(&mut writer, &b).await?; }
-                            Err(e) => { let b = err(&req.id, -32000, e.to_string()); write_frame(&mut writer, &b).await?; }
-                        }
-                    }
-                    "library.subscribe" => {
-                        subscribed = Some(engine.subscribe());
-                        let b = ok(&req.id, serde_json::json!({"subscribed": true}));
-                        write_frame(&mut writer, &b).await?;
-                    }
-                    _ => {
-                        let b = err(&req.id, -32601, format!("unknown method {}", req.method));
-                        write_frame(&mut writer, &b).await?;
-                    }
+                // `library.subscribe` changes the connection state, so it is
+                // answered here; every other method builds its frame in
+                // `handle_request`.
+                if req.method == "library.subscribe" {
+                    subscribed = Some(engine.subscribe());
+                    let b = ok(&req.id, serde_json::json!({"subscribed": true}));
+                    write_frame(&mut writer, &b).await?;
+                    continue;
                 }
+                let b = handle_request(&req, &engine).await?;
+                write_frame(&mut writer, &b).await?;
             }
             ev = async { subscribed.as_mut().expect("guarded").recv().await }, if subscribed.is_some() => {
                 match ev {
@@ -304,6 +248,231 @@ async fn handle_conn(stream: Stream, engine: Arc<AppEngine>) -> Result<(), IpcEr
             }
         }
     }
+}
+
+/// Response frame for one request.
+///
+/// Every method that touches SQLite runs its database work on the blocking
+/// pool (AGENTS.md: never block a Tokio worker thread on SQLite); the
+/// caller writes the returned frame.
+async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
+    match req.method.as_str() {
+        "library.list"
+        | "library.upsert"
+        | "library.get_item"
+        | "library.delete"
+        | "library.collections.upsert"
+        | "library.annotation.upsert" => library_frame(req, engine).await,
+        "library.favorite.set" => favorite_set_frame(req, engine).await,
+        "library.note.upsert" => note_upsert_frame(req, engine).await,
+        "library.attachment.add" => attachment_add_frame(req, engine).await,
+        "library.sync.run" => sync_run_frame(req, engine).await,
+        _ => Ok(err(
+            &req.id,
+            -32601,
+            format!("unknown method {}", req.method),
+        )),
+    }
+}
+
+/// Response frame for the core library methods: items, collections and
+/// annotations.
+async fn library_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
+    match req.method.as_str() {
+        "library.list" => {
+            let cursor: Option<String> = req
+                .params
+                .get("cursor")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            let limit: usize = req
+                .params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(50) as usize;
+            let filter: ItemFilter = req
+                .params
+                .get("filter")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()?
+                .unwrap_or_default();
+            Ok(match engine.list_items(cursor.as_deref(), limit, &filter) {
+                Ok(page) => ok(&req.id, serde_json::to_value(page)?),
+                Err(e) => err(&req.id, -32000, e.to_string()),
+            })
+        }
+        "library.upsert" => {
+            let Some(item_v) = req.params.get("item") else {
+                return Ok(bad_params(&req.id, "missing item"));
+            };
+            let item: Item = serde_json::from_value(item_v.clone())
+                .map_err(|e| IpcError::Protocol(format!("bad item: {e}")))?;
+            Ok(match engine.upsert_item(&item) {
+                Ok(entry) => ok(&req.id, serde_json::to_value(entry)?),
+                Err(e) => err(&req.id, -32000, e.to_string()),
+            })
+        }
+        "library.get_item" => {
+            let Some(id) = req.params.get("id").and_then(Value::as_str) else {
+                return Ok(bad_params(&req.id, "need id"));
+            };
+            Ok(match engine.get_item(id) {
+                Ok(item) => ok(&req.id, serde_json::to_value(item)?),
+                Err(e) => err(&req.id, -32000, e.to_string()),
+            })
+        }
+        "library.delete" => {
+            let (Some(id), Some(now)) = (
+                req.params.get("id").and_then(Value::as_str),
+                req.params.get("now_millis").and_then(Value::as_i64),
+            ) else {
+                return Ok(bad_params(&req.id, "need id + now_millis"));
+            };
+            Ok(match engine.delete_item(id, now) {
+                Ok(entry) => ok(&req.id, serde_json::to_value(entry)?),
+                Err(e) => err(&req.id, -32000, e.to_string()),
+            })
+        }
+        "library.collections.upsert" => {
+            let (Some(col_v), Some(now)) = (
+                req.params.get("collection"),
+                req.params.get("now_millis").and_then(Value::as_i64),
+            ) else {
+                return Ok(bad_params(&req.id, "need collection + now_millis"));
+            };
+            let col: Collection = serde_json::from_value(col_v.clone())
+                .map_err(|e| IpcError::Protocol(format!("bad collection: {e}")))?;
+            Ok(match engine.upsert_collection(&col, now) {
+                Ok(entry) => ok(&req.id, serde_json::to_value(entry)?),
+                Err(e) => err(&req.id, -32000, e.to_string()),
+            })
+        }
+        "library.annotation.upsert" => {
+            let (Some(ann_v), Some(now)) = (
+                req.params.get("annotation"),
+                req.params.get("now_millis").and_then(Value::as_i64),
+            ) else {
+                return Ok(bad_params(&req.id, "need annotation + now_millis"));
+            };
+            let mut ann: Annotation = serde_json::from_value(ann_v.clone())
+                .map_err(|e| IpcError::Protocol(format!("bad annotation: {e}")))?;
+            // The client may leave the stamps empty: the daemon owns
+            // them, so fill them in from the request clock.
+            if ann.created_at == 0 {
+                ann.created_at = now;
+            }
+            if ann.updated_at == 0 {
+                ann.updated_at = now;
+            }
+            Ok(match engine.upsert_annotation(&ann) {
+                Ok(()) => ok(&req.id, serde_json::json!({"saved": true})),
+                Err(e) => err(&req.id, -32000, e.to_string()),
+            })
+        }
+        _ => Ok(err(
+            &req.id,
+            -32601,
+            format!("unknown method {}", req.method),
+        )),
+    }
+}
+
+/// Response frame for `library.favorite.set`.
+async fn favorite_set_frame(
+    req: &RpcRequest,
+    engine: &Arc<AppEngine>,
+) -> Result<Vec<u8>, IpcError> {
+    let (Some(id), Some(favorite)) = (
+        req.params.get("id").and_then(Value::as_str),
+        req.params.get("favorite").and_then(Value::as_bool),
+    ) else {
+        return Ok(bad_params(&req.id, "need id + favorite"));
+    };
+    let id = id.to_owned();
+    let eng = Arc::clone(engine);
+    let id_arg = id.clone();
+    // SQLite on the blocking pool: never block a Tokio worker (AGENTS.md).
+    let res = tokio::task::spawn_blocking(move || eng.set_favorite(&id_arg, favorite)).await;
+    Ok(match res {
+        Ok(Ok(())) => ok(&req.id, serde_json::json!({"id": id, "favorite": favorite})),
+        Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for `library.note.upsert`.
+async fn note_upsert_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
+    let Some(note_v) = req.params.get("note") else {
+        return Ok(bad_params(&req.id, "missing note"));
+    };
+    let mut note: Note = serde_json::from_value(note_v.clone())
+        .map_err(|e| IpcError::Protocol(format!("bad note: {e}")))?;
+    // The client may leave the stamps empty: the daemon owns them, so fill
+    // them in from the request clock.
+    let now = req
+        .params
+        .get("now_millis")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(now_millis);
+    if note.created_at == 0 {
+        note.created_at = now;
+    }
+    if note.updated_at == 0 {
+        note.updated_at = now;
+    }
+    let eng = Arc::clone(engine);
+    let res = tokio::task::spawn_blocking(move || eng.upsert_note(&note)).await;
+    Ok(match res {
+        Ok(Ok(())) => ok(&req.id, serde_json::json!({"saved": true})),
+        Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for `library.attachment.add`.
+async fn attachment_add_frame(
+    req: &RpcRequest,
+    engine: &Arc<AppEngine>,
+) -> Result<Vec<u8>, IpcError> {
+    let (Some(item_id), Some(path)) = (
+        req.params.get("item_id").and_then(Value::as_str),
+        req.params.get("path").and_then(Value::as_str),
+    ) else {
+        return Ok(bad_params(&req.id, "need item_id + path"));
+    };
+    let item_id = item_id.to_owned();
+    let path = PathBuf::from(path);
+    let eng = Arc::clone(engine);
+    // The blob ingest hashes and copies the file: keep it off the worker.
+    let res = tokio::task::spawn_blocking(move || eng.attach_pdf(&item_id, &path)).await;
+    Ok(match res {
+        Ok(Ok(attachment)) => ok(&req.id, serde_json::json!({"attachment": attachment})),
+        Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for `library.sync.run`.
+async fn sync_run_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
+    let Some(path) = req.params.get("path").and_then(Value::as_str) else {
+        return Ok(bad_params(&req.id, "need path"));
+    };
+    let path = PathBuf::from(path);
+    let eng = Arc::clone(engine);
+    // The op log is read and written on the blocking pool.
+    let res = tokio::task::spawn_blocking(move || eng.sync_ops(&path)).await;
+    Ok(match res {
+        Ok(Ok(outcome)) => ok(
+            &req.id,
+            serde_json::json!({
+                "applied": outcome.applied,
+                "skipped": outcome.skipped,
+                "exported": outcome.exported
+            }),
+        ),
+        Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
 }
 
 /// Platform endpoint for a socket path: filesystem socket on Unix, named
@@ -421,5 +590,81 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(page["items"].as_array().unwrap().len(), 0);
+    }
+
+    /// The new write methods: parameter and result shapes are a contract
+    /// with the desktop app, so they are pinned here.
+    #[tokio::test]
+    async fn new_write_methods_round_trip() {
+        let sock = tmp_sock("new");
+        let dir = std::env::temp_dir().join(format!("scholara-ipc-test-new-{}", ulid::Ulid::new()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(AppEngine::open(dir.join("library.sqlite")).unwrap());
+        let item = Item::new(ItemType::Book, "New Methods", 1_700_000_000_000).unwrap();
+        engine.upsert_item(&item).unwrap();
+
+        let engine2 = engine.clone();
+        let sock2 = sock.clone();
+        tokio::spawn(async move { serve(&sock2, engine2).await });
+        let mut c = None;
+        for _ in 0..50 {
+            if let Ok(cl) = Client::connect(&sock).await {
+                c = Some(cl);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let mut c = c.expect("server bound");
+
+        let res = c
+            .request(
+                "library.favorite.set",
+                json!({"id": item.id, "favorite": true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["id"], item.id);
+        assert_eq!(res["favorite"], true);
+
+        let note = json!({
+            "id": ulid::Ulid::new().to_string(),
+            "item_id": item.id,
+            "body": "# note body",
+            "created_at": 0,
+            "updated_at": 0
+        });
+        let res = c
+            .request("library.note.upsert", json!({"note": note}))
+            .await
+            .unwrap();
+        assert_eq!(res["saved"], true);
+
+        let pdf = dir.join("paper.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7 scholara").unwrap();
+        let res = c
+            .request(
+                "library.attachment.add",
+                json!({"item_id": item.id, "path": pdf.to_str().unwrap()}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["attachment"]["filename"], "paper.pdf");
+
+        let ops = dir.join("ops.jsonl");
+        let res = c
+            .request("library.sync.run", json!({"path": ops.to_str().unwrap()}))
+            .await
+            .unwrap();
+        assert_eq!(res["exported"].as_u64(), Some(1));
+
+        // A missing id is a params error, not a panic.
+        let err = c
+            .request("library.favorite.set", json!({"favorite": true}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IpcError::Rpc { code: -32602, .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

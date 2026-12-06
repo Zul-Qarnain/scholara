@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use scholara_db::{DbError, LibraryDb};
 use scholara_models::{
-    Annotation, Collection, Item, ItemFilter, ItemSummary, Note, Page, SidebarCounts,
+    Annotation, Attachment, Collection, Item, ItemFilter, ItemSummary, Note, Page, SidebarCounts,
 };
 
 /// A read-only handle on the library database.
@@ -79,4 +79,33 @@ impl LibraryStore {
     pub fn collections(&self) -> Result<Vec<Collection>, DbError> {
         self.with(|db| db.list_collections())
     }
+
+    /// Files attached to an item.
+    pub fn attachments(&self, item_id: &str) -> Result<Vec<Attachment>, DbError> {
+        self.with(|db| db.list_attachments(item_id))
+    }
+
+    /// Root of the content-addressed blob store.
+    ///
+    /// The daemon writes blobs under `<library dir>/blobs`; the app reads
+    /// them from the same place, so an attached PDF opens from disk. The rule
+    /// lives in `scholara-db` so both sides cannot drift apart.
+    pub fn storage_root(&self) -> PathBuf {
+        storage_root_for(self.path())
+    }
+
+    /// On-disk path of an attached blob.
+    pub fn blob_path(&self, hash: &str) -> PathBuf {
+        LibraryDb::blob_path(&self.storage_root(), hash)
+    }
+}
+
+/// The blob-store root for a library file: `<library dir>/blobs`.
+fn storage_root_for(db_path: &Path) -> PathBuf {
+    let parent = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    parent.join("blobs")
 }

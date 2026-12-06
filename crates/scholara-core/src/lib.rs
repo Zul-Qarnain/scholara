@@ -11,8 +11,10 @@
 
 use scholara_db::{DbError, LibraryDb};
 use scholara_models::{
-    Annotation, Collection, DomainEvent, Item, ItemFilter, ItemSummary, OpLogEntry, Page,
+    Annotation, Attachment, Collection, DomainEvent, Item, ItemFilter, ItemSummary, Note,
+    OpLogEntry, Page,
 };
+use scholara_sync::SyncError;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -32,21 +34,62 @@ pub enum CoreError {
     Task(#[from] tokio::task::JoinError),
 }
 
+/// Result of one op-log exchange with a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SyncOutcome {
+    /// Peer ops applied by LWW replay.
+    pub applied: usize,
+    /// Peer ops skipped as older or duplicate.
+    pub skipped: usize,
+    /// Ops written back to the peer file.
+    pub exported: usize,
+}
+
+/// Content-addressed blob root for a library file: `<db dir>/blobs`.
+///
+/// The daemon and the desktop app must agree on this location, otherwise
+/// the app cannot find an attached PDF on disk.
+fn storage_root_for(db_path: &Path) -> PathBuf {
+    db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("blobs")
+}
+
+/// Map a sync failure onto the core error type.
+///
+/// A malformed op file is an IO-class problem for the caller: the file lives
+/// on disk and cannot be replayed.
+fn map_sync_err(e: SyncError) -> CoreError {
+    match e {
+        SyncError::Db(d) => CoreError::Db(d),
+        SyncError::Io(i) => CoreError::Io(i),
+        SyncError::BadFile { path, msg } => {
+            CoreError::Io(std::io::Error::other(format!("bad op file {path}: {msg}")))
+        }
+    }
+}
+
 /// The single writer. Share with `Arc<AppEngine>`; never construct two
 /// engines on the same `library.sqlite`.
 pub struct AppEngine {
     db: Mutex<LibraryDb>,
     events: broadcast::Sender<DomainEvent>,
     heavy: Arc<Semaphore>,
+    /// Root of the content-addressed blob store (`<db dir>/blobs`).
+    storage_root: PathBuf,
 }
 
 impl AppEngine {
     /// Open (or create) `library.sqlite` for writing.
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        let path = db_path.as_ref();
         Ok(Self {
-            db: Mutex::new(LibraryDb::open_rw(db_path)?),
+            db: Mutex::new(LibraryDb::open_rw(path)?),
             events: broadcast::channel(64).0,
             heavy: Arc::new(Semaphore::new(2)),
+            storage_root: storage_root_for(path),
         })
     }
 
@@ -57,11 +100,19 @@ impl AppEngine {
     /// queries. The file must already exist (created by [`AppEngine::open`]);
     /// a read-only open cannot create the schema.
     pub fn open_ro(db_path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        let path = db_path.as_ref();
         Ok(Self {
-            db: Mutex::new(LibraryDb::open_ro(db_path)?),
+            db: Mutex::new(LibraryDb::open_ro(path)?),
             events: broadcast::channel(64).0,
             heavy: Arc::new(Semaphore::new(2)),
+            storage_root: storage_root_for(path),
         })
+    }
+
+    /// Root directory of the content-addressed blob store.
+    #[must_use]
+    pub fn storage_root(&self) -> &Path {
+        &self.storage_root
     }
 
     /// Subscribe to `DomainEvent`s broadcast after every committed mutation.
@@ -135,6 +186,101 @@ impl AppEngine {
         Ok(())
     }
 
+    /// Star or unstar an item. This is a LOCAL preference: it deliberately
+    /// does not append an `op_log` row, so it never syncs to other devices.
+    pub fn set_favorite(&self, id: &str, favorite: bool) -> Result<(), CoreError> {
+        self.db
+            .lock()
+            .expect("db mutex poisoned")
+            .set_favorite(id, favorite)?;
+        let _ = self.events.send(DomainEvent {
+            kind: "item.favorite.updated".into(),
+            entity_id: id.to_owned(),
+            hlc: String::new(),
+        });
+        Ok(())
+    }
+
+    /// Insert or replace a note on an item.
+    pub fn upsert_note(&self, note: &Note) -> Result<(), CoreError> {
+        self.db
+            .lock()
+            .expect("db mutex poisoned")
+            .upsert_note(note)?;
+        let _ = self.events.send(DomainEvent {
+            kind: "note.upserted".into(),
+            entity_id: note.id.clone(),
+            hlc: String::new(),
+        });
+        Ok(())
+    }
+
+    /// Copy a PDF into the blob store and attach it to an item.
+    pub fn attach_pdf(&self, item_id: &str, src_path: &Path) -> Result<Attachment, CoreError> {
+        let meta = std::fs::metadata(src_path).map_err(|e| {
+            CoreError::Io(std::io::Error::new(
+                e.kind(),
+                format!("cannot read attachment source {}: {e}", src_path.display()),
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(CoreError::Io(std::io::Error::other(format!(
+                "attachment source is not a file: {}",
+                src_path.display()
+            ))));
+        }
+        let filename = src_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "attachment.pdf".to_owned());
+        let attachment = {
+            let mut guard = self.db.lock().expect("db mutex poisoned");
+            let (hash, _stored) = guard.ingest_blob(src_path, self.storage_root())?;
+            let attachment = guard.insert_attachment(item_id, &hash, &filename)?;
+            guard.link_blob(item_id, &hash)?;
+            attachment
+        };
+        let _ = self.events.send(DomainEvent {
+            kind: "attachment.added".into(),
+            entity_id: attachment.id.clone(),
+            hlc: String::new(),
+        });
+        Ok(attachment)
+    }
+
+    /// All attachments of an item.
+    pub fn list_attachments(&self, item_id: &str) -> Result<Vec<Attachment>, CoreError> {
+        Ok(self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .list_attachments(item_id)?)
+    }
+
+    /// Exchange the op log with a peer through one JSONL file.
+    ///
+    /// The peer's ops are replayed first (last-writer-wins; ops we already
+    /// applied are skipped), then the merged stream is written back to the
+    /// same file. A missing file simply means "nothing to import" — only the
+    /// export half runs.
+    pub fn sync_ops(&self, ops_file: &Path) -> Result<SyncOutcome, CoreError> {
+        if let Some(parent) = ops_file.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut guard = self.db.lock().expect("db mutex poisoned");
+        let mut outcome = SyncOutcome::default();
+        if ops_file.exists() {
+            let report = scholara_sync::import_ops(&mut guard, ops_file).map_err(map_sync_err)?;
+            outcome.applied = report.applied;
+            outcome.skipped = report.skipped;
+        }
+        outcome.exported =
+            scholara_sync::export_ops(&guard, ops_file, None, 1_000_000).map_err(map_sync_err)?;
+        Ok(outcome)
+    }
+
     pub fn list_items(
         &self,
         cursor: Option<&str>,
@@ -184,6 +330,15 @@ mod tests {
         (AppEngine::open(&path).unwrap(), path)
     }
 
+    /// A private temp directory: the library file lives inside it, so the
+    /// blob store (`<dir>/blobs`) never leaks into the shared temp root.
+    fn tmp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("scholara-core-test-{}", ulid::Ulid::new()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn upsert_broadcasts_event() {
         let (eng, _p) = tmp_db();
@@ -216,5 +371,114 @@ mod tests {
         let h = eng.hash_file_heavy(path.clone()).await.unwrap();
         assert_eq!(h, blake3::hash(b"hello scholara").to_hex().to_string());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn favorite_toggle_roundtrips() {
+        let dir = tmp_dir();
+        let path = dir.join("library.sqlite");
+        let eng = AppEngine::open(&path).unwrap();
+        let item = Item::new(ItemType::Book, "Favourite Book", 1_700_000_000_000).unwrap();
+        eng.upsert_item(&item).unwrap();
+
+        eng.set_favorite(&item.id, true).unwrap();
+        {
+            let ro = scholara_db::LibraryDb::open_ro(&path).unwrap();
+            assert!(ro.is_favorite(&item.id).unwrap());
+        }
+
+        eng.set_favorite(&item.id, false).unwrap();
+        {
+            let ro = scholara_db::LibraryDb::open_ro(&path).unwrap();
+            assert!(!ro.is_favorite(&item.id).unwrap());
+        }
+
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn note_upsert_is_readable() {
+        let dir = tmp_dir();
+        let path = dir.join("library.sqlite");
+        let eng = AppEngine::open(&path).unwrap();
+        let item = Item::new(ItemType::Book, "Noted Book", 1_700_000_000_000).unwrap();
+        eng.upsert_item(&item).unwrap();
+
+        let note = Note {
+            id: ulid::Ulid::new().to_string(),
+            item_id: item.id.clone(),
+            body: "# Reading notes".to_owned(),
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_000_001,
+        };
+        eng.upsert_note(&note).unwrap();
+
+        let ro = scholara_db::LibraryDb::open_ro(&path).unwrap();
+        let notes = ro.list_notes(&item.id).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].id, note.id);
+        assert_eq!(notes[0].body, note.body);
+
+        drop(ro);
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attach_pdf_records_the_blob() {
+        let dir = tmp_dir();
+        let path = dir.join("library.sqlite");
+        let eng = AppEngine::open(&path).unwrap();
+        let item = Item::new(ItemType::Book, "PDF Book", 1_700_000_000_000).unwrap();
+        eng.upsert_item(&item).unwrap();
+
+        let src = dir.join("paper.pdf");
+        std::fs::write(&src, b"%PDF-1.7 scholara test").unwrap();
+
+        let attachment = eng.attach_pdf(&item.id, &src).unwrap();
+        assert_eq!(attachment.filename, "paper.pdf");
+        let hash = attachment.blob_hash.clone().expect("blob hash");
+        assert!(!hash.is_empty());
+
+        let list = eng.list_attachments(&item.id).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, attachment.id);
+
+        let blob = scholara_db::LibraryDb::blob_path(eng.storage_root(), &hash);
+        assert!(blob.exists(), "blob missing at {}", blob.display());
+
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_ops_roundtrip() {
+        let dir = tmp_dir();
+        let path = dir.join("library.sqlite");
+        let ops_file = dir.join("ops.jsonl");
+        let eng = AppEngine::open(&path).unwrap();
+        let item = Item::new(ItemType::JournalArticle, "Synced Paper", 1_700_000_000_000).unwrap();
+        eng.upsert_item(&item).unwrap();
+
+        // First exchange: no peer file yet → export only.
+        let first = eng.sync_ops(&ops_file).unwrap();
+        assert_eq!(first.applied, 0);
+        assert_eq!(first.skipped, 0);
+        assert_eq!(first.exported, 1);
+        assert!(ops_file.exists());
+
+        // Second exchange: the peer file holds our own op → skipped, not
+        // applied twice.
+        let second = eng.sync_ops(&ops_file).unwrap();
+        assert_eq!(second.applied, 0);
+        assert_eq!(second.skipped, 1);
+        assert_eq!(second.applied + second.skipped, 1);
+
+        // The item is still there exactly once.
+        assert!(eng.get_item(&item.id).unwrap().is_some());
+
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

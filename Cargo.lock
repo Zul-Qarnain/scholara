@@ -6386,6 +6386,7 @@ dependencies = [
  "blake3",
  "scholara-db",
  "scholara-models",
+ "scholara-sync",
  "thiserror 2.0.21",
  "tokio",
  "ulid",

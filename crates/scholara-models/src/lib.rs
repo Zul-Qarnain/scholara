@@ -111,6 +111,9 @@ pub struct Item {
     pub year: Option<i32>,
     pub doi: Option<String>,
     pub url: Option<String>,
+    /// The paper's abstract, when the source provided one.
+    #[serde(default)]
+    pub abstract_text: Option<String>,
     pub creators: Vec<Creator>,
     pub tags: Vec<String>,
     /// Collection ULIDs this item belongs to.
@@ -142,6 +145,7 @@ impl Item {
             year: None,
             doi: None,
             url: None,
+            abstract_text: None,
             creators: Vec::new(),
             tags: Vec::new(),
             collections: Vec::new(),
@@ -174,6 +178,21 @@ pub struct Page<T> {
     pub next_cursor: Option<String>,
 }
 
+/// Sort order for the library list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemSort {
+    /// Newest added first (ULID descending).
+    AddedNewest,
+    /// Oldest added first (ULID ascending) — the default.
+    #[default]
+    AddedOldest,
+    /// Publication year, newest first.
+    YearNewest,
+    /// Title A→Z (case-insensitive).
+    TitleAz,
+}
+
 /// Filters for [`crate`] list queries. All fields optional (AND-combined).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemFilter {
@@ -192,6 +211,9 @@ pub struct ItemFilter {
     pub unfiled: Option<bool>,
     /// Default false — trashed items hidden.
     pub include_deleted: bool,
+    /// How the list is ordered.
+    #[serde(default)]
+    pub sort: ItemSort,
 }
 
 /// A user collection (folder). `parent_id` builds the tree.
@@ -240,6 +262,16 @@ pub struct Note {
     pub body: String,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// A file attached to an item (PDF today; the blob may live in the
+/// content-addressed blob store).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub id: String,
+    pub item_id: String,
+    pub blob_hash: Option<String>,
+    pub filename: String,
 }
 
 /// A highlight / annotation on a PDF page, grounded by a bounding box.

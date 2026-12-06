@@ -65,6 +65,86 @@ fn year_of(date: Option<&str>) -> Option<i32> {
     date.and_then(|d| d.get(..4)).and_then(|y| y.parse().ok())
 }
 
+/// Tags whose markup ends a line of text; they become a space so paragraphs
+/// do not run together once the tags are dropped.
+const BLOCK_TAGS: [&str; 8] = ["p", "br", "div", "li", "ul", "ol", "h1", "h2"];
+
+/// Strip Zotero's HTML markup from a field value, leaving plain text.
+///
+/// Zotero stores `abstractNote` as HTML (e.g. `<p>Hello</p>`). This removes
+/// tags, decodes the handful of common entities (`&amp;` `&lt;` `&gt;`
+/// `&quot;` `&#39;` `&nbsp;`), and collapses whitespace runs into a single
+/// space. Limitation: the tag matcher is a hand-written scanner, so a bare
+/// `<` or `>` in ordinary prose that happens to look like a tag is dropped
+/// together with the text between the angle brackets.
+fn html_to_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if !after.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!') {
+            // Not a tag opening: keep the '<' as ordinary text.
+            out.push('<');
+            rest = after;
+            continue;
+        }
+        let Some(end) = after.find('>') else {
+            // Unterminated tag: keep the remainder as ordinary text.
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let tag = &after[..end];
+        let name = tag
+            .trim_start_matches('/')
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if BLOCK_TAGS.contains(&name.as_str()) {
+            out.push(' ');
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+
+    // Entities are decoded after tag stripping so `&lt;p&gt;` stays literal.
+    let mut decoded = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(pos) = rest.find('&') {
+        decoded.push_str(&rest[..pos]);
+        rest = &rest[pos..];
+        let Some(semi) = rest.find(';') else {
+            decoded.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let replacement = match &rest[1..semi] {
+            "amp" => Some("&"),
+            "lt" => Some("<"),
+            "gt" => Some(">"),
+            "quot" => Some("\""),
+            "#39" => Some("'"),
+            "nbsp" => Some(" "),
+            _ => None,
+        };
+        match replacement {
+            Some(text) => {
+                decoded.push_str(text);
+                rest = &rest[semi + 1..];
+            }
+            None => {
+                decoded.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    decoded.push_str(rest);
+
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Collect `(itemID, tag)` rows tolerantly (any row failure skips the row).
 fn collect_pairs(conn: &Connection, sql: &str) -> Vec<(i64, String)> {
     let Ok(mut stmt) = conn.prepare(sql) else {
@@ -330,6 +410,9 @@ impl ZoteroImporter for ZoteroSqliteImporter {
             item.year = year_of(item.date.as_deref());
             item.doi = field(*zid, "DOI");
             item.url = field(*zid, "url");
+            item.abstract_text = field(*zid, "abstractNote")
+                .map(|raw| html_to_text(&raw))
+                .filter(|text| !text.is_empty());
             if let Some(cs) = creators.remove(zid) {
                 item.creators = cs;
             }
@@ -417,7 +500,7 @@ mod tests {
         conn.execute("INSERT INTO itemTypes VALUES (1, 'journalArticle')", [])
             .unwrap();
         conn.execute(
-            "INSERT INTO fields VALUES (1, 'title'), (2, 'date'), (3, 'DOI')",
+            "INSERT INTO fields VALUES (1, 'title'), (2, 'date'), (3, 'DOI'), (4, 'abstractNote')",
             [],
         )
         .unwrap();
@@ -426,9 +509,9 @@ mod tests {
             [],
         )
         .unwrap();
-        conn.execute("INSERT INTO itemDataValues VALUES (100, 'Deep Learning'), (101, '2016'), (102, '10.1000/xyz'), (103, 'Cooking Basics')", []).unwrap();
+        conn.execute("INSERT INTO itemDataValues VALUES (100, 'Deep Learning'), (101, '2016'), (102, '10.1000/xyz'), (103, 'Cooking Basics'), (104, '<p>Hello &amp; <b>world</b></p>')", []).unwrap();
         conn.execute(
-            "INSERT INTO itemData VALUES (10, 1, 100), (10, 2, 101), (10, 3, 102), (11, 1, 103)",
+            "INSERT INTO itemData VALUES (10, 1, 100), (10, 2, 101), (10, 3, 102), (10, 4, 104), (11, 1, 103)",
             [],
         )
         .unwrap();
@@ -492,6 +575,45 @@ mod tests {
         assert_eq!(full.creators[0].family_name, "Goodfellow");
         assert_eq!(full.doi.as_deref(), Some("10.1000/xyz"));
         assert_eq!(full.collections.len(), 1, "collection link preserved");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maps_abstract_note_to_plain_text() {
+        let dir = std::env::temp_dir().join(format!("scholara-zotero-{}", ulid::Ulid::new()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zdb = dir.join("zotero.sqlite");
+        let storage = dir.join("storage");
+        fixture(&zdb, &storage);
+
+        let target = dir.join("library.sqlite");
+        let blobs = dir.join("blobs");
+        let mut db = scholara_db::LibraryDb::open_rw(&target).unwrap();
+        ZoteroSqliteImporter::import(&zdb, &storage, &mut db, &blobs).unwrap();
+
+        let f = scholara_models::ItemFilter::default();
+        let page = db.list_items_keyset(None, 10, &f).unwrap();
+
+        // Item 10 carries `<p>Hello &amp; <b>world</b></p>`: tags stripped,
+        // entity decoded, whitespace collapsed.
+        let dl = page
+            .items
+            .iter()
+            .find(|s| s.title == "Deep Learning")
+            .expect("Deep Learning imported");
+        let full = db.get_item(&dl.id).unwrap().unwrap();
+        assert_eq!(full.abstract_text.as_deref(), Some("Hello & world"));
+
+        // Item 11 has no abstractNote -> None, not Some("").
+        let cooking = page
+            .items
+            .iter()
+            .find(|s| s.title == "Cooking Basics")
+            .expect("Cooking Basics imported");
+        let full = db.get_item(&cooking.id).unwrap().unwrap();
+        assert_eq!(full.abstract_text, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

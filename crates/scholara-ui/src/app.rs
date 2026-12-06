@@ -24,9 +24,11 @@ use gpui::{
 };
 use gpui_component::clipboard::Clipboard;
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{Textarea, TextareaState};
 
 use scholara_models::{
-    Annotation, Collection, Item, ItemFilter, ItemSummary, ItemType, Note, SidebarCounts,
+    Annotation, Attachment, Collection, Item, ItemFilter, ItemSort, ItemSummary, ItemType, Note,
+    SidebarCounts,
 };
 
 use crate::library::LibraryStore;
@@ -54,7 +56,22 @@ enum Modal {
     AddPaper,
     /// Show the application settings.
     Settings,
+    /// Attach a PDF to the selected paper.
+    AttachPdf,
+    /// Choose the peer file to sync the op log with.
+    Sync,
 }
+
+/// The orderings the library list can be shown in.
+///
+/// The label next to the control must describe what the query actually
+/// does — the query sorts by `ItemSort`, so the two cannot drift.
+const SORTS: [(ItemSort, &str); 4] = [
+    (ItemSort::AddedNewest, "Newest"),
+    (ItemSort::AddedOldest, "Oldest"),
+    (ItemSort::YearNewest, "Year ↓"),
+    (ItemSort::TitleAz, "A–Z"),
+];
 
 /// The fonts the shell draws with.
 ///
@@ -129,6 +146,31 @@ pub struct ScholaraApp {
     /// The in-flight add request. Dropping a `Task` cancels it, so the app
     /// holds on to it.
     add_task: Option<Task<()>>,
+    /// Files attached to the selected paper.
+    attachments: Vec<Attachment>,
+    /// The notes editor: the body of the note being edited.
+    note_editor: Entity<TextareaState>,
+    /// The note the editor is editing, if any.
+    editing_note: Option<String>,
+    /// The attach-PDF form: the path of the file to attach.
+    attach_path: Entity<InputState>,
+    /// The sync form: the peer op-log file.
+    sync_path: Entity<InputState>,
+    /// The note body waiting to be pushed into the notes editor.
+    ///
+    /// `InputState::set_value` needs a `Window`, which only `render` has, so
+    /// the body is staged here and applied on the next frame.
+    pending_note: Option<String>,
+    /// The in-flight attachment request.
+    attach_task: Option<Task<()>>,
+    /// The in-flight sync request.
+    sync_task: Option<Task<()>>,
+    /// The in-flight note save.
+    note_task: Option<Task<()>>,
+    /// The in-flight favorite toggle.
+    favorite_task: Option<Task<()>>,
+    /// The in-flight delete.
+    delete_task: Option<Task<()>>,
 }
 
 impl ScholaraApp {
@@ -147,6 +189,13 @@ impl ScholaraApp {
         let add_title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
         let add_doi = cx.new(|cx| InputState::new(window, cx).placeholder("DOI (optional)"));
         let add_year = cx.new(|cx| InputState::new(window, cx).placeholder("Year (optional)"));
+        // The notes editor is a multi-line field, so it is a `TextareaState`
+        // rather than an `InputState`.
+        let note_editor = cx.new(|cx| TextareaState::new(window, cx));
+        let attach_path =
+            cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/paper.pdf"));
+        let sync_path =
+            cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/peer-ops.jsonl"));
 
         let (store, error) = match LibraryStore::open(&db_path) {
             Ok(store) => (Some(store), None),
@@ -184,6 +233,17 @@ impl ScholaraApp {
             add_kind: ItemType::Preprint,
             add_error: None,
             add_task: None,
+            attachments: Vec::new(),
+            note_editor,
+            editing_note: None,
+            pending_note: None,
+            attach_path,
+            sync_path,
+            attach_task: None,
+            sync_task: None,
+            note_task: None,
+            favorite_task: None,
+            delete_task: None,
         };
 
         // Typing in the global search re-filters the library list.
@@ -338,35 +398,268 @@ impl ScholaraApp {
                     let item = store.item(&id);
                     let notes = store.notes(&id);
                     let annotations = store.annotations(&id);
-                    (item, notes, annotations)
+                    let attachments = store.attachments(&id);
+                    (item, notes, annotations, attachments)
                 })
                 .await;
 
             let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
-                let (item, notes, annotations) = result;
+                let (item, notes, annotations, attachments) = result;
                 tracing::info!(item = %log_id, ok = item.is_ok(), "item loaded");
                 if let Ok(item) = item {
                     this.selected = item;
                     this.notes = notes.unwrap_or_default();
                     this.annotations = annotations.unwrap_or_default();
+                    this.attachments = attachments.unwrap_or_default();
+                    // The editor shows the first note of the newly selected
+                    // paper, so it never shows the previous paper's text.
+                    this.load_note_into_editor(cx);
                     cx.notify();
                 }
             });
         });
         self.load_task = Some(task);
     }
+
+    /// Put the selected paper's note into the notes editor.
+    ///
+    /// A paper may carry several notes; the editor works on the first one and
+    /// creates it on the first save. The text is applied during `render`,
+    /// where a `Window` is available — `InputState::set_value` needs one.
+    fn load_note_into_editor(&mut self, cx: &mut Context<Self>) {
+        let body = self
+            .notes
+            .first()
+            .map(|n| n.body.clone())
+            .unwrap_or_default();
+        let id = self.notes.first().map(|n| n.id.clone());
+        self.editing_note = id;
+        self.pending_note = Some(body);
+        cx.notify();
+    }
+
+    /// Star or unstar the selected paper.
+    ///
+    /// The star is a local preference: the daemon stores it without writing
+    /// an `op_log` row, so it never travels to another device.
+    fn toggle_favorite(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected.clone() else {
+            return;
+        };
+        // The list rows carry the star state, so the current value comes from
+        // there — the full `Item` record does not have it.
+        let favorite = self
+            .items
+            .iter()
+            .find(|i| i.id == item.id)
+            .map(|i| i.is_favorite)
+            .unwrap_or(false);
+        let next = !favorite;
+        let socket = socket_path();
+
+        let task = cx.spawn(async move |this, cx| {
+            let result = set_favorite(&socket, &item.id, next).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
+                match result {
+                    Ok(()) => {
+                        // Reflect the change immediately; the next reload
+                        // confirms it.
+                        if let Some(row) = this.items.iter_mut().find(|i| i.id == item.id) {
+                            row.is_favorite = next;
+                        }
+                        this.status_message = format!(
+                            "{} {}",
+                            if next { "Starred" } else { "Unstarred" },
+                            item.title
+                        );
+                    }
+                    Err(e) => {
+                        this.status_message = format!("Could not update the star: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.favorite_task = Some(task);
+    }
+
+    /// Delete the selected paper.
+    fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected.clone() else {
+            return;
+        };
+        let socket = socket_path();
+        let id = item.id.clone();
+        let title = item.title.clone();
+
+        let task = cx.spawn(async move |this, cx| {
+            let result = delete_item(&socket, &id).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                Ok(()) => {
+                    this.status_message = format!("Deleted {title}");
+                    this.selected = None;
+                    this.notes.clear();
+                    this.annotations.clear();
+                    this.attachments.clear();
+                    this.reload(cx);
+                }
+                Err(e) => {
+                    this.status_message = format!("Could not delete: {e}");
+                    cx.notify();
+                }
+            });
+        });
+        self.delete_task = Some(task);
+    }
+
+    /// Save the notes editor back to the daemon.
+    fn save_note(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected.clone() else {
+            return;
+        };
+        let body = self
+            .note_editor
+            .read_with(cx, |state, _| state.value().to_string());
+        let note_id = self.editing_note.clone().unwrap_or_else(ulid);
+        let socket = socket_path();
+        let now = now_millis();
+
+        let task = cx.spawn(async move |this, cx| {
+            let result = upsert_note(&socket, &note_id, &item.id, &body, now).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
+                match result {
+                    Ok(()) => {
+                        this.editing_note = Some(note_id);
+                        this.status_message = "Note saved".into();
+                        // Re-read so the editor and the list agree.
+                        if let Some(store) = this.store.clone() {
+                            let id = item.id.clone();
+                            let task = cx.spawn(async move |this, cx| {
+                                let notes = cx
+                                    .background_executor()
+                                    .spawn(async move { store.notes(&id) })
+                                    .await;
+                                let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
+                                    this.notes = notes.unwrap_or_default();
+                                    cx.notify();
+                                });
+                            });
+                            this.load_task = Some(task);
+                        }
+                    }
+                    Err(e) => {
+                        this.status_message = format!("Could not save the note: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.note_task = Some(task);
+    }
+
+    /// Attach a PDF to the selected paper.
+    fn attach_pdf(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected.clone() else {
+            return;
+        };
+        let path = self
+            .attach_path
+            .read_with(cx, |state, _| state.value().to_string());
+        let path = path.trim().to_string();
+        if path.is_empty() {
+            self.status_message = "Type the path of the PDF to attach".into();
+            cx.notify();
+            return;
+        }
+        let socket = socket_path();
+
+        let task = cx.spawn(async move |this, cx| {
+            let result = attach_pdf(&socket, &item.id, &path).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
+                match result {
+                    Ok(attachment) => {
+                        this.status_message = format!("Attached {}", attachment.filename);
+                        this.modal = None;
+                        // Refresh the attachment list for the open paper.
+                        if let Some(store) = this.store.clone() {
+                            let id = item.id.clone();
+                            let task = cx.spawn(async move |this, cx| {
+                                let attachments = cx
+                                    .background_executor()
+                                    .spawn(async move { store.attachments(&id) })
+                                    .await;
+                                let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
+                                    this.attachments = attachments.unwrap_or_default();
+                                    cx.notify();
+                                });
+                            });
+                            this.load_task = Some(task);
+                        }
+                    }
+                    Err(e) => {
+                        this.status_message = format!("Could not attach the PDF: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.attach_task = Some(task);
+    }
+
+    /// Exchange the op log with a peer file.
+    fn run_sync(&mut self, cx: &mut Context<Self>) {
+        let path = self
+            .sync_path
+            .read_with(cx, |state, _| state.value().to_string());
+        let path = path.trim().to_string();
+        if path.is_empty() {
+            self.status_message = "Type the path of the peer op-log file".into();
+            cx.notify();
+            return;
+        }
+        let socket = socket_path();
+
+        let task = cx.spawn(async move |this, cx| {
+            let result = run_sync(&socket, &path).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
+                match result {
+                    Ok((applied, skipped, exported)) => {
+                        this.status_message = format!(
+                            "Sync — applied {applied}, skipped {skipped}, exported {exported}"
+                        );
+                        this.modal = None;
+                        this.reload(cx);
+                    }
+                    Err(e) => {
+                        this.status_message = format!("Sync failed: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.sync_task = Some(task);
+    }
 }
 
 impl Render for ScholaraApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         let search = self.search.clone();
+
+        // The notes editor gets its text here, because setting an input's
+        // value needs the window.
+        if let Some(body) = self.pending_note.take() {
+            self.note_editor
+                .update(cx, |state, cx| state.set_value(body, window, cx));
+        }
 
         // A dialog takes over the workspace; the top bar stays, so the app
         // never loses its frame.
         let content = match self.modal {
             Some(Modal::AddPaper) => self.add_paper_modal(entity.clone(), cx),
             Some(Modal::Settings) => self.settings_modal(entity.clone(), cx),
+            Some(Modal::AttachPdf) => self.attach_pdf_modal(entity.clone(), cx),
+            Some(Modal::Sync) => self.sync_modal(entity.clone(), cx),
             None => div()
                 .flex_1()
                 .flex()
@@ -495,7 +788,7 @@ impl ScholaraApp {
                     })
                     .child(
                         self.action_button("btn-sync", "Sync", entity.clone(), |this, cx| {
-                            this.status_message = "Sync — no remote configured".into();
+                            this.modal = Some(Modal::Sync);
                             cx.notify();
                         }),
                     )
@@ -770,6 +1063,155 @@ impl ScholaraApp {
                                     this.modal = None;
                                     cx.notify();
                                 },
+                            )),
+                    ),
+            )
+    }
+
+    /// The attach-PDF dialog.
+    ///
+    /// GPUI has no native file picker in this fork, so the path is typed in.
+    fn attach_pdf_modal(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> Div {
+        let title = self
+            .selected
+            .as_ref()
+            .map(|item| item.title.clone())
+            .unwrap_or_default();
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(palette::app_bg())
+            .p(px(24.))
+            .child(
+                div()
+                    .w(px(520.))
+                    .p(px(20.))
+                    .rounded_lg()
+                    .bg(palette::panel_bg())
+                    .border_1()
+                    .border_color(palette::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Attach a PDF"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette::text_muted())
+                            .child(if title.is_empty() {
+                                "Select a paper first.".to_string()
+                            } else {
+                                format!("Attach to “{title}”")
+                            }),
+                    )
+                    .child(Input::new(&self.attach_path).h(px(32.)))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(palette::text_faint())
+                            .child(
+                                "The file is copied into the library's blob store and linked to this paper.",
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .justify_end()
+                            .child(self.action_button(
+                                "btn-cancel-attach",
+                                "Cancel",
+                                entity.clone(),
+                                |this, cx| {
+                                    this.modal = None;
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.action_button(
+                                "btn-confirm-attach",
+                                "Attach",
+                                entity.clone(),
+                                |this, cx| this.attach_pdf(cx),
+                            )),
+                    ),
+            )
+    }
+
+    /// The sync dialog.
+    ///
+    /// The op log is exchanged with a peer file: the daemon replays the
+    /// peer's operations and writes the merged stream back.
+    fn sync_modal(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> Div {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(palette::app_bg())
+            .p(px(24.))
+            .child(
+                div()
+                    .w(px(520.))
+                    .p(px(20.))
+                    .rounded_lg()
+                    .bg(palette::panel_bg())
+                    .border_1()
+                    .border_color(palette::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Sync"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette::text_muted())
+                            .child("Exchange the operation log with a peer file."),
+                    )
+                    .child(Input::new(&self.sync_path).h(px(32.)))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(palette::text_faint())
+                            .child(
+                                "The peer's operations are replayed (last writer wins) and the merged log is written back.",
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .justify_end()
+                            .child(self.action_button(
+                                "btn-cancel-sync",
+                                "Cancel",
+                                entity.clone(),
+                                |this, cx| {
+                                    this.modal = None;
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.action_button(
+                                "btn-confirm-sync",
+                                "Sync now",
+                                entity.clone(),
+                                |this, cx| this.run_sync(cx),
                             )),
                     ),
             )
@@ -1268,12 +1710,7 @@ impl ScholaraApp {
                     .font_weight(FontWeight::BOLD)
                     .child(format!("{title} · {} papers", self.counts.all)),
             )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(palette::text_muted())
-                    .child("Sorted by: Year ↓"),
-            );
+            .child(self.sort_control(entity.clone()));
 
         let mut body = div()
             .id("library-scroll")
@@ -1326,8 +1763,56 @@ impl ScholaraApp {
             .child(body)
     }
 
+    /// The sort control in the library header.
+    ///
+    /// The buttons set `ItemFilter::sort`, which is what the keyset query
+    /// actually orders by — the label can no longer drift from the query.
+    fn sort_control(&self, entity: Entity<ScholaraApp>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(palette::text_faint())
+                    .child("Sort"),
+            )
+            .children(SORTS.iter().map(|(sort, label)| {
+                let entity = entity.clone();
+                let active = self.filter.sort == *sort;
+                div()
+                    .id(SharedString::from(format!("sort-{label}")))
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded_sm()
+                    .bg(if active {
+                        palette::button_hover_bg()
+                    } else {
+                        palette::button_bg()
+                    })
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(if active {
+                        palette::text()
+                    } else {
+                        palette::text_muted()
+                    })
+                    .child(*label)
+                    .on_click(move |_, _window, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.filter.sort = *sort;
+                            this.reload(cx);
+                        });
+                    })
+            }))
+    }
+
     /// The right inspector pane.
-    fn inspector(&self, _entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn inspector(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> impl IntoElement {
         let content = match &self.selected {
             None => div().child(
                 div()
@@ -1336,7 +1821,7 @@ impl ScholaraApp {
                     .text_color(palette::text_faint())
                     .child("Select a paper to see its details."),
             ),
-            Some(item) => div().child(self.inspector_body(item)),
+            Some(item) => div().child(self.inspector_body(item, entity.clone())),
         };
 
         div()
@@ -1361,7 +1846,14 @@ impl ScholaraApp {
     }
 
     /// The body of the inspector for one selected item.
-    fn inspector_body(&self, item: &Item) -> impl IntoElement {
+    fn inspector_body(&self, item: &Item, entity: Entity<ScholaraApp>) -> impl IntoElement {
+        let favorite = self
+            .items
+            .iter()
+            .find(|i| i.id == item.id)
+            .map(|i| i.is_favorite)
+            .unwrap_or(false);
+
         let mut body = div()
             .flex()
             .flex_col()
@@ -1385,6 +1877,65 @@ impl ScholaraApp {
                     .text_color(palette::text_faint())
                     .child(venue_line(item)),
             );
+
+        // The abstract, when the source recorded one.
+        if let Some(abstract_text) = &item.abstract_text {
+            let text = abstract_text.clone();
+            body = body
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette::text_faint())
+                        .mt(px(6.))
+                        .child("ABSTRACT"),
+                )
+                .child(
+                    div()
+                        .id("abstract-block")
+                        .w_full()
+                        .max_h(px(120.))
+                        .overflow_y_scroll()
+                        .p(px(8.))
+                        .rounded_md()
+                        .bg(palette::code_bg())
+                        .border_1()
+                        .border_color(palette::border())
+                        .text_size(px(10.))
+                        .text_color(palette::text_muted())
+                        .child(text),
+                );
+        }
+
+        // Star and delete act on the selected paper.
+        let star_entity = entity.clone();
+        body = body.child(
+            div().w_full().flex().flex_row().gap(px(6.)).child(
+                div()
+                    .id("btn-star")
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded_md()
+                    .bg(if favorite {
+                        palette::button_hover_bg()
+                    } else {
+                        palette::button_bg()
+                    })
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(if favorite {
+                        palette::accent()
+                    } else {
+                        palette::text_muted()
+                    })
+                    .child(if favorite { "★ Starred" } else { "☆ Star" })
+                    .on_click(move |_, _window, cx| {
+                        star_entity.update(cx, |this, cx| this.toggle_favorite(cx));
+                    }),
+            ),
+        );
 
         if !item.tags.is_empty() {
             body = body.child(div().flex().flex_row().flex_wrap().gap(px(6.)).children(
@@ -1442,28 +1993,38 @@ impl ScholaraApp {
                 .child("NOTES"),
         );
 
-        body = body.child(
-            div()
-                .w_full()
-                .min_h(px(72.))
-                .p(px(8.))
-                .rounded_md()
-                .bg(palette::code_bg())
-                .border_1()
-                .border_color(palette::border())
-                .text_size(px(10.))
-                .text_color(palette::text_muted())
-                .font_family(self.fonts.mono.clone())
-                .child(if self.notes.is_empty() {
-                    "Key findings …".to_string()
-                } else {
-                    self.notes
-                        .iter()
-                        .map(|n| n.body.clone())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                }),
-        );
+        // The notes are editable and saved through the daemon.
+        let note_entity = entity.clone();
+        body = body
+            .child(
+                div()
+                    .w_full()
+                    .p(px(8.))
+                    .rounded_md()
+                    .bg(palette::code_bg())
+                    .border_1()
+                    .border_color(palette::border())
+                    .child(Textarea::new(&self.note_editor).h(px(72.))),
+            )
+            .child(
+                div().w_full().flex().justify_end().child(
+                    div()
+                        .id("btn-save-note")
+                        .h(px(26.))
+                        .px(px(10.))
+                        .rounded_md()
+                        .bg(palette::button_bg())
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(palette::text())
+                        .child("Save note")
+                        .on_click(move |_, _window, cx| {
+                            note_entity.update(cx, |this, cx| this.save_note(cx));
+                        }),
+                ),
+            );
 
         body = body.child(
             div()
@@ -1474,11 +2035,105 @@ impl ScholaraApp {
                 .child("ATTACHMENTS"),
         );
 
+        // Each attachment opens its blob in the native PDF tab.
+        if self.attachments.is_empty() {
+            body = body.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(palette::text_muted())
+                    .child("No attachments yet"),
+            );
+        } else {
+            body = body.child(div().flex().flex_col().gap(px(4.)).children(
+                self.attachments.iter().map(|attachment| {
+                    let entity = entity.clone();
+                    let hash = attachment.blob_hash.clone();
+                    let filename = attachment.filename.clone();
+                    div()
+                        .id(SharedString::from(format!("att-{}", attachment.id)))
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded_sm()
+                        .bg(palette::code_bg())
+                        .border_1()
+                        .border_color(palette::border())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(palette::text_muted())
+                                .child(filename),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(palette::accent())
+                                .child("Open"),
+                        )
+                        .on_click(move |_, _window, cx| {
+                            let Some(hash) = hash.clone() else {
+                                return;
+                            };
+                            entity.update(cx, |this, cx| {
+                                let Some(store) = this.store.clone() else {
+                                    return;
+                                };
+                                let path = store.blob_path(&hash);
+                                this.open_pdf(path, cx);
+                            });
+                        })
+                }),
+            ));
+        }
+
+        let attach_entity = entity.clone();
         body = body.child(
-            div()
-                .text_size(px(11.))
-                .text_color(palette::text_muted())
-                .child("No attachments yet"),
+            div().w_full().flex().justify_end().child(
+                div()
+                    .id("btn-attach")
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded_md()
+                    .bg(palette::button_bg())
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(palette::text())
+                    .child("+ Attach PDF")
+                    .on_click(move |_, _window, cx| {
+                        attach_entity.update(cx, |this, cx| {
+                            this.modal = Some(Modal::AttachPdf);
+                            cx.notify();
+                        });
+                    }),
+            ),
+        );
+
+        let delete_entity = entity.clone();
+        body = body.child(
+            div().w_full().flex().justify_end().child(
+                div()
+                    .id("btn-delete")
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded_md()
+                    .bg(palette::button_bg())
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(palette::text_muted())
+                    .child("Delete")
+                    .on_click(move |_, _window, cx| {
+                        delete_entity.update(cx, |this, cx| this.delete_selected(cx));
+                    }),
+            ),
         );
 
         body
@@ -1594,4 +2249,107 @@ async fn upsert_item(socket: &Path, item: Item) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         Ok(())
     })
+}
+
+/// Run one request against the daemon over IPC.
+///
+/// Every mutation the desktop app performs goes through here, so the daemon
+/// stays the single writer of the library.
+async fn daemon_request(
+    socket: &Path,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        let mut client = scholara_ipc::Client::connect(socket)
+            .await
+            .map_err(|e| e.to_string())?;
+        client
+            .request(method, params)
+            .await
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Star or unstar a paper.
+async fn set_favorite(socket: &Path, id: &str, favorite: bool) -> Result<(), String> {
+    daemon_request(
+        socket,
+        "library.favorite.set",
+        serde_json::json!({ "id": id, "favorite": favorite }),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Delete a paper.
+async fn delete_item(socket: &Path, id: &str) -> Result<(), String> {
+    daemon_request(
+        socket,
+        "library.delete",
+        serde_json::json!({ "id": id, "now_millis": now_millis() }),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Save the body of a note.
+async fn upsert_note(
+    socket: &Path,
+    note_id: &str,
+    item_id: &str,
+    body: &str,
+    now: i64,
+) -> Result<(), String> {
+    daemon_request(
+        socket,
+        "library.note.upsert",
+        serde_json::json!({
+            "note": {
+                "id": note_id,
+                "item_id": item_id,
+                "body": body,
+                "created_at": now,
+                "updated_at": now,
+            }
+        }),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Copy a PDF into the blob store and attach it to a paper.
+async fn attach_pdf(socket: &Path, item_id: &str, path: &str) -> Result<Attachment, String> {
+    let value = daemon_request(
+        socket,
+        "library.attachment.add",
+        serde_json::json!({ "item_id": item_id, "path": path }),
+    )
+    .await?;
+    serde_json::from_value(value["attachment"].clone()).map_err(|e| e.to_string())
+}
+
+/// Exchange the op log with a peer file.
+///
+/// Returns `(applied, skipped, exported)`.
+async fn run_sync(socket: &Path, path: &str) -> Result<(u64, u64, u64), String> {
+    let value = daemon_request(
+        socket,
+        "library.sync.run",
+        serde_json::json!({ "path": path }),
+    )
+    .await?;
+    let applied = value["applied"].as_u64().unwrap_or(0);
+    let skipped = value["skipped"].as_u64().unwrap_or(0);
+    let exported = value["exported"].as_u64().unwrap_or(0);
+    Ok((applied, skipped, exported))
+}
+
+/// A fresh ULID for a note.
+fn ulid() -> String {
+    ulid::Ulid::new().to_string()
 }

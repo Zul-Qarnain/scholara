@@ -9,10 +9,10 @@ use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use scholara_models::{
-    Annotation, Collection, CollectionCount, Creator, Item, ItemFilter, ItemSummary, Note,
-    OpLogEntry, Page, SidebarCounts, TagCount,
+    Annotation, Attachment, Collection, CollectionCount, Creator, Item, ItemFilter, ItemSort,
+    ItemSummary, Note, OpLogEntry, Page, SidebarCounts, TagCount,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
 use thiserror::Error;
 
@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS items (
     year INTEGER,
     doi TEXT,
     url TEXT,
+    abstract_text TEXT,
     deleted INTEGER NOT NULL DEFAULT 0,
     is_favorite INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
@@ -383,6 +384,64 @@ fn int8_to_match(embedding: &[i8; 384]) -> String {
     s
 }
 
+/// A decoded keyset cursor for the active sort.
+enum KeyCursor {
+    /// No cursor — the first page.
+    None,
+    /// A bare ULID (the two `Added*` orders).
+    Id(String),
+    /// A `(year, ulid)` pair (`YearNewest`).
+    Year(i32, String),
+    /// A `(title, ulid)` pair (`TitleAz`).
+    Title(String, String),
+}
+
+/// Split a composite cursor `"<key>|<ulid>"` into its two parts.
+///
+/// The ULID is the trailing field: a title may itself contain `|`, so the
+/// split happens at the LAST separator — for a key without a `|` (a year, a
+/// plain title) that is the same as splitting at the first one.
+fn split_cursor(cursor: &str) -> Option<(&str, &str)> {
+    cursor.rsplit_once('|')
+}
+
+/// Decode a keyset cursor for the active sort.
+///
+/// The two `Added*` orders use a bare ULID, `YearNewest` a `"<year>|<ulid>"`
+/// pair and `TitleAz` a `"<title>|<ulid>"` pair. A malformed cursor is
+/// rejected with [`DbError::InvalidCursor`].
+fn decode_cursor(cursor: Option<&str>, sort: ItemSort) -> Result<KeyCursor, DbError> {
+    let Some(c) = cursor else {
+        return Ok(KeyCursor::None);
+    };
+    match sort {
+        ItemSort::AddedOldest | ItemSort::AddedNewest => {
+            if c.parse::<ulid::Ulid>().is_err() {
+                return Err(DbError::InvalidCursor(c.to_owned()));
+            }
+            Ok(KeyCursor::Id(c.to_owned()))
+        }
+        ItemSort::YearNewest => {
+            let Some((year, id)) = split_cursor(c) else {
+                return Err(DbError::InvalidCursor(c.to_owned()));
+            };
+            let (Ok(year), Ok(_)) = (year.parse::<i32>(), id.parse::<ulid::Ulid>()) else {
+                return Err(DbError::InvalidCursor(c.to_owned()));
+            };
+            Ok(KeyCursor::Year(year, id.to_owned()))
+        }
+        ItemSort::TitleAz => {
+            let Some((title, id)) = split_cursor(c) else {
+                return Err(DbError::InvalidCursor(c.to_owned()));
+            };
+            if id.parse::<ulid::Ulid>().is_err() {
+                return Err(DbError::InvalidCursor(c.to_owned()));
+            }
+            Ok(KeyCursor::Title(title.to_owned(), id.to_owned()))
+        }
+    }
+}
+
 impl LibraryDb {
     /// Open (or create) for writing. Only `scholara-d` uses this.
     /// First open generates a persistent node id (stored in `meta`);
@@ -423,6 +482,8 @@ impl LibraryDb {
             &conn,
             "ALTER TABLE items ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
         )?;
+        // v2 migration: item abstract (same pattern as above).
+        add_column(&conn, "ALTER TABLE items ADD COLUMN abstract_text TEXT")?;
         let node_id = meta_get_or_init(&conn)?;
         let hlc = HlcState::from_max_hlc(&conn)?;
         // Vector table needs the extension registered above; degrade
@@ -608,8 +669,12 @@ impl LibraryDb {
         hasher.update_reader(&mut f)?;
         let hash = hasher.finalize().to_hex().to_string();
         let size = std::fs::metadata(src)?.len().min(i64::MAX as u64) as i64;
-        let dir = storage_root.join(&hash[..2]).join(&hash[2..4]);
-        std::fs::create_dir_all(&dir)?;
+        // The path comes from the one helper, so the layout can never drift
+        // between "where the blob is written" and "where it is read".
+        let path = Self::blob_path(storage_root, &hash);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         let exists: Option<String> = self
             .conn
             .query_row(
@@ -619,7 +684,7 @@ impl LibraryDb {
             )
             .optional()?;
         if exists.is_none() {
-            std::fs::copy(src, dir.join(format!("{hash}.pdf")))?;
+            std::fs::copy(src, &path)?;
             self.conn.execute(
                 "INSERT INTO blobs (hash, size, mime, created_at) VALUES (?1,?2,'application/pdf',?3)",
                 params![hash, size, now_ms()],
@@ -628,6 +693,62 @@ impl LibraryDb {
         } else {
             Ok((hash, false))
         }
+    }
+
+    /// The on-disk path of a content-addressed blob.
+    ///
+    /// `storage_root/ab/cd/<hash>.pdf` — exactly where [`Self::ingest_blob`]
+    /// writes it. A hash too short to split falls back to `<hash>.pdf`
+    /// directly under `storage_root` (never panics).
+    #[must_use]
+    pub fn blob_path(storage_root: &Path, hash: &str) -> PathBuf {
+        match (hash.get(..2), hash.get(2..4)) {
+            (Some(a), Some(b)) => storage_root.join(a).join(b).join(format!("{hash}.pdf")),
+            _ => storage_root.join(format!("{hash}.pdf")),
+        }
+    }
+
+    /// Record an attachment row for an item.
+    ///
+    /// The blob must already exist in `blobs` (see [`Self::ingest_blob`]) —
+    /// the `blob_hash` foreign key is enforced. No `op_log` row is appended:
+    /// an attachment is local metadata pointing at the blob store.
+    pub fn insert_attachment(
+        &mut self,
+        item_id: &str,
+        blob_hash: &str,
+        filename: &str,
+    ) -> Result<Attachment, DbError> {
+        let id = ulid::Ulid::new().to_string();
+        self.conn.execute(
+            "INSERT INTO attachments (id, item_id, blob_hash, filename) VALUES (?1,?2,?3,?4)",
+            params![id, item_id, blob_hash, filename],
+        )?;
+        Ok(Attachment {
+            id,
+            item_id: item_id.to_owned(),
+            blob_hash: Some(blob_hash.to_owned()),
+            filename: filename.to_owned(),
+        })
+    }
+
+    /// All attachments of an item, oldest first.
+    pub fn list_attachments(&self, item_id: &str) -> Result<Vec<Attachment>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, item_id, blob_hash, filename FROM attachments WHERE item_id = ?1
+             ORDER BY filename COLLATE NOCASE, id",
+        )?;
+        let rows = stmt
+            .query_map(params![item_id], |r| {
+                Ok(Attachment {
+                    id: r.get(0)?,
+                    item_id: r.get(1)?,
+                    blob_hash: r.get(2)?,
+                    filename: r.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Link an ingested blob hash to an item (idempotent).
@@ -652,10 +773,11 @@ impl LibraryDb {
         item: &Item,
     ) -> Result<(), DbError> {
         tx.execute(
-        "INSERT INTO items (id, item_type, title, date, year, doi, url, deleted, created_at, updated_at, hlc)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+        "INSERT INTO items (id, item_type, title, date, year, doi, url, abstract_text, deleted, created_at, updated_at, hlc)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
          ON CONFLICT(id) DO UPDATE SET item_type=excluded.item_type, title=excluded.title,
            date=excluded.date, year=excluded.year, doi=excluded.doi, url=excluded.url,
+           abstract_text=excluded.abstract_text,
            deleted=excluded.deleted, updated_at=excluded.updated_at, hlc=excluded.hlc",
         params![
             item.id,
@@ -665,6 +787,7 @@ impl LibraryDb {
             item.year,
             item.doi,
             item.url,
+            item.abstract_text,
             item.deleted,
             item.created_at,
             item.updated_at,
@@ -747,24 +870,73 @@ impl LibraryDb {
         })
     }
 
-    /// Keyset item listing: rows with `id > cursor`, `ORDER BY id`, over-fetch
-    /// by one to compute `next_cursor`. Never scans the whole table.
+    /// Keyset item listing: rows ordered by `filter.sort`, over-fetched by
+    /// one to compute `next_cursor`. Never scans the whole table.
+    ///
+    /// The cursor format follows the active sort: a bare ULID for the two
+    /// `Added*` orders, `"<year>|<ulid>"` for `YearNewest` and
+    /// `"<title>|<ulid>"` for `TitleAz`.
     pub fn list_items_keyset(
         &self,
         cursor: Option<&str>,
         limit: usize,
         filter: &ItemFilter,
     ) -> Result<Page<ItemSummary>, DbError> {
-        if let Some(c) = cursor
-            && c.parse::<ulid::Ulid>().is_err()
-        {
-            return Err(DbError::InvalidCursor(c.to_owned()));
-        }
         let limit = limit.clamp(1, 200);
-        // ?1 = cursor; filters numbered explicitly from ?2 in order; LIMIT last.
+        let sort = filter.sort;
+        let decoded = decode_cursor(cursor, sort)?;
+        // ?1 = cursor key (ULID / year / title), ?2 = cursor ULID (composite
+        // sorts only); filters are numbered explicitly from ?3 in order;
+        // LIMIT takes the last number.
+        let (cursor_cond, order_by, mut next_idx) = match sort {
+            ItemSort::AddedOldest => (
+                "(?1 IS NULL OR i.id > ?1)".to_owned(),
+                "i.id ASC".to_owned(),
+                2,
+            ),
+            ItemSort::AddedNewest => (
+                "(?1 IS NULL OR i.id < ?1)".to_owned(),
+                "i.id DESC".to_owned(),
+                2,
+            ),
+            ItemSort::YearNewest => (
+                "(?1 IS NULL OR COALESCE(i.year, 0) < ?1 \
+                 OR (COALESCE(i.year, 0) = ?1 AND i.id < ?2))"
+                    .to_owned(),
+                "COALESCE(i.year, 0) DESC, i.id DESC".to_owned(),
+                3,
+            ),
+            ItemSort::TitleAz => (
+                "(?1 IS NULL OR i.title COLLATE NOCASE > ?1 \
+                 OR (i.title COLLATE NOCASE = ?1 AND i.id > ?2))"
+                    .to_owned(),
+                "i.title COLLATE NOCASE ASC, i.id ASC".to_owned(),
+                3,
+            ),
+        };
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-        args.push(Box::new(cursor.map(str::to_owned)));
-        let mut next_idx = 2;
+        match &decoded {
+            KeyCursor::None => match sort {
+                ItemSort::YearNewest => {
+                    args.push(Box::new(None::<i32>));
+                    args.push(Box::new(None::<String>));
+                }
+                ItemSort::TitleAz => {
+                    args.push(Box::new(None::<String>));
+                    args.push(Box::new(None::<String>));
+                }
+                _ => args.push(Box::new(None::<String>)),
+            },
+            KeyCursor::Id(id) => args.push(Box::new(Some(id.clone()))),
+            KeyCursor::Year(year, id) => {
+                args.push(Box::new(Some(*year)));
+                args.push(Box::new(Some(id.clone())));
+            }
+            KeyCursor::Title(title, id) => {
+                args.push(Box::new(Some(title.clone())));
+                args.push(Box::new(Some(id.clone())));
+            }
+        }
         let mut conds = String::new();
 
         if let Some(q) = &filter.query {
@@ -824,9 +996,9 @@ impl LibraryDb {
              FROM items i
              LEFT JOIN item_creators ic ON ic.item_id = i.id
              LEFT JOIN creators c ON c.id = ic.creator_id
-             WHERE (?1 IS NULL OR i.id > ?1){conds}
+             WHERE {cursor_cond}{conds}
              GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite
-             ORDER BY i.id ASC LIMIT ?{next_idx}"
+             ORDER BY {order_by} LIMIT ?{next_idx}"
         );
         let fetch_n = (limit + 1) as i64;
         args.push(Box::new(fetch_n));
@@ -854,7 +1026,11 @@ impl LibraryDb {
         }
         let next_cursor = if items.len() > limit {
             items.pop();
-            items.last().map(|i| i.id.clone())
+            items.last().map(|i| match sort {
+                ItemSort::AddedOldest | ItemSort::AddedNewest => i.id.clone(),
+                ItemSort::YearNewest => format!("{}|{}", i.year.unwrap_or(0), i.id),
+                ItemSort::TitleAz => format!("{}|{}", i.title, i.id),
+            })
         } else {
             None
         };
@@ -867,7 +1043,7 @@ impl LibraryDb {
         let row = self
             .conn
             .query_row(
-                "SELECT id, item_type, title, date, year, doi, url, deleted, created_at, updated_at FROM items WHERE id = ?1",
+                "SELECT id, item_type, title, date, year, doi, url, abstract_text, deleted, created_at, updated_at FROM items WHERE id = ?1",
                 params![id],
                 |r| {
                     Ok((
@@ -878,15 +1054,27 @@ impl LibraryDb {
                         r.get::<_, Option<i32>>(4)?,
                         r.get::<_, Option<String>>(5)?,
                         r.get::<_, Option<String>>(6)?,
-                        r.get::<_, bool>(7)?,
-                        r.get::<_, i64>(8)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, bool>(8)?,
                         r.get::<_, i64>(9)?,
+                        r.get::<_, i64>(10)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((id, type_str, title, date, year, doi, url, deleted, created_at, updated_at)) =
-            row
+        let Some((
+            id,
+            type_str,
+            title,
+            date,
+            year,
+            doi,
+            url,
+            abstract_text,
+            deleted,
+            created_at,
+            updated_at,
+        )) = row
         else {
             return Ok(None);
         };
@@ -924,6 +1112,7 @@ impl LibraryDb {
             year,
             doi,
             url,
+            abstract_text,
             creators,
             tags,
             collections,
@@ -1909,5 +2098,174 @@ mod tests {
             "clock adopted a corrupt entry: {}",
             st.last_ms
         );
+    }
+
+    #[test]
+    fn attachment_insert_and_list_roundtrip() {
+        let mut t = TempDb::new();
+        let item = sample("Attached paper", None);
+        let other = sample("Unattached paper", None);
+        t.db.insert_item(&item).unwrap();
+        t.db.insert_item(&other).unwrap();
+
+        // The `blob_hash` foreign key is enforced — the blob must exist.
+        let src = t.path.with_extension("pdf");
+        std::fs::write(&src, b"%PDF-1.7 hello").unwrap();
+        let root = t.path.with_extension("blobstore");
+        let (hash, _created) = t.db.ingest_blob(&src, &root).unwrap();
+
+        let att =
+            t.db.insert_attachment(&item.id, &hash, "paper.pdf")
+                .unwrap();
+        assert_eq!(att.item_id, item.id);
+        assert_eq!(att.blob_hash.as_deref(), Some(hash.as_str()));
+        assert_eq!(att.filename, "paper.pdf");
+
+        let list = t.db.list_attachments(&item.id).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0], att);
+
+        // Another item has no attachments.
+        assert!(t.db.list_attachments(&other.id).unwrap().is_empty());
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sort_orders_are_stable_across_pages() {
+        let mut t = TempDb::new();
+        // Two items share a title and two share a year, so the `i.id`
+        // tie-break is exercised on every order.
+        let rows: [(&str, Option<i32>); 6] = [
+            ("beta", Some(2020)),
+            ("Alpha", Some(2021)),
+            ("beta", Some(2021)),
+            ("gamma", None),
+            ("Alpha", Some(2019)),
+            ("delta", Some(2020)),
+        ];
+        let mut items: Vec<(String, String, Option<i32>)> = Vec::new();
+        for (title, year) in rows {
+            let mut it = Item::new(ItemType::JournalArticle, title, 1_700_000_000_000).unwrap();
+            it.year = year;
+            items.push((it.id.clone(), it.title.clone(), it.year));
+            t.db.insert_item(&it).unwrap();
+        }
+
+        let mut by_id_asc = items.clone();
+        by_id_asc.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut by_id_desc = items.clone();
+        by_id_desc.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut by_year_desc = items.clone();
+        by_year_desc.sort_by(|a, b| {
+            b.2.unwrap_or(0)
+                .cmp(&a.2.unwrap_or(0))
+                .then_with(|| b.0.cmp(&a.0))
+        });
+        let mut by_title = items.clone();
+        by_title.sort_by(|a, b| {
+            a.1.to_ascii_lowercase()
+                .cmp(&b.1.to_ascii_lowercase())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        for (sort, expected) in [
+            (ItemSort::AddedOldest, by_id_asc),
+            (ItemSort::AddedNewest, by_id_desc),
+            (ItemSort::YearNewest, by_year_desc),
+            (ItemSort::TitleAz, by_title),
+        ] {
+            let f = ItemFilter {
+                sort,
+                ..Default::default()
+            };
+            let mut seen: Vec<String> = Vec::new();
+            let mut cursor: Option<String> = None;
+            for _ in 0..10 {
+                let page = t.db.list_items_keyset(cursor.as_deref(), 2, &f).unwrap();
+                seen.extend(page.items.iter().map(|i| i.id.clone()));
+                match page.next_cursor {
+                    Some(c) => cursor = Some(c),
+                    None => break,
+                }
+            }
+            let expected: Vec<String> = expected.into_iter().map(|e| e.0).collect();
+            assert_eq!(seen, expected, "wrong order for {sort:?}");
+            let mut uniq = seen.clone();
+            uniq.sort();
+            uniq.dedup();
+            assert_eq!(uniq.len(), seen.len(), "duplicate row for {sort:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_cursor_is_rejected() {
+        let t = TempDb::new();
+        for sort in [
+            ItemSort::AddedOldest,
+            ItemSort::AddedNewest,
+            ItemSort::YearNewest,
+            ItemSort::TitleAz,
+        ] {
+            let err =
+                t.db.list_items_keyset(
+                    Some("not-a-cursor"),
+                    10,
+                    &ItemFilter {
+                        sort,
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, DbError::InvalidCursor(_)),
+                "sort {sort:?} accepted a bogus cursor"
+            );
+        }
+        // A composite cursor needs both parts.
+        let year = ItemFilter {
+            sort: ItemSort::YearNewest,
+            ..Default::default()
+        };
+        assert!(matches!(
+            t.db.list_items_keyset(Some("2024"), 10, &year).unwrap_err(),
+            DbError::InvalidCursor(_)
+        ));
+        assert!(matches!(
+            t.db.list_items_keyset(Some("2024|not-a-ulid"), 10, &year)
+                .unwrap_err(),
+            DbError::InvalidCursor(_)
+        ));
+        let title = ItemFilter {
+            sort: ItemSort::TitleAz,
+            ..Default::default()
+        };
+        assert!(matches!(
+            t.db.list_items_keyset(Some("Title|not-a-ulid"), 10, &title)
+                .unwrap_err(),
+            DbError::InvalidCursor(_)
+        ));
+    }
+
+    #[test]
+    fn blob_path_matches_ingest_blob() {
+        let mut t = TempDb::new();
+        let src = t.path.with_extension("pdf");
+        std::fs::write(&src, b"%PDF-1.7 hello").unwrap();
+        let root = t.path.with_extension("blobstore");
+        let (hash, _created) = t.db.ingest_blob(&src, &root).unwrap();
+        let path = LibraryDb::blob_path(&root, &hash);
+        assert_eq!(
+            path,
+            root.join(&hash[..2])
+                .join(&hash[2..4])
+                .join(format!("{hash}.pdf"))
+        );
+        assert!(path.exists(), "blob_path must point at the ingested file");
+        // A hash too short to split must not panic.
+        assert_eq!(LibraryDb::blob_path(&root, "ab"), root.join("ab.pdf"));
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
