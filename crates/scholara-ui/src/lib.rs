@@ -14,4 +14,4 @@ pub mod palette;
 pub mod pdf;
 
 pub use app::{ScholaraApp, Scope, Workspace};
-pub use pdf::PdfPane;
+pub use pdf::{PdfPane, socket_path};

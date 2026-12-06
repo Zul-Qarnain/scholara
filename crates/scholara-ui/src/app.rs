@@ -20,11 +20,14 @@ use std::path::{Path, PathBuf};
 
 use gpui::prelude::*;
 use gpui::{
-    Context, Div, Entity, FontWeight, Render, SharedString, Subscription, Task, Window, div, px,
+    Context, Div, Entity, Focusable, FontWeight, KeyBinding, Render, SharedString, Subscription,
+    Task, Window, div, px,
 };
 use gpui_component::clipboard::Clipboard;
+use gpui_component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::input::{Textarea, TextareaState};
+use gpui_component::IndexPath;
 
 use scholara_models::{
     Annotation, Attachment, Collection, Item, ItemFilter, ItemSort, ItemSummary, ItemType, Note,
@@ -34,6 +37,15 @@ use scholara_models::{
 use crate::library::LibraryStore;
 use crate::palette;
 use crate::pdf::{PdfPane, now_millis, socket_path};
+
+// The action that opens the command palette.
+//
+// It is declared exactly once: registering the same action name twice panics
+// when the `App` is created.
+gpui::actions!(scholara, [
+    /// Open the command palette (Cmd+K / Ctrl+K).
+    OpenCommandPalette
+]);
 
 /// Rows fetched per keyset page. The list never loads the whole library.
 const PAGE_SIZE: usize = 50;
@@ -60,6 +72,26 @@ enum Modal {
     AttachPdf,
     /// Choose the peer file to sync the op log with.
     Sync,
+    /// Search the library and run a command.
+    CommandPalette,
+}
+
+/// What a row of the command palette does.
+///
+/// The palette reports the *position* of the confirmed row, not the row
+/// itself, so the shell keeps one action per row in
+/// [`ScholaraApp::palette_actions`] — in the SAME order the rows were built —
+/// and maps the reported position back to the action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PaletteAction {
+    /// Select the paper with this id in the library.
+    SelectPaper(String),
+    /// Open the add-paper dialog.
+    AddPaper,
+    /// Open the sync dialog.
+    Sync,
+    /// Open the settings dialog.
+    Settings,
 }
 
 /// The orderings the library list can be shown in.
@@ -171,6 +203,16 @@ pub struct ScholaraApp {
     favorite_task: Option<Task<()>>,
     /// The in-flight delete.
     delete_task: Option<Task<()>>,
+    /// The command palette's own state: query, highlight and scroll.
+    command_state: Entity<CommandState>,
+    /// What every command-palette row does, in the order the rows were built.
+    ///
+    /// The palette only reports the position of a row, so this vector is the
+    /// mapping back to a known action. The papers come first (in the order of
+    /// the loaded page), the commands after them.
+    palette_actions: Vec<PaletteAction>,
+    /// How many of the `palette_actions` belong to the papers group.
+    palette_paper_count: usize,
 }
 
 impl ScholaraApp {
@@ -196,6 +238,20 @@ impl ScholaraApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/paper.pdf"));
         let sync_path =
             cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/peer-ops.jsonl"));
+        // The command palette keeps its own query, highlight and scroll
+        // state; the shell only tells it what the rows are.
+        let command_state = cx.new(|cx| CommandState::new(window, cx));
+
+        // The palette shortcut is bound ONCE, here. `bind_keys` adds a
+        // binding to the app-wide keymap and asks the windows to refresh, so
+        // calling it on every render would grow the keymap and re-trigger the
+        // render it is called from. The action itself is declared once, in
+        // the `actions!` macro above, because registering the same action
+        // name twice panics when the `App` is created.
+        cx.bind_keys([
+            KeyBinding::new("cmd-k", OpenCommandPalette, Some("Scholara")),
+            KeyBinding::new("ctrl-k", OpenCommandPalette, Some("Scholara")),
+        ]);
 
         let (store, error) = match LibraryStore::open(&db_path) {
             Ok(store) => (Some(store), None),
@@ -244,6 +300,9 @@ impl ScholaraApp {
             note_task: None,
             favorite_task: None,
             delete_task: None,
+            command_state,
+            palette_actions: Vec::new(),
+            palette_paper_count: 0,
         };
 
         // Typing in the global search re-filters the library list.
@@ -263,6 +322,15 @@ impl ScholaraApp {
         }
         app.reload(cx);
         app
+    }
+
+    /// Show a message in the status line under the top bar.
+    ///
+    /// The desktop binary uses it to report that the daemon could not be
+    /// started.
+    pub fn set_status_message(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.status_message = message.into();
+        cx.notify();
     }
 
     /// Open a PDF in the centre workspace.
@@ -655,11 +723,13 @@ impl Render for ScholaraApp {
 
         // A dialog takes over the workspace; the top bar stays, so the app
         // never loses its frame.
-        let content = match self.modal {
+        let modal = self.modal;
+        let content = match modal {
             Some(Modal::AddPaper) => self.add_paper_modal(entity.clone(), cx),
             Some(Modal::Settings) => self.settings_modal(entity.clone(), cx),
             Some(Modal::AttachPdf) => self.attach_pdf_modal(entity.clone(), cx),
             Some(Modal::Sync) => self.sync_modal(entity.clone(), cx),
+            Some(Modal::CommandPalette) => self.command_palette_modal(cx),
             None => div()
                 .flex_1()
                 .flex()
@@ -679,6 +749,9 @@ impl Render for ScholaraApp {
             .flex_col()
             .child(self.top_bar(entity.clone(), search, cx))
             .child(content)
+            // The key context the `cmd-k` / `ctrl-k` binding is bound in.
+            .key_context("Scholara")
+            .on_action(cx.listener(Self::open_command_palette))
     }
 }
 
@@ -1215,6 +1288,166 @@ impl ScholaraApp {
                             )),
                     ),
             )
+    }
+
+    /// The command palette: the loaded papers and the app's commands,
+    /// filtered as the user types.
+    ///
+    /// It takes over the workspace like the other dialogs do, and the top bar
+    /// stays, so the app never loses its frame.
+    fn command_palette_modal(&mut self, cx: &mut Context<Self>) -> Div {
+        // The rows and the actions behind them are built together, in the
+        // same order: the papers first (in the order of the loaded page),
+        // the commands after them. `palette_action` relies on that order to
+        // turn the position the palette reports back into a known action.
+        let mut actions: Vec<PaletteAction> = Vec::new();
+        let mut papers = CommandGroup::new().label("Papers");
+        for item in &self.items {
+            actions.push(PaletteAction::SelectPaper(item.id.clone()));
+            papers = papers.item(
+                CommandItem::new()
+                    .label(item.title.clone())
+                    .keywords([item.id.clone()]),
+            );
+        }
+        let paper_count = actions.len();
+
+        actions.push(PaletteAction::AddPaper);
+        actions.push(PaletteAction::Sync);
+        actions.push(PaletteAction::Settings);
+        let commands = CommandGroup::new()
+            .label("Commands")
+            .item(CommandItem::new().label("Add paper"))
+            .item(CommandItem::new().label("Sync"))
+            .item(CommandItem::new().label("Settings"));
+
+        self.palette_actions = actions;
+        self.palette_paper_count = paper_count;
+
+        // The palette reports the position of a row, so both callbacks turn
+        // that position back into an action.
+        let confirm = cx.weak_entity();
+        let cancel = cx.weak_entity();
+        let palette = Command::new(&self.command_state)
+            .group(papers)
+            .group(commands)
+            .placeholder("Search papers and commands…")
+            .max_h(px(360.))
+            // The frame around the palette is drawn by the panel below.
+            .bordered(false)
+            .bg(palette::panel_bg())
+            .on_confirm(move |index, window, cx| {
+                let _ = confirm.update(cx, |this, cx| {
+                    this.run_palette_action(index, window, cx);
+                });
+            })
+            .on_cancel(move |window, cx| {
+                let _ = cancel.update(cx, |this, cx| this.close_palette(window, cx));
+            });
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(palette::app_bg())
+            .p(px(24.))
+            .child(
+                div()
+                    .w(px(560.))
+                    .rounded_lg()
+                    .bg(palette::panel_bg())
+                    .border_1()
+                    .border_color(palette::border())
+                    .overflow_hidden()
+                    .child(palette),
+            )
+    }
+
+    /// Open the command palette.
+    ///
+    /// The palette starts with an empty query and takes the focus, so the
+    /// user can type right away.
+    fn open_command_palette(
+        &mut self,
+        _action: &OpenCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.modal = Some(Modal::CommandPalette);
+        self.command_state.update(cx, |state, cx| {
+            state.set_query("", window, cx);
+        });
+        self.command_state.update(cx, |state, cx| {
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Close the command palette and give the focus back to the shell.
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal = None;
+        let search = self.search.read_with(cx, |state, cx| state.focus_handle(cx));
+        search.focus(window, cx);
+        cx.notify();
+    }
+
+    /// The action behind a command-palette row.
+    ///
+    /// The palette reports the position of the row, not the row itself. The
+    /// model has exactly two groups — "Papers" (section 0) and "Commands"
+    /// (section 1) — and no ungrouped items, so the section is the group.
+    /// The papers come first in `palette_actions`, the commands after them.
+    fn palette_action(&self, index: IndexPath) -> Option<PaletteAction> {
+        let flat = match index.section {
+            0 => index.row,
+            1 => self.palette_paper_count + index.row,
+            _ => return None,
+        };
+        self.palette_actions.get(flat).cloned()
+    }
+
+    /// Run the action behind a confirmed command-palette row.
+    fn run_palette_action(
+        &mut self,
+        index: IndexPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(action) = self.palette_action(index) else {
+            return;
+        };
+        match action {
+            PaletteAction::SelectPaper(id) => {
+                self.modal = None;
+                // The focus goes back to the shell, so the shortcut keeps
+                // working after the palette is gone.
+                let search = self.search.read_with(cx, |state, cx| state.focus_handle(cx));
+                search.focus(window, cx);
+                self.select(id, cx);
+            }
+            PaletteAction::AddPaper => {
+                self.add_error = None;
+                self.modal = Some(Modal::AddPaper);
+                // Every paper starts from an empty form, like "+ Add" does.
+                self.add_title
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.add_doi
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.add_year
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                cx.notify();
+            }
+            PaletteAction::Sync => {
+                self.modal = Some(Modal::Sync);
+                cx.notify();
+            }
+            PaletteAction::Settings => {
+                self.modal = Some(Modal::Settings);
+                cx.notify();
+            }
+        }
     }
 
     /// Send the add-paper form to the daemon.

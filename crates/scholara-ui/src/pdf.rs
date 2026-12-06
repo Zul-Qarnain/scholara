@@ -530,7 +530,9 @@ async fn save_annotation(socket: &Path, annotation: Annotation) -> Result<(), St
 }
 
 /// The daemon socket, following the CLI convention.
-pub(crate) fn socket_path() -> PathBuf {
+///
+/// The desktop binary uses the same path to find (and to start) the daemon.
+pub fn socket_path() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
         return PathBuf::from(dir).join("scholara.sock");
     }

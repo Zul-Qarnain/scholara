@@ -4,17 +4,27 @@
 //!
 //! `--db` points at a `library.sqlite` file. It defaults to `$SCHOLARA_DB`,
 //! then to `./library.sqlite` — the same default the CLI and the daemon use.
-//! The app opens the library READ-ONLY; `scholara-d` remains the single writer.
+//! The app opens the library READ-ONLY; `scholara-d` remains the single writer
+//! and is started automatically when nobody is listening on its socket.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext, Bounds, SharedString, WindowBounds, px};
 use gpui_component as gpui_comp;
 use scholara_ui::app::{AppFonts, ScholaraApp};
+use scholara_ui::socket_path;
 
 /// AGENTS.md §3.4: every binary uses mimalloc.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// How long the app waits for a freshly started daemon to answer.
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How often the app checks whether the daemon came up.
+const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// UI families, best first. The first one that is installed wins.
 const UI_FONT_CANDIDATES: &[&str] = &[
@@ -48,6 +58,12 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    // `scholara-d` owns the library file for writing; the app only reads it
+    // and sends its mutations over IPC. When no daemon is listening, the app
+    // starts one, so the first mutation does not fail with a connection
+    // error. A failure here is reported in the status line, not fatal.
+    let daemon_note = ensure_daemon(&db_path);
+
     let db_path = db_path.clone();
     let pdf_path = pdf_path.clone();
     gpui_platform::application().run(move |cx: &mut App| {
@@ -71,7 +87,17 @@ fn main() -> anyhow::Result<()> {
 
         cx.open_window(options, |window, cx| {
             cx.new(|cx| {
-                ScholaraApp::new(db_path.clone(), fonts.clone(), pdf_path.clone(), window, cx)
+                let mut app = ScholaraApp::new(
+                    db_path.clone(),
+                    fonts.clone(),
+                    pdf_path.clone(),
+                    window,
+                    cx,
+                );
+                if let Some(note) = daemon_note.clone() {
+                    app.set_status_message(note, cx);
+                }
+                app
             })
         })
         .map_err(|e| anyhow::anyhow!("failed to open the Scholara window: {e}"))
@@ -79,6 +105,110 @@ fn main() -> anyhow::Result<()> {
     });
 
     Ok(())
+}
+
+/// Make sure the single-writer daemon is running.
+///
+/// The desktop app never opens `library.sqlite` for writing (AGENTS.md §3.2):
+/// `scholara-d` owns it. When nobody is listening on the daemon socket, the
+/// app starts the daemon as a detached child process with the same `--db`
+/// path and waits for it to answer, so the first mutation does not race the
+/// daemon's start-up.
+///
+/// Returns the message to show in the status line when the daemon could not
+/// be reached; `None` when it is running.
+fn ensure_daemon(db_path: &Path) -> Option<String> {
+    let socket = socket_path();
+    if daemon_is_listening(&socket) {
+        return None;
+    }
+
+    let program = daemon_program();
+    let mut command = Command::new(&program);
+    command
+        .arg("--db")
+        .arg(db_path)
+        .arg("--socket")
+        .arg(&socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // The daemon outlives the app and must not share the app's terminal: it
+    // gets its own process group, so a Ctrl+C in the terminal does not take
+    // it down with the app.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return Some(format!(
+                "Could not start {program}: {e}. Run `scholara-d --db {}` — changes fail until the daemon runs.",
+                db_path.display()
+            ));
+        }
+    };
+    // Reap the daemon when it exits, so a daemon that dies right away does
+    // not leave a zombie behind.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+
+    // Wait for the daemon to answer, so the first mutation does not race its
+    // start-up.
+    let deadline = Instant::now() + DAEMON_START_TIMEOUT;
+    while Instant::now() < deadline {
+        if daemon_is_listening(&socket) {
+            return None;
+        }
+        std::thread::sleep(DAEMON_POLL_INTERVAL);
+    }
+    Some(format!(
+        "The Scholara daemon did not answer on {}. Changes fail until `scholara-d --db {}` runs.",
+        socket.display(),
+        db_path.display()
+    ))
+}
+
+/// Whether a daemon is listening on the socket.
+///
+/// The socket file can be left behind by a daemon that died, so the
+/// connection is what decides.
+fn daemon_is_listening(socket: &Path) -> bool {
+    if !socket.exists() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::net::UnixStream::connect(socket).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows uses a named pipe, which has no file to stat.
+        true
+    }
+}
+
+/// The `scholara-d` binary to start.
+///
+/// The daemon is built from the same workspace as the desktop app, so it
+/// sits next to the desktop binary; when it is not there, `scholara-d` is
+/// looked up on `PATH`.
+fn daemon_program() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in ["scholara-d", "scholara-d.exe"] {
+                let sibling = dir.join(name);
+                if sibling.is_file() {
+                    return sibling;
+                }
+            }
+        }
+    }
+    PathBuf::from("scholara-d")
 }
 
 /// Pick the UI and monospace families that this machine actually has.
