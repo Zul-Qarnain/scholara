@@ -800,13 +800,27 @@ impl LibraryDb {
             args.push(Box::new(t.as_str()));
             next_idx += 1;
         }
+        if let Some(fav) = filter.favorites {
+            conds.push_str(&format!(" AND i.is_favorite = ?{next_idx}"));
+            args.push(Box::new(i64::from(fav)));
+            next_idx += 1;
+        }
+        if let Some(unfiled) = filter.unfiled {
+            let exists = "EXISTS (SELECT 1 FROM item_collections x WHERE x.item_id = i.id)";
+            if unfiled {
+                conds.push_str(&format!(" AND NOT {exists}"));
+            } else {
+                conds.push_str(&format!(" AND {exists}"));
+            }
+        }
         if !filter.include_deleted {
             conds.push_str(" AND i.deleted = 0");
         }
         let sql = format!(
             "SELECT i.id, i.item_type, i.title, i.year,
                     COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators,
-                    i.is_favorite
+                    i.is_favorite,
+                    COALESCE((SELECT GROUP_CONCAT(t.tag, ', ') FROM item_tags t WHERE t.item_id = i.id), '') AS tags
              FROM items i
              LEFT JOIN item_creators ic ON ic.item_id = i.id
              LEFT JOIN creators c ON c.id = ic.creator_id
@@ -830,6 +844,12 @@ impl LibraryDb {
                 year: r.get(3)?,
                 creators: r.get(4)?,
                 is_favorite: r.get::<_, i64>(5)? != 0,
+                tags: r
+                    .get::<_, String>(6)?
+                    .split(", ")
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+                    .collect(),
             });
         }
         let next_cursor = if items.len() > limit {
@@ -1216,6 +1236,26 @@ impl LibraryDb {
             )
             .optional()?;
         Ok(v.unwrap_or(0) != 0)
+    }
+
+    /// All collections, ordered by name. Used by the desktop app's sidebar
+    /// tree (the counts themselves come from [`Self::sidebar_counts`]).
+    pub fn list_collections(&self) -> Result<Vec<Collection>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, parent_id FROM collections ORDER BY name COLLATE NOCASE, id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Collection {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                parent_id: r.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Live counts for the left sidebar: totals, favourites, unfiled items,

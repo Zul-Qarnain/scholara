@@ -201,6 +201,29 @@ async fn main() {
                 query,
                 ..Default::default()
             };
+            // With an explicit socket the daemon serves the read too: it owns
+            // the library file, so it knows what the other writers see.
+            if let Some(sock) = ctx.socket.clone() {
+                let mut client = match connect_daemon(&sock, &ctx.db).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                };
+                let page = client
+                    .request(
+                        "library.list",
+                        serde_json::json!({ "limit": limit, "filter": filter }),
+                    )
+                    .await
+                    .unwrap_or_else(|e| {
+                        eprintln!("list: {e}");
+                        std::process::exit(1);
+                    });
+                println!("{}", serde_json::to_string_pretty(&page).unwrap());
+                return;
+            }
             let engine = scholara_core::AppEngine::open_ro(&ctx.db).unwrap_or_else(|e| {
                 eprintln!(
                     "open db {} read-only: {e}\nhint: create it first with `scholara-d --db {}`",

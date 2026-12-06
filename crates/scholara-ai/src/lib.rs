@@ -360,21 +360,50 @@ impl TileCache {
             byte_len,
             "rendered tile size does not match the caller's expectation"
         );
-        let n = bmp.len();
+        self.insert(key.clone(), bmp);
+        &self.map[&key]
+    }
+
+    /// Fetch a cached tile, refreshing its recency.
+    ///
+    /// Returns `None` when the tile is not cached. A hit makes the tile the
+    /// most recently used entry, so eviction stays least-recently-used.
+    pub fn get(&mut self, key: &TileKey) -> Option<&[u8]> {
+        if !self.map.contains_key(key) {
+            return None;
+        }
+        // LRU refresh: drop the stale position, re-insert at the back.
+        self.order.retain(|k| k != key);
+        self.order.push_back(key.clone());
+        Some(&self.map[key])
+    }
+
+    /// Store a tile, evicting least-recently-used entries until the byte
+    /// budget is respected again.
+    ///
+    /// Returns the bytes that were evicted to make room, if any.
+    pub fn insert(&mut self, key: TileKey, bytes: Vec<u8>) -> Option<Vec<u8>> {
+        let mut evicted = None;
+        if let Some(old) = self.map.insert(key.clone(), bytes) {
+            self.used_bytes -= old.len();
+            evicted = Some(old);
+        }
+        let n = self.map[&key].len();
         while self.used_bytes + n > self.cap_bytes {
             match self.order.pop_front() {
                 Some(old) => {
                     if let Some(v) = self.map.remove(&old) {
                         self.used_bytes -= v.len();
+                        evicted = Some(v);
                     }
                 }
                 None => break,
             }
         }
         self.used_bytes += n;
-        self.order.push_back(key.clone());
-        self.map.insert(key.clone(), bmp);
-        &self.map[&key]
+        self.order.retain(|k| k != &key);
+        self.order.push_back(key);
+        evicted
     }
 }
 
@@ -593,5 +622,26 @@ mod tests {
         assert!(cache.map.contains_key(&key(2)));
         assert!(cache.map.contains_key(&key(9)));
         assert_eq!(cache.used_bytes(), 3 * 1024);
+    }
+
+    #[test]
+    fn tile_cache_get_and_insert_keep_lru_order() {
+        let mut cache = TileCache::new(2 * 1024);
+        let key = |p: u32| TileKey {
+            item: "x".into(),
+            page: p,
+            scale_pct: 100,
+        };
+        cache.insert(key(0), vec![0u8; 1024]);
+        cache.insert(key(1), vec![1u8; 1024]);
+        assert_eq!(cache.get(&key(0)).map(|b| b.len()), Some(1024));
+        assert!(cache.get(&key(2)).is_none(), "missing tiles are not found");
+        // The `get` above made page 0 the most recently used one, so the
+        // overflow evicts page 1 instead.
+        cache.insert(key(2), vec![2u8; 1024]);
+        assert!(cache.map.contains_key(&key(0)), "page 0 was refreshed");
+        assert!(!cache.map.contains_key(&key(1)), "page 1 is the LRU");
+        assert!(cache.map.contains_key(&key(2)));
+        assert_eq!(cache.used_bytes(), 2 * 1024);
     }
 }

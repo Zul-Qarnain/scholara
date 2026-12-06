@@ -163,6 +163,8 @@ pub struct ItemSummary {
     pub creators: String,
     /// Starred in the library (the sidebar "Favorites" filter).
     pub is_favorite: bool,
+    /// Tags carried by the item, for the coloured pills in the library list.
+    pub tags: Vec<String>,
 }
 
 /// A keyset page: `items.len() <= limit`; `next_cursor` is `None` on last page.
@@ -183,6 +185,11 @@ pub struct ItemFilter {
     pub tag: Option<String>,
     /// Only this type.
     pub item_type: Option<ItemType>,
+    /// Only starred (`true`) or only unstarred (`false`) items.
+    pub favorites: Option<bool>,
+    /// Only items that belong to no collection at all (`true`), or only items
+    /// that belong to at least one collection (`false`).
+    pub unfiled: Option<bool>,
     /// Default false — trashed items hidden.
     pub include_deleted: bool,
 }
@@ -323,6 +330,7 @@ mod tests {
     fn page_serde_round_trip() {
         let p = Page {
             items: vec![ItemSummary {
+                tags: Vec::new(),
                 id: ulid::Ulid::new().to_string(),
                 item_type: ItemType::Preprint,
                 title: "Test".into(),
