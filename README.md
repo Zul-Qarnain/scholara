@@ -136,10 +136,19 @@ SCHOLARA_PDFIUM_LIB=/path/to/pdfium/lib scripts/package-appimage.sh
 To install it into your menu:
 
 ```bash
-mkdir -p ~/.local/bin
-cp Scholara-0.1.0-alpha.1-x86_64.AppImage ~/.local/bin/scholara
-# or move it to /opt and symlink
+sudo mv Scholara-0.1.0-alpha.1-x86_64.AppImage /opt/scholara.AppImage
+sudo ln -s /opt/scholara.AppImage /usr/local/bin/scholara
+
+# The desktop entry lives inside the image; copy it out to register it.
+mkdir -p ~/.local/share/applications ~/.local/share/icons/hicolor/512x512/apps
+cp /opt/scholara.AppDir/scholara.desktop ~/.local/share/applications/ 2>/dev/null || \
+  (cd /tmp && ./Scholara-0.1.0-alpha.1-x86_64.AppImage --appimage-extract >/dev/null && \
+   cp /tmp/squashfs-root/scholara.desktop ~/.local/share/applications/ && \
+   cp /tmp/squashfs-root/scholara.png ~/.local/share/icons/hicolor/512x512/apps/scholara.png)
 ```
+
+Your library lives in `~/.local/share/scholara/library.sqlite`, and the
+daemon is copied to `~/.local/share/scholara/bin/scholara-d` on first run.
 
 ### From source (all platforms)
 
