@@ -940,18 +940,59 @@ impl LibraryDb {
         let mut conds = String::new();
 
         if let Some(q) = &filter.query {
+            // The search box promises "papers, authors, tags", so the query
+            // has to look in every place a user would expect. Each branch
+            // below is one of those places, OR-ed together:
+            //
+            //   title / DOI   — the FTS index (fast), or a LIKE fallback
+            //                   when the query has no indexable token;
+            //   abstract      — free text the producer attached;
+            //   authors       — family or given name of any creator;
+            //   tags          — the item's own tags.
+            //
+            // The LIKE branches share one escaped pattern; `%` and `_` in
+            // the user's query are escaped so they stay literal.
+            let like = format!("%{}%", escape_like(q));
+            let mut branches: Vec<String> = Vec::new();
+
             if let Some(mq) = fts_query(q) {
-                conds.push_str(&format!(
-                    " AND i.rowid IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?{next_idx})"
+                branches.push(format!(
+                    "i.rowid IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?{next_idx})"
                 ));
                 args.push(Box::new(mq));
+                next_idx += 1;
             } else {
-                conds.push_str(&format!(
-                    " AND i.title LIKE '%' || ?{next_idx} || '%' ESCAPE '\\' COLLATE NOCASE"
+                branches.push(format!(
+                    "i.title LIKE ?{next_idx} ESCAPE '\\' COLLATE NOCASE"
                 ));
-                args.push(Box::new(escape_like(q)));
+                args.push(Box::new(like.clone()));
+                next_idx += 1;
             }
+
+            branches.push(format!(
+                "i.abstract_text LIKE ?{next_idx} ESCAPE '\\' COLLATE NOCASE"
+            ));
+            args.push(Box::new(like.clone()));
             next_idx += 1;
+
+            branches.push(format!(
+                "EXISTS (SELECT 1 FROM item_creators ic \
+                 JOIN creators c ON c.id = ic.creator_id \
+                 WHERE ic.item_id = i.id \
+                 AND (c.family_name LIKE ?{next_idx} ESCAPE '\\' COLLATE NOCASE \
+                   OR c.given_name LIKE ?{next_idx} ESCAPE '\\' COLLATE NOCASE))"
+            ));
+            args.push(Box::new(like.clone()));
+            next_idx += 1;
+
+            branches.push(format!(
+                "EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = i.id \
+                 AND t.tag LIKE ?{next_idx} ESCAPE '\\' COLLATE NOCASE)"
+            ));
+            args.push(Box::new(like));
+            next_idx += 1;
+
+            conds.push_str(&format!(" AND ({})", branches.join(" OR ")));
         }
         if let Some(col) = &filter.collection_id {
             conds.push_str(&format!(
@@ -2267,5 +2308,54 @@ mod tests {
         assert_eq!(LibraryDb::blob_path(&root, "ab"), root.join("ab.pdf"));
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The search box promises "papers, authors, tags", so the query has to
+    /// reach every one of those places — not just the title.
+    #[test]
+    fn search_covers_abstract_authors_and_tags() {
+        let mut t = TempDb::new();
+
+        let mut target = sample("A Neutral Title", Some("rice"));
+        target.creators = vec![Creator {
+            id: ulid::Ulid::new().to_string(),
+            given_name: "Rahman".into(),
+            family_name: "Chowdhury".into(),
+            role: "author".into(),
+        }];
+        target.abstract_text = Some("Assesses salinity intrusion in coastal polders.".into());
+        t.db.insert_item(&target).unwrap();
+
+        // A second paper that must NOT match any of the three queries.
+        t.db.insert_item(&sample("Cooking Basics", Some("food")))
+            .unwrap();
+
+        let hits = |q: &str| -> Vec<String> {
+            let f = ItemFilter {
+                query: Some(q.into()),
+                ..Default::default()
+            };
+            t.db.list_items_keyset(None, 10, &f)
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|i| i.title)
+                .collect()
+        };
+
+        // By title (the FTS path).
+        assert_eq!(hits("neutral"), vec!["A Neutral Title".to_string()]);
+        // By author family name.
+        assert_eq!(hits("chowdhury"), vec!["A Neutral Title".to_string()]);
+        // By author given name.
+        assert_eq!(hits("rahman"), vec!["A Neutral Title".to_string()]);
+        // By tag.
+        assert_eq!(hits("rice"), vec!["A Neutral Title".to_string()]);
+        // By a word that only appears in the abstract.
+        assert_eq!(hits("salinity"), vec!["A Neutral Title".to_string()]);
+        // A term that is in none of them matches nothing.
+        assert!(hits("nonexistentterm").is_empty());
+        // A `%` in the query stays literal — it must not match everything.
+        assert!(hits("%").is_empty());
     }
 }
