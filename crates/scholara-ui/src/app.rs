@@ -23,11 +23,11 @@ use gpui::{
     Context, Div, Entity, Focusable, FontWeight, KeyBinding, Render, SharedString, Subscription,
     Task, Window, div, px,
 };
+use gpui_component::IndexPath;
 use gpui_component::clipboard::Clipboard;
 use gpui_component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::input::{Textarea, TextareaState};
-use gpui_component::IndexPath;
 
 use scholara_models::{
     Annotation, Attachment, Collection, Item, ItemFilter, ItemSort, ItemSummary, ItemType, Note,
@@ -42,10 +42,13 @@ use crate::pdf::{PdfPane, now_millis, socket_path};
 //
 // It is declared exactly once: registering the same action name twice panics
 // when the `App` is created.
-gpui::actions!(scholara, [
-    /// Open the command palette (Cmd+K / Ctrl+K).
-    OpenCommandPalette
-]);
+gpui::actions!(
+    scholara,
+    [
+        /// Open the command palette (Cmd+K / Ctrl+K).
+        OpenCommandPalette
+    ]
+);
 
 /// Rows fetched per keyset page. The list never loads the whole library.
 const PAGE_SIZE: usize = 50;
@@ -1388,7 +1391,9 @@ impl ScholaraApp {
     /// Close the command palette and give the focus back to the shell.
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.modal = None;
-        let search = self.search.read_with(cx, |state, cx| state.focus_handle(cx));
+        let search = self
+            .search
+            .read_with(cx, |state, cx| state.focus_handle(cx));
         search.focus(window, cx);
         cx.notify();
     }
@@ -1423,7 +1428,9 @@ impl ScholaraApp {
                 self.modal = None;
                 // The focus goes back to the shell, so the shortcut keeps
                 // working after the palette is gone.
-                let search = self.search.read_with(cx, |state, cx| state.focus_handle(cx));
+                let search = self
+                    .search
+                    .read_with(cx, |state, cx| state.focus_handle(cx));
                 search.focus(window, cx);
                 self.select(id, cx);
             }

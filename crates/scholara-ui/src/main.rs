@@ -87,13 +87,8 @@ fn main() -> anyhow::Result<()> {
 
         cx.open_window(options, |window, cx| {
             cx.new(|cx| {
-                let mut app = ScholaraApp::new(
-                    db_path.clone(),
-                    fonts.clone(),
-                    pdf_path.clone(),
-                    window,
-                    cx,
-                );
+                let mut app =
+                    ScholaraApp::new(db_path.clone(), fonts.clone(), pdf_path.clone(), window, cx);
                 if let Some(note) = daemon_note.clone() {
                     app.set_status_message(note, cx);
                 }
@@ -146,7 +141,8 @@ fn ensure_daemon(db_path: &Path) -> Option<String> {
         Ok(child) => child,
         Err(e) => {
             return Some(format!(
-                "Could not start {program}: {e}. Run `scholara-d --db {}` — changes fail until the daemon runs.",
+                "Could not start {}: {e}. Run `scholara-d --db {}` — changes fail until the daemon runs.",
+                program.display(),
                 db_path.display()
             ));
         }
@@ -198,13 +194,13 @@ fn daemon_is_listening(socket: &Path) -> bool {
 /// sits next to the desktop binary; when it is not there, `scholara-d` is
 /// looked up on `PATH`.
 fn daemon_program() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for name in ["scholara-d", "scholara-d.exe"] {
-                let sibling = dir.join(name);
-                if sibling.is_file() {
-                    return sibling;
-                }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for name in ["scholara-d", "scholara-d.exe"] {
+            let sibling = dir.join(name);
+            if sibling.is_file() {
+                return sibling;
             }
         }
     }
