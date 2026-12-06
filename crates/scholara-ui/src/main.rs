@@ -193,7 +193,18 @@ fn daemon_is_listening(socket: &Path) -> bool {
 /// The daemon is built from the same workspace as the desktop app, so it
 /// sits next to the desktop binary; when it is not there, `scholara-d` is
 /// looked up on `PATH`.
+///
+/// `SCHOLARA_DAEMON` overrides all of that. A packaged build uses it: an
+/// AppImage runs from a temporary FUSE mount, and a daemon started from
+/// there keeps that mount alive for as long as it runs, which would pin
+/// `/tmp/.mount_*` open and stop the image from being removed.
 fn daemon_program() -> PathBuf {
+    if let Some(path) = std::env::var_os("SCHOLARA_DAEMON") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return path;
+        }
+    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {

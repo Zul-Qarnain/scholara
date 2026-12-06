@@ -9,7 +9,8 @@
 
 <p align="center">
   <strong>Ultra-lightweight, local-first, open-source reference manager in Rust.</strong><br />
-  A clean-room Apache-2.0 alternative to Zotero — headless daemon today, native GPU desktop tomorrow.
+  A clean-room Apache-2.0 alternative to Zotero — a native GPU desktop app, a headless
+  single-writer daemon, and an MCP server for AI clients.
 </p>
 
 <p align="center">
@@ -19,11 +20,12 @@
   <img src="https://img.shields.io/badge/platforms-linux_%7C_windows_%7C_macos-lightgrey.svg" alt="platforms" />
 </p>
 
-> **Alpha status (v0.1.0-alpha.1).** The headless core — library database,
-> sync, CLI, daemon, IPC, and MCP server — works end-to-end and is covered
-> by 25+ tests. The desktop UI, PDF/RAG pipeline, browser connector, and
-> three MCP tools are still stubs that return explicit "unimplemented in v0"
-> errors. See [Limitations](#limitations--roadmap) before adopting.
+> **Alpha status (v0.1.0-alpha.1).** The native desktop app is real: a GPUI
+> window over a live SQLite library, with a native PDFium reader, a command
+> palette, favorites, notes, attachments and an op-log sync modal. The headless
+> core — database, sync, CLI, daemon, IPC, ingest and MCP server — is covered by
+> 86 tests. The browser connector, the embeddings pipeline and three MCP tools
+> are still stubs. See [Limitations](#limitations--roadmap) before adopting.
 
 ---
 
@@ -31,20 +33,51 @@
 
 | Area | Status | Notes |
 |---|---|---|
-| Library database (SQLite, WAL, FTS5) | ✅ Working | Keyset pagination, 8 MB cache cap, mmap reads |
-| HLC op-log + LWW sync | ✅ Working | Deterministic convergence, tombstones, batch replay |
-| CLI (`scholara`) | ✅ Working | add / list / delete / collections / serve |
-| Daemon (`scholara-d`) | ✅ Working | Single writer, Unix-socket JSON-RPC |
-| MCP server (`scholara-mcp`) | ⚠️ Partial | 5 of 8 tools live; see below |
-| Metadata resolvers | ✅ Working | CrossRef, arXiv, OpenAlex (mock-tested) |
-| BibLaTeX export | ✅ Working | Stable cite keys |
-| Browser connector | 🚧 Stub | Spec 05; coming next |
-| PDF engine + RAG | 🚧 Stub | Spec 02; needs `pdfium` + `sqlite-vec` |
-| Desktop UI (GPUI) | 🚧 Stub | Spec 04; needs cookbook-driven implementation |
+| **Desktop app (GPUI)** | ✅ Working | Native 3-pane window: library sidebar, paper list, inspector |
+| **PDF reader** | ✅ Working | PDFium tiles, 32 MB LRU cache, zoom, page jump, highlight |
+| **Command palette** | ✅ Working | `Cmd+K` / `Ctrl+K` — papers and commands, live filtering |
+| **Library database** | ✅ Working | SQLite + WAL + FTS5, keyset pagination, 8 MB cache cap, mmap |
+| **Search** | ✅ Working | Title, DOI, abstract, authors and tags in one query |
+| **Single-writer daemon** | ✅ Working | `scholara-d`, Unix-socket JSON-RPC; the app auto-spawns it |
+| **HLC op-log + LWW sync** | ✅ Working | Deterministic convergence, tombstones, batch replay |
+| **Favorites / Notes / Attachments** | ✅ Working | Persisted through the daemon, not the UI process |
+| **CLI** | ✅ Working | `scholara` + `scholara-d` |
+| **MCP server** | ⚠️ Partial | 5 of 8 tools live; see below |
+| **Metadata resolvers** | ✅ Working | CrossRef, arXiv, OpenAlex (mock-tested) |
+| **BibLaTeX export** | ✅ Working | Stable cite keys |
+| **Zotero import** | ✅ Working | Item/creator/tag mapping, `abstractNote` → plain text |
+| **Embeddings / semantic search** | 🚧 Stub | Needs the `scholara-ai` pipeline |
+| **Browser connector** | 🚧 Stub | Spec 05 |
 
 MCP tools: `search_library` ✅, `get_item` ✅, `add_paper` ✅,
 `get_citation_graph` ✅ (node-only), `export_bibliography` ✅,
 `get_paper_chunks` 🚧, `create_annotation` 🚧, `compare_papers` 🚧.
+
+---
+
+## Screenshots
+
+These are real screenshots of the running desktop app, not mockups.
+
+**The desktop app** — three panes: library scope and tags, the paper list,
+and the inspector for the selected paper.
+
+![Scholara desktop app](docs/screenshots/scholara-desktop.png)
+
+**The inspector** — favorites, abstract, an editable note that persists to
+SQLite, and the attachment list.
+
+![The inspector pane](docs/screenshots/scholara-inspector.png)
+
+**An attachment opened in the native PDF reader** — tiled PDFium rendering
+with zoom, page navigation and highlighting.
+
+![A PDF open in the native reader](docs/screenshots/scholara-attachment-pdf.png)
+
+**The command palette** — `Cmd+K` / `Ctrl+K` searches papers and commands
+in one place.
+
+![The command palette](docs/screenshots/scholara-command-palette.png)
 
 ---
 
@@ -57,52 +90,107 @@ MCP tools: `search_library` ✅, `get_item` ✅, `add_paper` ✅,
 ┌─────────────┐   MCP/stdio        │  LibraryDb (WAL + FTS5 +     │
 │ AI clients  │─────────────────▶│   HLC op_log, LWW sync)      │
 └─────────────┘                    └──────────────────────────────┘
-        │ Browser connector (🚧)         │ GPUI desktop, read-only (🚧)
-        └────────────────────────────────┘
+        │ Browser connector (🚧)         │ GPUI desktop — reads read-only,
+        └────────────────────────────────┘ sends every mutation over IPC
 ```
 
 All mutations funnel through `AppEngine`: validate → SQLite write with a
 same-transaction HLC op-log row → broadcast a `DomainEvent` to every
 connected client. Heavy work (hashing, PDF parsing) runs on a bounded
-2-task pool so resident memory stays flat. The UI opens the database
-read-only; only the daemon writes.
+2-task pool so resident memory stays flat.
+
+**The UI never writes to `library.sqlite`.** It opens the file read-only
+(`LibraryDb::open_ro`) for fast virtualized reads and sends every mutation
+over `scholara-ipc::Client`. When no daemon is listening on the socket, the
+desktop app starts one itself, so a fresh install works with no setup.
 
 Crate layout (`crates/`): `models`, `db`, `sync`, `core`, `ipc`, `cli`,
-`mcp`, `ingest`, `bib`, `pdf` (🚧), `ai` (🚧), `connector` (🚧), `ui` (🚧).
+`mcp`, `ingest`, `bib`, `pdf`, `ai` (🚧), `connector` (🚧), `ui`.
 Full rules in [`AGENTS.md`](AGENTS.md), specs in [`docs/specs/`](docs/specs/).
 
 ---
 
 ## Installation
 
-**Prerequisites:** Rust 1.85+ (`rustup`), C compiler, Git.
+### Linux — AppImage (recommended)
 
-**From source (all platforms):**
+Grab [`Scholara-0.1.0-alpha.1-x86_64.AppImage`](releases/latest):
+
+```bash
+chmod +x Scholara-0.1.0-alpha.1-x86_64.AppImage
+./Scholara-0.1.0-alpha.1-x86_64.AppImage
+```
+
+It runs on any modern x86-64 Linux — Arch, Ubuntu, Fedora, Debian, openSUSE —
+with no system packages to install. PDFium is bundled inside the image.
+
+To install it into your menu:
+
+```bash
+mkdir -p ~/.local/bin
+cp Scholara-0.1.0-alpha.1-x86_64.AppImage ~/.local/bin/scholara
+# or move it to /opt and symlink
+```
+
+### From source (all platforms)
+
+**Prerequisites:** Rust 1.85+ (`rustup`), C compiler, Git, and the
+[PDFium](https://github.com/bblanchon/pdfium-binaries) shared library
+(`libpdfium.so`) — the PDF reader links against it at run time.
+
 ```bash
 git clone https://github.com/Zul-Qarnain/scholara.git
 cd scholara
+
+# The desktop app and the daemon it talks to
+cargo build --release -p scholara-ui -p scholara-cli \
+  --bin scholara-desktop --bin scholara-d
+
+# Headless pieces
 cargo build --release -p scholara-cli -p scholara-mcp
-# Binaries: target/release/scholara, target/release/scholara-d,
-#           target/release/scholara-mcp
 ```
 
-**Prebuilt binaries:** see [Releases](https://github.com/Zul-Qarnain/scholara/releases)
-— `x86_64` Linux (tarball), `x86_64` Windows (zip), `arm64` macOS (tarball) —
-published automatically for every `v*` tag.
+Binaries land in `target/release/`: `scholara-desktop`, `scholara-d`,
+`scholara`, `scholara-mcp`.
+
+Run it:
+
+```bash
+export LD_LIBRARY_PATH=/path/to/pdfium/lib:$LD_LIBRARY_PATH
+./target/release/scholara-desktop --db ~/library.sqlite
+```
 
 **One-command dev environment (GitHub Codespaces, 2-core friendly):**
 open the repo → *Code → Codespaces → Create codespace*. Everything
 compiles remotely; nothing heavy runs on your machine.
 
 > **No Python package.** Scholara is pure Rust by design (RAM discipline:
-> 12–25 MB headless). There is no Python API to install. distributable
+> 12–25 MB headless). There is no Python API to install. Distributable
 > artifacts are native binaries.
 
 ---
 
 ## Usage
 
-Initialize a library and add a paper:
+### Desktop app
+
+| Action | How |
+|---|---|
+| Search | Type in the top bar — covers title, DOI, abstract, authors and tags |
+| Command palette | `Cmd+K` (macOS) / `Ctrl+K` (Linux, Windows) |
+| Filter | Click `All Papers`, `Favorites`, `Unfiled`, a collection, or a tag |
+| Sort | `Newest` / `Oldest` / `Year ↓` / `A–Z` in the list header |
+| Star a paper | ★ in the inspector |
+| Edit a note | The NOTES box in the inspector → **Save note** |
+| Open a PDF | Click an attachment → it opens in the centre workspace |
+| Add a PDF | **+ Attach PDF** in the inspector |
+| Sync | **Sync** in the top bar, or the `Sync` palette command |
+
+The library file defaults to `./library.sqlite`; override it with `--db <path>`
+or `$SCHOLARA_DB`.
+
+### CLI
+
 ```bash
 $ scholara --db library.sqlite add "Deep Learning" --kind preprint --year 2016
 {"deep_link":"scholara://item/01M90…","hlc":"1796395…","id":"01M90…"}
@@ -114,52 +202,42 @@ $ scholara --db library.sqlite list --query deep
 }
 ```
 
-Run the daemon (single writer) and talk to it over IPC:
+### Daemon (single writer) and IPC
+
 ```bash
 $ scholara-d --db library.sqlite --socket /tmp/scholara-$USER.sock
 scholara-d ready socket=/tmp/scholara-user.sock db=library.sqlite
 ```
 
-Resolve metadata without storing anything:
-```bash
-# (library API; used internally by add flows and the MCP server)
-CrossRef / arXiv / OpenAlex → normalized Item JSON
-```
+The desktop app starts this daemon for you when it is not already running.
 
-Export reading lists:
+### MCP server
+
 ```bash
 $ scholara-mcp --db library.sqlite   # MCP server over stdio
 ```
+
 Claude Code / Claude Desktop (`~/.claude.json` or `claude_desktop_config.json`):
+
 ```json
 { "mcpServers": { "scholara": {
     "command": "/path/to/scholara-mcp",
     "args": ["--db", "/path/to/library.sqlite"] } } }
 ```
-Then ask: *"search my library for quantum papers and export them as BibLaTeX"*.
 
-Verify a checkout (mandatory before any PR):
-```bash
-just verify-headless   # fmt --check + clippy -D warnings + tests
-```
+Then ask: *"search my library for quantum papers and export them as BibLaTeX"*.
 
 ---
 
-## Screenshots
+## Development
 
-No GUI exists yet, so there are no real screenshots. Below is the **UI
-concept** for the future GPUI desktop (Spec 04) — a design target, not a
-screenshot. It correctly shows the planned 3-pane layout (Library sidebar /
-paper list / Details with abstract, citation, Export BibLaTeX, notes,
-attachments), but it carries mockup flaws: a wrong version number, a typo
-in the citation ("Adapttion"), and a clipped citation block. Do not treat
-it as the current app.
+```bash
+just verify-headless   # fmt --check + clippy -D warnings + tests
+just verify-all        # the above + the GPUI desktop build
+```
 
-![Scholara desktop UI concept (Spec 04 target)](docs/app-ui-mockup.png)
-
-The working alpha is the CLI — see the session transcript under
-[Usage](#usage). The `assets/logo.svg` placeholder (light-mode fallback
-in the header) is replaced by the official artwork.
+CI runs the headless gate on **ubuntu, windows and macos** for every push to
+`main`.
 
 ---
 
@@ -176,13 +254,21 @@ in the header) is replaced by the official artwork.
 ## Limitations & roadmap
 
 This is an **alpha**, not production software:
-- No desktop UI, no PDF ingestion, no embeddings search yet.
+
+- PDFium is a run-time shared library, not vendored into the source tree
+  (it *is* bundled in the AppImage).
+- No `#[gpui::test]` coverage for `crates/scholara-ui` — the CI gate
+  excludes it because GPUI needs a display.
+- The `Year ↓` sort reads `COALESCE(year, 0)`, which is not indexed; it is
+  the first thing that will slow down on a very large library.
+- Attachments are not written to the op-log, so they do not travel through
+  sync yet.
 - MCP `get_paper_chunks`, `create_annotation`, `compare_papers` return explicit v0 errors.
 - Sync is an in-process API; folder/S3/R2 transports are pending.
 - MCP transport is stdio only (Streamable HTTP after the `rmcp` upgrade).
 
-Roadmap order: connector → Tier-2 translators + Zotero importer →
-PDF/AI pipeline → GPUI desktop. Tracked in [`CHANGELOG.md`](CHANGELOG.md)
+Roadmap order: embeddings pipeline → browser connector → sync transports →
+publishing to GitHub Releases. Tracked in [`CHANGELOG.md`](CHANGELOG.md)
 and the specs.
 
 ---
