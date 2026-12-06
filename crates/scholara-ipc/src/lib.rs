@@ -703,7 +703,9 @@ mod tests {
 
         let mut stream = None;
         for _ in 0..50 {
-            if let Ok(s) = tokio::net::UnixStream::connect(&sock).await {
+            // The crate's own socket type, so the test runs on Windows
+            // named pipes as well as Unix domain sockets.
+            if let Ok(s) = Stream::connect(endpoint_name(&sock).unwrap()).await {
                 stream = Some(s);
                 break;
             }
