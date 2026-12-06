@@ -216,8 +216,17 @@ async fn handle_conn(stream: Stream, engine: Arc<AppEngine>) -> Result<(), IpcEr
             biased;
             frame = read_frame(&mut reader), if subscribed.is_none() => {
                 let body = frame?;
-                let req: RpcRequest = serde_json::from_slice(&body)
-                    .map_err(|e| IpcError::Protocol(format!("bad request: {e}")))?;
+                // A body that is not valid JSON has no id to answer with,
+                // but the client still deserves a JSON-RPC parse error
+                // instead of a connection that silently disappears.
+                let req: RpcRequest = match serde_json::from_slice(&body) {
+                    Ok(req) => req,
+                    Err(e) => {
+                        let b = err(&Value::Null, -32700, format!("bad request: {e}"));
+                        write_frame(&mut writer, &b).await?;
+                        continue;
+                    }
+                };
                 if req.jsonrpc != "2.0" {
                     let b = err(&req.id, -32600, "jsonrpc must be 2.0".into());
                     write_frame(&mut writer, &b).await?;
@@ -232,7 +241,14 @@ async fn handle_conn(stream: Stream, engine: Arc<AppEngine>) -> Result<(), IpcEr
                     write_frame(&mut writer, &b).await?;
                     continue;
                 }
-                let b = handle_request(&req, &engine).await?;
+                let b = match handle_request(&req, &engine).await {
+                    Ok(b) => b,
+                    // A request the daemon cannot fulfil gets an error frame
+                    // and the connection stays open for the next one. Only a
+                    // transport failure ends the connection.
+                    Err(IpcError::Io(e)) => return Err(e.into()),
+                    Err(e) => err(&req.id, -32000, e.to_string()),
+                };
                 write_frame(&mut writer, &b).await?;
             }
             ev = async { subscribed.as_mut().expect("guarded").recv().await }, if subscribed.is_some() => {
@@ -664,6 +680,77 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, IpcError::Rpc { code: -32602, .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A malformed request must not take the connection down with it.
+    ///
+    /// The daemon answers with a JSON-RPC error and keeps the connection
+    /// open, so one bad frame from a client does not look like a dead
+    /// daemon to everything else on that socket.
+    #[tokio::test]
+    async fn malformed_request_gets_an_error_and_keeps_the_connection() {
+        let sock = tmp_sock("bad");
+        let dir = std::env::temp_dir().join(format!("scholara-ipc-bad-{}", ulid::Ulid::new()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(AppEngine::open(dir.join("library.sqlite")).unwrap());
+
+        let engine2 = engine.clone();
+        let sock2 = sock.clone();
+        tokio::spawn(async move { serve(&sock2, engine2).await });
+
+        let mut stream = None;
+        for _ in 0..50 {
+            if let Ok(s) = tokio::net::UnixStream::connect(&sock).await {
+                stream = Some(s);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let mut stream = stream.expect("server bound");
+
+        // 1. A body that is not JSON at all.
+        let bad = b"{not json".to_vec();
+        stream.write_u32_le(bad.len() as u32).await.unwrap();
+        stream.write_all(&bad).await.unwrap();
+        let mut len = [0u8; 4];
+        stream.read_exact(&mut len).await.unwrap();
+        let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
+        stream.read_exact(&mut body).await.unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["error"]["code"], -32700);
+
+        // 2. A request the daemon cannot fulfil (a bad item) — an error
+        //    frame, and the connection survives it.
+        let bad_item = json!({"item": {"title": 42}});
+        let frame = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 7, "method": "library.upsert", "params": bad_item
+        }))
+        .unwrap();
+        stream.write_u32_le(frame.len() as u32).await.unwrap();
+        stream.write_all(&frame).await.unwrap();
+        stream.read_exact(&mut len).await.unwrap();
+        let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
+        stream.read_exact(&mut body).await.unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["id"], 7);
+        assert!(reply["error"].is_object(), "expected an error frame");
+
+        // 3. The same connection still serves a good request.
+        let good = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 8, "method": "library.list", "params": {"limit": 5}
+        }))
+        .unwrap();
+        stream.write_u32_le(good.len() as u32).await.unwrap();
+        stream.write_all(&good).await.unwrap();
+        stream.read_exact(&mut len).await.unwrap();
+        let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
+        stream.read_exact(&mut body).await.unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["id"], 8);
+        assert!(reply["result"].is_object());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
