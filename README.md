@@ -114,7 +114,8 @@ Full rules in [`AGENTS.md`](AGENTS.md), specs in [`docs/specs/`](docs/specs/).
 
 ### Linux — AppImage (recommended)
 
-Grab [`Scholara-0.1.0-alpha.1-x86_64.AppImage`](releases/latest):
+Grab [`Scholara-0.1.0-alpha.1-x86_64.AppImage`](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.1)
+from the [releases page](https://github.com/Zul-Qarnain/scholara/releases):
 
 ```bash
 chmod +x Scholara-0.1.0-alpha.1-x86_64.AppImage
@@ -123,6 +124,14 @@ chmod +x Scholara-0.1.0-alpha.1-x86_64.AppImage
 
 It runs on any modern x86-64 Linux — Arch, Ubuntu, Fedora, Debian, openSUSE —
 with no system packages to install. PDFium is bundled inside the image.
+
+To build the same image yourself:
+
+```bash
+sudo apt install squashfs-tools        # provides mksquashfs
+# plus appimagetool from https://github.com/AppImage/AppImageKit/releases
+SCHOLARA_PDFIUM_LIB=/path/to/pdfium/lib scripts/package-appimage.sh
+```
 
 To install it into your menu:
 
