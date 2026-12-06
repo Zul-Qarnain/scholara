@@ -12,13 +12,17 @@
 pub mod backend;
 
 use interprocess::local_socket::{
-    GenericFilePath, ListenerOptions, Name, ToFsName,
+    ListenerOptions, Name,
     tokio::{Stream, prelude::*},
 };
+// Unix domain sockets and Windows named pipes need different name types, so
+// each import is only used on the platform it belongs to.
+#[cfg(unix)]
+use interprocess::local_socket::{GenericFilePath, ToFsName};
 #[cfg(not(unix))]
 use interprocess::local_socket::{GenericNamespaced, ToNsName};
 use scholara_core::AppEngine;
-use scholara_models::{Collection, DomainEvent, Item, ItemFilter};
+use scholara_models::{Annotation, Collection, DomainEvent, Item, ItemFilter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -254,6 +258,25 @@ async fn handle_conn(stream: Stream, engine: Arc<AppEngine>) -> Result<(), IpcEr
                             .map_err(|e| IpcError::Protocol(format!("bad collection: {e}")))?;
                         match engine.upsert_collection(&col, now) {
                             Ok(entry) => { let b = ok(&req.id, serde_json::to_value(entry)?); write_frame(&mut writer, &b).await?; }
+                            Err(e) => { let b = err(&req.id, -32000, e.to_string()); write_frame(&mut writer, &b).await?; }
+                        }
+                    }
+                    "library.annotation.upsert" => {
+                        let (Some(ann_v), Some(now)) = (req.params.get("annotation"), req.params.get("now_millis").and_then(Value::as_i64)) else {
+                            let b = bad_params(&req.id, "need annotation + now_millis"); write_frame(&mut writer, &b).await?; continue;
+                        };
+                        let mut ann: Annotation = serde_json::from_value(ann_v.clone())
+                            .map_err(|e| IpcError::Protocol(format!("bad annotation: {e}")))?;
+                        // The client may leave the stamps empty: the daemon owns
+                        // them, so fill them in from the request clock.
+                        if ann.created_at == 0 {
+                            ann.created_at = now;
+                        }
+                        if ann.updated_at == 0 {
+                            ann.updated_at = now;
+                        }
+                        match engine.upsert_annotation(&ann) {
+                            Ok(()) => { let b = ok(&req.id, serde_json::json!({"saved": true})); write_frame(&mut writer, &b).await?; }
                             Err(e) => { let b = err(&req.id, -32000, e.to_string()); write_frame(&mut writer, &b).await?; }
                         }
                     }

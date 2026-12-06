@@ -284,12 +284,19 @@ impl RenderedPage {
 ///
 /// Implementations must be usable without the native PDFium library so that
 /// the reader (and its tests) can run headless — see [`fake::FakeBackend`].
-pub trait PdfBackend: Sized {
+pub trait PdfBackend: Send + Sync {
     /// Load a document from a file on disk.
-    fn open(path: &Path) -> Result<Self, PdfError>;
+    ///
+    /// `Self: Sized` keeps the trait object safe: a backend is constructed
+    /// from its concrete type and then used through `dyn PdfBackend`.
+    fn open(path: &Path) -> Result<Self, PdfError>
+    where
+        Self: Sized;
 
     /// Load a document from an in-memory buffer.
-    fn open_bytes(bytes: &[u8]) -> Result<Self, PdfError>;
+    fn open_bytes(bytes: &[u8]) -> Result<Self, PdfError>
+    where
+        Self: Sized;
 
     /// Number of pages in the document.
     fn page_count(&self) -> usize;
@@ -395,6 +402,48 @@ impl PdfTileCache {
             .inner
             .get_or_render(key, expected_len, || render().rgba))
     }
+
+    /// Render a page through the cache, taking the pixel size from the
+    /// rendered page instead of requiring it upfront.
+    ///
+    /// The cached entry starts with an 8-byte header (`width` and `height`,
+    /// little-endian) so a cache hit still knows the pixel size of the tile
+    /// it hands back.
+    pub fn page_tile_rendered_auto(
+        &mut self,
+        item: &str,
+        page: u32,
+        scale_pct: u32,
+        render: impl FnOnce() -> Result<RenderedPage, PdfError>,
+    ) -> Result<RenderedPage, PdfError> {
+        let key = TileKey {
+            item: item.to_owned(),
+            page,
+            scale_pct,
+        };
+        if let Some(cached) = self.inner.get(&key)
+            && let Some(rendered) = framed_to_page(cached)
+        {
+            return Ok(rendered);
+        }
+        let rendered = render()?;
+        let mut framed = Vec::with_capacity(rendered.rgba.len() + 8);
+        framed.extend_from_slice(&rendered.width.to_le_bytes());
+        framed.extend_from_slice(&rendered.height.to_le_bytes());
+        framed.extend_from_slice(&rendered.rgba);
+        self.inner.insert(key.clone(), framed);
+        Ok(rendered)
+    }
+}
+
+/// Rebuild a [`RenderedPage`] from a framed cache entry.
+fn framed_to_page(bytes: &[u8]) -> Option<RenderedPage> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let width = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    let height = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    RenderedPage::new(width, height, bytes[8..].to_vec()).ok()
 }
 
 /// A deterministic in-memory [`PdfBackend`] that never touches PDFium.
@@ -817,6 +866,45 @@ mod tests {
             .unwrap();
         assert_eq!(cache.len(), 1, "oldest tile should have been evicted");
         assert!(cache.used_bytes() <= page_bytes);
+    }
+
+    #[test]
+    fn page_tile_rendered_auto_caches_the_render() {
+        let mut cache = PdfTileCache::new();
+        let mut calls = 0;
+        let first = cache
+            .page_tile_rendered_auto("doc", 0, 100, || {
+                calls += 1;
+                RenderedPage::new(4, 4, vec![7u8; 64])
+            })
+            .unwrap();
+        assert_eq!((first.width, first.height), (4, 4));
+        assert_eq!(calls, 1);
+
+        let second = cache
+            .page_tile_rendered_auto("doc", 0, 100, || {
+                calls += 1;
+                RenderedPage::new(4, 4, vec![9u8; 64])
+            })
+            .unwrap();
+        assert_eq!(calls, 1, "the second render must come from the cache");
+        assert_eq!(second.rgba[0], 7, "the cached pixels are returned");
+
+        // Another page or another document is a miss.
+        cache
+            .page_tile_rendered_auto("doc", 1, 100, || {
+                calls += 1;
+                RenderedPage::new(4, 4, vec![0u8; 64])
+            })
+            .unwrap();
+        cache
+            .page_tile_rendered_auto("other", 0, 100, || {
+                calls += 1;
+                RenderedPage::new(4, 4, vec![0u8; 64])
+            })
+            .unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(cache.len(), 3);
     }
 
     #[test]

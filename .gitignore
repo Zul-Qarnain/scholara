@@ -39,3 +39,4 @@ Thumbs.db
 
 # Codespace / devcontainer logs
 .devcontainer/*.log
+agent_fix_and_desktop_prompt.md
