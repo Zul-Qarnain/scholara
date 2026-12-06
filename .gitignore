@@ -43,3 +43,6 @@ agent_fix_and_desktop_prompt.md
 
 # graphify knowledge graph — a local analysis artifact, not source
 graphify-out/
+
+# Packaging output (AppImage + the AppDir it is built from) — build artifacts
+/dist/
