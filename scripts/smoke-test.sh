@@ -130,12 +130,16 @@ GEAR_X=$((X + WIDTH - 32))
 GEAR_Y=$((Y + 28))
 echo "    the gear is at ${GEAR_X},${GEAR_Y}"
 
-# The Import button is the second of the four actions, which sit against
-# the right edge of the bar. The offset is measured from the rendered
-# window: the button is 62 px wide, the gear is 32 px, and the two
-# buttons between them ("Sync") are 51 px, with 8 px of gap each.
-IMPORT_X=$((X + WIDTH - 150))
+# The Import button is the third of the five actions, which sit against the
+# right edge of the bar. The offset is measured from the rendered window:
+# the gear is 32 px, "Sync" 51 px and "Import" 60 px, with 8 px of gap
+# each, and the palette button in front of them.
+IMPORT_X=$((X + WIDTH - 207))
 IMPORT_Y=$((Y + 28))
+
+# The command palette button, the leftmost of the actions.
+PALETTE_X=$((X + WIDTH - 267))
+PALETTE_Y=$((Y + 28))
 
 # The settings dialog is a 560 px panel centred in the workspace below the
 # top bar, and the Parchment row is 185 px below the top of that panel.
@@ -180,11 +184,11 @@ echo "    the settings dialog closes at ${SETTINGS_CLOSE_X},${SETTINGS_CLOSE_Y}"
 xdotool mousemove "$SETTINGS_CLOSE_X" "$SETTINGS_CLOSE_Y" click 1 2>/dev/null || true
 sleep 1
 
-# The command palette: the app binds cmd-k and ctrl-k. The pointer is moved
-# into the window first, because without a window manager the keyboard
-# follows the pointer.
-xdotool mousemove $((X + 60)) $((Y + 400)) 2>/dev/null || true
-xdotool key --clearmodifiers ctrl+k 2>/dev/null || true
+# The command palette, opened with the mouse: the keyboard does not reach
+# the app under Xvfb, and a palette that only the keyboard can open is a
+# palette a mouse user never finds.
+echo "    the palette button is at ${PALETTE_X},${PALETTE_Y}"
+xdotool mousemove "$PALETTE_X" "$PALETTE_Y" click 1 2>/dev/null || true
 sleep 2
 shot 06-palette
 

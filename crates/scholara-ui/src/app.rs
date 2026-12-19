@@ -1164,6 +1164,9 @@ impl Render for ScholaraApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         let search = self.search.clone();
+        // The palette button owns its own handle, so the closure does not
+        // take the entity the rest of the bar uses.
+        let palette_entity = entity.clone();
 
         // The notes editor gets its text here, because setting an input's
         // value needs the window.
@@ -1334,6 +1337,33 @@ impl ScholaraApp {
                             // The buttons are the last thing that should give
                             // up room.
                             .flex_shrink_0()
+                            // The command palette, with its shortcut on the
+                            // button: a palette that can only be opened with
+                            // a keyboard is a palette a mouse user never
+                            // finds.
+                            .child(
+                                div()
+                                    .id("btn-palette")
+                                    .h(px(32.))
+                                    .px(px(10.))
+                                    .rounded_md()
+                                    .flex_shrink_0()
+                                    .bg(palette::button_bg())
+                                    .hover(|style| style.bg(palette::button_hover_bg()))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_size(px(12.))
+                                    .text_color(palette::text())
+                                    .cursor_pointer()
+                                    .child("⌘K")
+                                    .on_click(move |_, _window, cx| {
+                                        palette_entity.update(cx, |this, cx| {
+                                            this.modal = Some(Modal::CommandPalette);
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
                             .child({
                                 // The button owns its own handle so the rest of the
                                 // top bar can keep using the shared one.
