@@ -65,7 +65,7 @@ fn recolour(color: Rgba) -> Option<RenderImage> {
         (color.g.clamp(0.0, 1.0) * 255.0).round() as u8,
         (color.b.clamp(0.0, 1.0) * 255.0).round() as u8,
     );
-    for pixel in data.chunks_exact_mut(4) {
+    for pixel in data.as_chunks_mut::<4>().0 {
         if pixel[3] != 0 {
             pixel[0] = r;
             pixel[1] = g;
@@ -74,7 +74,7 @@ fn recolour(color: Rgba) -> Option<RenderImage> {
     }
     // GPUI keeps its images in BGRA. This is the same swap its own PNG
     // decoder does, so the mark is uploaded exactly like every other image.
-    for pixel in data.chunks_exact_mut(4) {
+    for pixel in data.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
 
