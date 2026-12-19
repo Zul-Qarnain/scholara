@@ -25,8 +25,8 @@
 > window over a live SQLite library, with a native PDFium reader, a command
 > palette, favorites, notes, attachments, three themes and a Zotero import. The
 > headless core — database, sync, CLI, daemon, IPC, ingest and MCP server — is
-> covered by **92 tests**, plus 9 more for the desktop crate's theme, logo and
-> settings helpers. The browser connector, the embeddings pipeline and three MCP
+> covered by **102 tests**, plus 10 more for the desktop crate's theme, logo
+> and settings helpers. The browser connector, the embeddings pipeline and three MCP
 > tools are still stubs. See [Limitations](#limitations--roadmap) before
 > adopting.
 
@@ -42,6 +42,7 @@
 | **PDF reader** | ✅ Working | PDFium tiles, 32 MB LRU cache, zoom, page jump, highlight |
 | **Command palette** | ✅ Working | `Cmd+K` / `Ctrl+K` — papers and commands, live filtering |
 | **Library database** | ✅ Working | SQLite + WAL + FTS5, keyset pagination, 8 MB cache cap, mmap |
+| **Tests** | ✅ Working | 102 headless tests on three operating systems, plus 10 for the desktop crate |
 | **Search** | ✅ Working | Title, DOI, abstract, authors and tags in one query |
 | **Collections** | ✅ Working | Create, rename and delete from the sidebar; the papers stay put |
 | **Duplicate detection** | ✅ Working | Groups records by DOI, then by title, the way Zotero does |
