@@ -317,6 +317,12 @@ This is an **alpha**, not production software:
 - MCP `get_paper_chunks`, `create_annotation`, `compare_papers` return explicit v0 errors.
 - Sync is an in-process API; folder/S3/R2 transports are pending.
 - MCP transport is stdio only (Streamable HTTP after the `rmcp` upgrade).
+- `rmcp` is still on `0.1.5`, so Dependabot reports five advisories against
+  it. All five are in the Streamable HTTP server transport and in the OAuth
+  client, and neither is enabled here — the MCP server is stdio only
+  (`features = ["server", "transport-io"]`). The upgrade to the current
+  `rmcp` is a real API migration (the `tool_router` macros replaced the
+  hand-written handler), and it is on the roadmap rather than done here.
 - No RSS feeds, group libraries, saved searches or plugin support yet — the
   parts of Zotero that are not a local-first library.
 
