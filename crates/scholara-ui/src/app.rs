@@ -1118,7 +1118,10 @@ impl ScholaraApp {
                                 div()
                                     .text_size(px(10.))
                                     .text_color(palette::text_faint())
-                                    .child(format!("v{version} · local-first · Rust")),
+                                    .child(format!(
+                                        "v{version} · local-first · {}",
+                                        self.theme.label()
+                                    )),
                             ),
                     ),
             )
@@ -1349,7 +1352,7 @@ impl ScholaraApp {
             })
             .text_size(px(11.))
             .text_color(if active {
-                gpui::rgb(0x06121c)
+                palette::on_accent()
             } else {
                 palette::text()
             })
@@ -2306,6 +2309,7 @@ impl ScholaraApp {
                     gpui::rgba(0x00000000)
                 })
                 .cursor_pointer()
+                .hover(|style| style.bg(palette::card_bg()))
                 .child(
                     div()
                         .w(px(16.))
@@ -2370,6 +2374,7 @@ impl ScholaraApp {
                     gpui::rgba(0x00000000)
                 })
                 .cursor_pointer()
+                .hover(|style| style.bg(palette::card_bg()))
                 .child(
                     div()
                         .w(px(16.))
@@ -2400,6 +2405,7 @@ impl ScholaraApp {
                         .text_size(px(10.))
                         .text_color(palette::text_faint())
                         .cursor_pointer()
+                        .hover(|style| style.text_color(palette::accent()))
                         .child("✎")
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
@@ -2420,6 +2426,7 @@ impl ScholaraApp {
                         .text_size(px(10.))
                         .text_color(palette::text_faint())
                         .cursor_pointer()
+                        .hover(|style| style.text_color(palette::accent()))
                         .child("✕")
                         .on_click(move |_, _window, cx| {
                             cx.stop_propagation();
@@ -2557,6 +2564,7 @@ impl ScholaraApp {
                     .items_center()
                     .gap(px(8.))
                     .cursor_pointer()
+                    .hover(|style| style.bg(palette::card_bg()))
                     .child(
                         div()
                             .w(px(16.))
@@ -2613,6 +2621,7 @@ impl ScholaraApp {
                             .text_size(px(12.))
                             .text_color(palette::text_faint())
                             .cursor_pointer()
+                            .hover(|style| style.text_color(palette::accent()))
                             .child("+")
                             .on_click(move |_, window, cx| {
                                 add_entity.update(cx, |this, cx| {
@@ -2848,10 +2857,38 @@ impl ScholaraApp {
         if self.items.is_empty() {
             body = body.child(
                 div()
-                    .p(px(24.))
-                    .text_size(px(12.))
-                    .text_color(palette::text_faint())
-                    .child(empty_state_text(self)),
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(12.))
+                    .py(px(48.))
+                    .child(
+                        div()
+                            .size(px(56.))
+                            .rounded_lg()
+                            .bg(palette::logo_badge_bg())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img(ImageSource::Render(self.logo.clone()))
+                                    .w(px(46.))
+                                    .h(px(46.)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(palette::text_muted())
+                            .child(empty_state_text(self)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette::text_faint())
+                            .child("Add a paper, or import a Zotero export, to fill your library."),
+                    ),
             );
         }
 
@@ -2917,13 +2954,34 @@ impl ScholaraApp {
     /// The right inspector pane.
     fn inspector(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> impl IntoElement {
         let content = match &self.selected {
-            None => div().child(
-                div()
-                    .p(px(16.))
-                    .text_size(px(12.))
-                    .text_color(palette::text_faint())
-                    .child("Select a paper to see its details."),
-            ),
+            // An empty inspector is a chance to show what the app is.
+            None => div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .size(px(52.))
+                        .rounded_lg()
+                        .bg(palette::logo_badge_bg())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            img(ImageSource::Render(self.logo.clone()))
+                                .w(px(42.))
+                                .h(px(42.)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(palette::text_muted())
+                        .child("Select a paper to see its details."),
+                ),
             Some(item) => div().child(self.inspector_body(item, entity.clone())),
         };
 
