@@ -105,6 +105,17 @@ sleep 3
 echo "    window ${WIDTH}x${HEIGHT} at ${X},${Y} (id $WID), focus $(xdotool getwindowfocus 2>/dev/null)"
 shot 01-library
 
+# The first paper in the list. The library starts under the tab bar (30 px)
+# and its header (44 px), and the cards sit 16 px inside that, so the title
+# of the first card is about 164 px below the top of the window. The
+# sidebar is 248 px wide, so the click is to the right of it.
+CARD_X=$((X + 320))
+CARD_Y=$((Y + 164))
+echo "    the first paper is at ${CARD_X},${CARD_Y}"
+xdotool mousemove "$CARD_X" "$CARD_Y" click 1 2>/dev/null || true
+sleep 2
+shot 02-inspector
+
 # The gear is the last thing in the top bar, so it sits against the right
 # edge: 32 px wide, with 16 px of bar padding around it.
 GEAR_X=$((X + WIDTH - 32))
@@ -129,21 +140,21 @@ PARCHMENT_Y=$((Y + 56 + (HEIGHT - 56 - PANEL_H) / 2 + 185))
 # The Zotero import dialog.
 xdotool mousemove "$IMPORT_X" "$IMPORT_Y" click 1 2>/dev/null || true
 sleep 2
-shot 02-import
+shot 03-import
 
 # The settings dialog, with the theme picker. This one is a real check: the
 # mouse does not need the window to be focused, so if the click lands the
 # dialog has to be on the screen.
 xdotool mousemove "$GEAR_X" "$GEAR_Y" click 1 2>/dev/null || true
 sleep 2
-shot 03-settings
+shot 04-settings
 
 # The light scheme, to prove the picker really repaints the app.
 xdotool mousemove "$PARCHMENT_X" "$PARCHMENT_Y" click 1 2>/dev/null || true
 sleep 2
-shot 04-parchment
+shot 05-parchment
 
-if cmp -s "$OUT_DIR/01-library.png" "$OUT_DIR/03-settings.png"; then
+if cmp -s "$OUT_DIR/01-library.png" "$OUT_DIR/04-settings.png"; then
   echo "the settings dialog did not open -- the click on the gear missed" >&2
   exit 1
 fi

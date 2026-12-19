@@ -1375,6 +1375,7 @@ impl ScholaraApp {
                     // The dialog keeps the width it was designed for, but
                     // gives way when the window is narrower, and it never
                     // grows taller than the space under the top bar.
+                    .id("modal-add-paper")
                     .w_full()
                     .max_w(px(560.))
                     .max_h(px(560.))
@@ -1653,6 +1654,7 @@ impl ScholaraApp {
             .p(px(24.))
             .child(
                 div()
+                    .id("modal-settings")
                     .w_full()
                     .max_w(px(520.))
                     .max_h(px(560.))
@@ -1813,6 +1815,7 @@ impl ScholaraApp {
             .p(px(24.))
             .child(
                 div()
+                    .id("modal-collection")
                     .w_full()
                     .max_w(px(520.))
                     .max_h(px(560.))
@@ -1981,6 +1984,7 @@ impl ScholaraApp {
             .p(px(24.))
             .child(
                 div()
+                    .id("modal-duplicates")
                     .w_full()
                     .max_w(px(620.))
                     .max_h(px(560.))
@@ -2060,6 +2064,7 @@ impl ScholaraApp {
             .p(px(24.))
             .child(
                 div()
+                    .id("modal-attach-pdf")
                     .w_full()
                     .max_w(px(520.))
                     .max_h(px(560.))
@@ -2137,6 +2142,7 @@ impl ScholaraApp {
             .p(px(24.))
             .child(
                 div()
+                    .id("modal-sync")
                     .w_full()
                     .max_w(px(520.))
                     .max_h(px(560.))
@@ -2214,6 +2220,7 @@ impl ScholaraApp {
             .p(px(24.))
             .child(
                 div()
+                    .id("modal-import")
                     .w_full()
                     .max_w(px(560.))
                     .max_h(px(560.))
@@ -3098,7 +3105,7 @@ impl ScholaraApp {
                 palette::text_muted()
             })
             .cursor_pointer()
-            .child(div().min_w(px(0.)).truncate().child(label.into()))
+            .child(div().min_w(px(0.)).truncate().child(label))
             .on_click(move |_, _window, cx| {
                 entity.update(cx, |this, cx| action(this, cx));
             })

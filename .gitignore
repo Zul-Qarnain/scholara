@@ -46,3 +46,7 @@ graphify-out/
 
 # Packaging output (AppImage + the AppDir it is built from) — build artifacts
 /dist/
+
+# Private branding scratch (the mockup and the logo are already in
+# docs/ and assets/) — local only, never push to GitHub
+/ai-info/

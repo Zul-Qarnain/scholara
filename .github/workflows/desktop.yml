@@ -71,6 +71,11 @@ jobs:
       - name: Clippy (the desktop crate is linted here, not in the headless gate)
         run: cargo clippy -p scholara-ui --all-targets -- -D warnings
 
+      - name: Test the desktop crate's helpers
+        # The theme, logo and settings helpers have unit tests, but the
+        # headless gate excludes this crate, so they were never run by CI.
+        run: cargo test -p scholara-ui
+
       - name: Build the desktop app, the daemon and the CLI
         run: |
           # The `--bin` filter applies to every package named in one
