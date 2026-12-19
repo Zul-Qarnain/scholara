@@ -111,34 +111,39 @@ GEAR_X=$((X + WIDTH - 32))
 GEAR_Y=$((Y + 28))
 echo "    the gear is at ${GEAR_X},${GEAR_Y}"
 
-# The command palette is driven by keyboard, so the steps below do not depend
-# on where a button happens to sit: `ctrl-k`, type the command, `enter`.
-palette() {
-  local query="$1"
-  xdotool key --clearmodifiers ctrl+k 2>/dev/null || true
-  sleep 1
-  xdotool type --clearmodifiers --delay 60 "$query" 2>/dev/null || true
-  sleep 1
-  xdotool key --clearmodifiers Return 2>/dev/null || true
-  sleep 2
-}
+# The Import button is the second of the four actions, which sit against
+# the right edge of the bar. The offset is measured from the rendered
+# window: the button is 62 px wide, the gear is 32 px, and the two
+# buttons between them ("Sync") are 51 px, with 8 px of gap each.
+IMPORT_X=$((X + WIDTH - 150))
+IMPORT_Y=$((Y + 28))
+
+# The settings dialog is a 560 px panel centred in the workspace below the
+# top bar, and the Parchment row is 185 px below the top of that panel.
+# The "Use" label of the row is 498 px from the left edge of the panel.
+PANEL_W=560
+PANEL_H=492
+PARCHMENT_X=$((X + (WIDTH - PANEL_W) / 2 + 498))
+PARCHMENT_Y=$((Y + 56 + (HEIGHT - 56 - PANEL_H) / 2 + 185))
 
 # The Zotero import dialog.
-palette "Import"
+xdotool mousemove "$IMPORT_X" "$IMPORT_Y" click 1 2>/dev/null || true
+sleep 2
 shot 02-import
-
-# The light scheme, to prove the palette really repaints the app.
-palette "Parchment"
-shot 03-parchment
 
 # The settings dialog, with the theme picker. This one is a real check: the
 # mouse does not need the window to be focused, so if the click lands the
 # dialog has to be on the screen.
 xdotool mousemove "$GEAR_X" "$GEAR_Y" click 1 2>/dev/null || true
 sleep 2
-shot 04-settings
+shot 03-settings
 
-if cmp -s "$OUT_DIR/01-library.png" "$OUT_DIR/04-settings.png"; then
+# The light scheme, to prove the picker really repaints the app.
+xdotool mousemove "$PARCHMENT_X" "$PARCHMENT_Y" click 1 2>/dev/null || true
+sleep 2
+shot 04-parchment
+
+if cmp -s "$OUT_DIR/01-library.png" "$OUT_DIR/03-settings.png"; then
   echo "the settings dialog did not open -- the click on the gear missed" >&2
   exit 1
 fi
