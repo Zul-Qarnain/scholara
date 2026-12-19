@@ -175,7 +175,7 @@ shot 05-parchment
 # "Close" button sits at the bottom of the panel, measured from the rendered
 # window.
 SETTINGS_CLOSE_X=$((X + 905))
-SETTINGS_CLOSE_Y=$((Y + 678))
+SETTINGS_CLOSE_Y=$((Y + 698))
 echo "    the settings dialog closes at ${SETTINGS_CLOSE_X},${SETTINGS_CLOSE_Y}"
 xdotool mousemove "$SETTINGS_CLOSE_X" "$SETTINGS_CLOSE_Y" click 1 2>/dev/null || true
 sleep 1
