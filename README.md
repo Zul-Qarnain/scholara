@@ -272,6 +272,8 @@ or `$SCHOLARA_DB`.
 | `scholara serve [--socket PATH]` | Runs the IPC daemon in the foreground |
 | `scholara search "TEXT" [--semantic] [--limit N]` | Searches the library; `--semantic` ranks by embedding similarity |
 | `scholara sync <PATH> [--transport file\|folder\|git] [--remote URL] [--branch B]` | Exchanges the op log with a peer or a group |
+| `scholara group init <PATH> --remote <URL>` | Sets up a group: the local copy, the remote and a README for the next member |
+| `scholara group status <PATH> --remote <URL>` | What the group holds, and what this library has of it |
 
 ```bash
 $ scholara --db library.sqlite add "Deep Learning" --kind preprint --year 2016
@@ -309,17 +311,31 @@ the blame and the pull request that a Git workflow already gives you — and
 the repository can be a GitHub one:
 
 ```bash
-# every member clones the group's repository once
-$ git clone git@github.com:our-lab/papers.git ~/papers-group
+# the first member sets the group up: the local copy, the remote, and a
+# README that tells the next member how to join
+$ scholara group init ~/papers-group --remote git@github.com:our-lab/papers.git
+{"branch":"main","path":"~/papers-group","remote":"git@github.com:our-lab/papers.git","transport":"git"}
 
-# and points their library at it
+# every member points their library at it
 $ scholara --db library.sqlite sync ~/papers-group \
     --transport git --remote git@github.com:our-lab/papers.git --branch main
 {"applied":3,"exported":2,"skipped":1,"transport":"git"}
+
+# and asks what the group holds
+$ scholara group status ~/papers-group --remote git@github.com:our-lab/papers.git
+{
+  "branch": "main",
+  "group_ops": 41,
+  "local_ops": 39,
+  "path": "~/papers-group",
+  "remote": "git@github.com:our-lab/papers.git",
+  "transport": "git"
+}
 ```
 
 The daemon is the single writer, so the exchange always happens there; the
-app and the CLI only name the place.
+app and the CLI only name the place. In the app the connection is remembered
+on the device — the sidebar shows the group and syncs it with one click.
 
 ### Daemon (single writer) and IPC
 

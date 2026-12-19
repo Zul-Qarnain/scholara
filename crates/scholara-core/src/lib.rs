@@ -428,6 +428,15 @@ impl AppEngine {
             .list_items_keyset(cursor, limit, filter)?)
     }
 
+    /// How many operations the log holds.
+    ///
+    /// The group view needs it: what the group has, and what this library
+    /// has of it.
+    pub fn op_count(&self) -> Result<usize, CoreError> {
+        let guard = self.db.lock().expect("db mutex poisoned");
+        Ok(scholara_sync::all_ops(&guard)?.len())
+    }
+
     /// Full item by id, or `None`.
     pub fn get_item(&self, id: &str) -> Result<Option<Item>, CoreError> {
         Ok(self.db.lock().expect("db mutex poisoned").get_item(id)?)

@@ -2832,7 +2832,7 @@ impl ScholaraApp {
     }
 
     /// The left sidebar: scope, collections and tags with live counts.
-    fn sidebar(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar(&self, entity: Entity<ScholaraApp>, cx: &mut Context<Self>) -> impl IntoElement {
         let counts = &self.counts;
         let active_collection = self.filter.collection_id.clone();
         let active_tag = self.filter.tag.clone();
@@ -3203,6 +3203,83 @@ impl ScholaraApp {
                     .child("TAGS"),
             )
             .children(tag_rows)
+            // The group: where this library meets the others. The
+            // connection is remembered on the device, so the everyday work
+            // is one click.
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(palette::text_faint())
+                    .font_weight(FontWeight::BOLD)
+                    .mt(px(14.))
+                    .mb(px(4.))
+                    .child("GROUP"),
+            )
+            .child({
+                let group_path = self
+                    .sync_path
+                    .read_with(cx, |state, _| state.value().to_string());
+                let set_up = !group_path.trim().is_empty();
+                let sync_entity = entity.clone();
+                div()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded_md()
+                    .bg(palette::card_bg())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .text_size(px(11.))
+                                    .text_color(palette::text())
+                                    .truncate()
+                                    .child(if set_up {
+                                        self.sync_transport.label().to_string()
+                                    } else {
+                                        "Not set up".to_string()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .text_size(px(10.))
+                                    .text_color(palette::text_faint())
+                                    .truncate()
+                                    .child(if set_up {
+                                        group_path.clone()
+                                    } else {
+                                        "Open Sync to join a group".to_string()
+                                    }),
+                            ),
+                    )
+                    .when(set_up, |this| {
+                        this.child(
+                            div()
+                                .id("btn-sync-group")
+                                .h(px(24.))
+                                .rounded_sm()
+                                .bg(palette::button_bg())
+                                .hover(|style| style.bg(palette::button_hover_bg()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.))
+                                .text_color(palette::text())
+                                .cursor_pointer()
+                                .child("Sync now")
+                                .on_click(move |_, _window, cx| {
+                                    sync_entity.update(cx, |this, cx| this.run_sync(cx));
+                                }),
+                        )
+                    })
+            })
     }
 
     /// The centre workspace: the tab strip plus the active view.

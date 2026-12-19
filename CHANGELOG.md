@@ -36,6 +36,11 @@ All notable changes to Scholara are documented here, following
   group gets the history and the review for free. The **Sync** dialog picks
   the transport; `scholara sync <path> --transport folder|git` does the same
   from the command line.
+- `scholara group init` and `scholara group status`: set a group up (the
+  local copy, the remote, and a README that tells the next member how to
+  join) and ask what the group holds.
+- The app remembers the group it belongs to, and the sidebar shows it with a
+  one-click sync.
 
 ### Changed
 - The Zotero importer runs in the daemon, which is the only writer of

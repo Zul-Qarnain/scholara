@@ -68,6 +68,16 @@ enum Cmd {
         #[arg(long)]
         parent: Option<String>,
     },
+    /// Set up a group, or ask what the group holds.
+    ///
+    /// A group is a Git repository the members share: the operation log
+    /// lives in it as ordinary files, so the group gets the history, the
+    /// blame and the pull request for free.
+    Group {
+        /// What to do.
+        #[command(subcommand)]
+        action: GroupAction,
+    },
     /// Exchange the operation log with a peer, a shared folder or a group.
     ///
     /// A group library is a shared place: every member points their app at
@@ -217,6 +227,35 @@ impl Writer {
                 .map_err(|e| e.to_string()),
         }
     }
+}
+
+/// What `scholara group` can do.
+#[derive(Subcommand)]
+enum GroupAction {
+    /// Prepare the local copy of the group's repository.
+    Init {
+        /// Where the group's repository lives on this machine.
+        #[arg(default_value = "papers-group")]
+        path: PathBuf,
+        /// The group's remote — a URL, or a path to a bare repository.
+        #[arg(long)]
+        remote: String,
+        /// The branch the group shares.
+        #[arg(long, default_value = "main")]
+        branch: String,
+    },
+    /// What the group holds, and what this library has of it.
+    Status {
+        /// Where the group's repository lives on this machine.
+        #[arg(default_value = "papers-group")]
+        path: PathBuf,
+        /// The group's remote — a URL, or a path to a bare repository.
+        #[arg(long, default_value = "")]
+        remote: String,
+        /// The branch the group shares.
+        #[arg(long, default_value = "main")]
+        branch: String,
+    },
 }
 
 /// Everything the command handlers need, split out of `Cli` so the
@@ -382,6 +421,53 @@ async fn main() {
                 }
             }
         }
+        Cmd::Group { action } => match action {
+            GroupAction::Init {
+                path,
+                remote,
+                branch,
+            } => {
+                if remote.trim().is_empty() {
+                    eprintln!("the group needs a remote: --remote <url>");
+                    std::process::exit(1);
+                }
+                match group_init(&path, &remote, &branch) {
+                    Ok(()) => println!(
+                        "{}",
+                        serde_json::json!({
+                            "path": path.to_string_lossy(),
+                            "remote": remote,
+                            "branch": branch,
+                            "transport": "git",
+                        })
+                    ),
+                    Err(e) => {
+                        eprintln!("group init: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            GroupAction::Status {
+                path,
+                remote,
+                branch,
+            } => {
+                if remote.trim().is_empty() {
+                    eprintln!("the group needs a remote: --remote <url>");
+                    std::process::exit(1);
+                }
+                match group_status(&ctx.db, &path, &remote, &branch) {
+                    Ok(report) => println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    ),
+                    Err(e) => {
+                        eprintln!("group status: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        },
         Cmd::Sync {
             path,
             transport,
@@ -457,6 +543,64 @@ async fn main() {
             println!("{}", serde_json::to_string_pretty(&hits).unwrap());
         }
     }
+}
+
+/// Prepare the local copy of the group's repository.
+///
+/// The repository is where the operation log lives, so it is set up with the
+/// remote the group shares and a README that tells the next member how to
+/// join: what the files are, how to point their library at them and how the
+/// merge works.
+fn group_init(path: &Path, remote: &str, branch: &str) -> Result<(), String> {
+    let transport = scholara_sync::GitTransport::new(path, remote, branch);
+    // The transport creates the repository and registers the remote.
+    let ops = transport.pull().map_err(|e| e.to_string())?;
+    let _ = ops;
+
+    std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
+    let readme = path.join("README.md");
+    if !readme.exists() {
+        std::fs::write(&readme, group_readme(remote, branch)).map_err(|e| e.to_string())?;
+    }
+    let ignore = path.join(".gitignore");
+    if !ignore.exists() {
+        std::fs::write(ignore, "*.sqlite\n*.sqlite-wal\n*.sqlite-shm\n")
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The README a new member reads when they clone the group's repository.
+fn group_readme(remote: &str, branch: &str) -> String {
+    format!(
+        "# The Scholara group\n\nThis repository is the shared operation log of the group. Every member's\nlibrary writes its changes here, and every member reads the others'\nchanges from here. The log is a set of append-only batches under `ops/`,\none file per batch, so two members never write the same file and a merge\nis never a real conflict.\n\nThe merge rule is last writer wins, per field, with tombstones for\ndeletions — the same rule the desktop app and the daemon use.\n\n## Joining\n\n```bash\ngit clone {remote} papers-group\n\
+scholara --db library.sqlite sync papers-group \\\n\
+    --transport git --remote {remote} --branch {branch}\n\
+```\n\nIn the app, the same thing: **Sync** -> **Git repository**, the local\nclone, the remote and the branch. The connection is remembered on the\ndevice, so the next sync is one click.\n\n## What is not in here\n\nThe operation log only. The papers' PDFs and images stay on the machine\nthat has them: the log carries the references, not the bytes.\n"
+    )
+}
+
+/// What the group holds, and what this library has of it.
+fn group_status(
+    db: &Path,
+    path: &Path,
+    remote: &str,
+    branch: &str,
+) -> Result<serde_json::Value, String> {
+    let transport = scholara_sync::GitTransport::new(path, remote, branch);
+    let group_ops = transport.pull().map_err(|e| e.to_string())?;
+    let local_ops = match scholara_core::AppEngine::open_ro(db) {
+        Ok(engine) => engine.op_count().unwrap_or(0),
+        Err(_) => 0,
+    };
+    Ok(serde_json::json!({
+        "transport": "git",
+        "path": path.to_string_lossy(),
+        "remote": remote,
+        "branch": branch,
+        "group_ops": group_ops.len(),
+        "local_ops": local_ops,
+    }))
 }
 
 /// Rank the library by how close each paper is to the query.
