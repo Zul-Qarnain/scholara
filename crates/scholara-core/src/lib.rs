@@ -114,6 +114,9 @@ fn map_sync_err(e: SyncError) -> CoreError {
         SyncError::BadFile { path, msg } => {
             CoreError::Io(std::io::Error::other(format!("bad op file {path}: {msg}")))
         }
+        // A transport that cannot do its work — no git, no access to the
+        // shared folder — is an IO-class problem for the caller.
+        SyncError::Git(msg) => CoreError::Io(std::io::Error::other(msg)),
     }
 }
 
