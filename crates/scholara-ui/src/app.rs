@@ -1233,6 +1233,9 @@ impl ScholaraApp {
         _cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let version = env!("CARGO_PKG_VERSION");
+        // The palette button owns its own handle, so its closure does not
+        // take the entity the rest of the bar uses.
+        let palette_entity = entity.clone();
 
         // The bar is a column: the row with the brand, the search and the
         // actions, and the status line under it. The status line was a
@@ -1334,6 +1337,33 @@ impl ScholaraApp {
                             // The buttons are the last thing that should give
                             // up room.
                             .flex_shrink_0()
+                            // The command palette, with its shortcut on the
+                            // button: a palette that can only be opened with
+                            // a keyboard is a palette a mouse user never
+                            // finds.
+                            .child(
+                                div()
+                                    .id("btn-palette")
+                                    .h(px(32.))
+                                    .px(px(10.))
+                                    .rounded_md()
+                                    .flex_shrink_0()
+                                    .bg(palette::button_bg())
+                                    .hover(|style| style.bg(palette::button_hover_bg()))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_size(px(12.))
+                                    .text_color(palette::text())
+                                    .cursor_pointer()
+                                    .child("⌘K")
+                                    .on_click(move |_, _window, cx| {
+                                        palette_entity.update(cx, |this, cx| {
+                                            this.modal = Some(Modal::CommandPalette);
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
                             .child({
                                 // The button owns its own handle so the rest of the
                                 // top bar can keep using the shared one.

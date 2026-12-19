@@ -25,10 +25,9 @@
 > window over a live SQLite library, with a native PDFium reader, a command
 > palette, favorites, notes, attachments, three themes and a Zotero import. The
 > headless core — database, sync, CLI, daemon, IPC, ingest and MCP server — is
-> covered by **92 tests**, plus 9 more for the desktop crate's theme, logo and
-> settings helpers. The browser connector, the embeddings pipeline and three MCP
-> tools are still stubs. See [Limitations](#limitations--roadmap) before
-> adopting.
+> covered by **102 tests**, plus 10 more for the desktop crate's theme, logo
+> and settings helpers. The browser connector and two MCP tools are still
+> stubs. See [Limitations](#limitations--roadmap) before adopting.
 
 ---
 
@@ -42,6 +41,7 @@
 | **PDF reader** | ✅ Working | PDFium tiles, 32 MB LRU cache, zoom, page jump, highlight |
 | **Command palette** | ✅ Working | `Cmd+K` / `Ctrl+K` — papers and commands, live filtering |
 | **Library database** | ✅ Working | SQLite + WAL + FTS5, keyset pagination, 8 MB cache cap, mmap |
+| **Tests** | ✅ Working | 102 headless tests on three operating systems, plus 10 for the desktop crate |
 | **Search** | ✅ Working | Title, DOI, abstract, authors and tags in one query |
 | **Collections** | ✅ Working | Create, rename and delete from the sidebar; the papers stay put |
 | **Duplicate detection** | ✅ Working | Groups records by DOI, then by title, the way Zotero does |
@@ -49,7 +49,7 @@
 | **HLC op-log + LWW sync** | ✅ Working | Deterministic convergence, tombstones, batch replay |
 | **Group libraries** | ✅ Working | The op log over a peer file, a shared folder or a Git repository |
 | **Favorites / Notes / Attachments** | ✅ Working | Persisted through the daemon, not the UI process |
-| **CLI** | ✅ Working | `scholara` + `scholara-d` |
+| **CLI** | ✅ Working | `scholara` + `scholara-d`, with search and sync |
 | **MCP server** | ⚠️ Partial | 6 of 8 tools live; the other two return an explicit error |
 | **Metadata resolvers** | ✅ Working | CrossRef, arXiv, OpenAlex (mock-tested) |
 | **BibLaTeX export** | ✅ Working | Stable cite keys |
@@ -64,11 +64,13 @@ tags, and says whether they are the same paper), `get_paper_chunks` 🚧,
 `create_annotation` 🚧 — the last two answer with an explicit "not
 implemented in v0" error instead of pretending to work.
 
-**What is not usable yet**, in one place: no browser connector, no sync
-transports beyond the in-process API, no RSS feeds, group libraries, saved
-searches or plugins. The similarity search is a bootstrap: the embeddings are
-deterministic feature hashes, so exact words match well but a paraphrase with
-no shared words is still missed — a neural encoder is the next step.
+**What is not usable yet**, in one place: no browser connector, no RSS
+feeds, saved searches or plugins, and no sync transports beyond the file,
+the shared folder and the Git repository. A group shares one operation log
+rather than a separate library per group. The similarity search is a
+bootstrap: the embeddings are deterministic feature hashes, so exact words
+match well but a paraphrase with no shared words is still missed — a neural
+encoder is the next step.
 
 ---
 
