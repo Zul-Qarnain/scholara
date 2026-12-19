@@ -74,6 +74,15 @@ Before reporting ANY step complete:
 4. Confirm zero orphaned background processes (`scholara-d`, `scholara-connector`) are left running.
 5. Report only verified file paths, commands run, and actual build/test output — never claim a GUI works without compiling `scholara-desktop` cleanly.
 
+CI splits this gate in two, because the desktop crate needs the PDFium
+shared library and the headless crates do not:
+
+- `ci` — fmt, clippy and tests for the headless workspace
+  (`--exclude scholara-ui`) on Linux, Windows and macOS.
+- `desktop` — clippy, release build, headless smoke test under Xvfb and
+  the Linux AppImage for `crates/scholara-ui`, which the headless gate
+  never builds.
+
 ## 6. Token Discipline & Tool Stack (MANDATORY)
 
 A full workspace build plus a GPUI build is expensive, and the agent loop must
