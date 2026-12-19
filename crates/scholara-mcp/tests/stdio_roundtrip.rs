@@ -153,5 +153,33 @@ async fn stdio_initialize_list_call() {
         "got: {exported_text}"
     );
 
+    // The same paper, added twice: the comparison has to call it the same
+    // paper, not two different ones.
+    let twin = p
+        .request(
+            7,
+            "tools/call",
+            serde_json::json!({"name": "add_paper", "arguments": {"title": "Socket Paper"}}),
+        )
+        .await;
+    let twin_text = twin["result"]["content"][0]["text"].as_str().unwrap();
+    let twin_v: serde_json::Value = serde_json::from_str(twin_text).unwrap();
+    let twin_id = twin_v["id"].as_str().unwrap();
+
+    let compared = p
+        .request(
+            8,
+            "tools/call",
+            serde_json::json!({
+                "name": "compare_papers",
+                "arguments": {"first": added_id, "second": twin_id},
+            }),
+        )
+        .await;
+    let compared_text = compared["result"]["content"][0]["text"].as_str().unwrap();
+    let compared_v: serde_json::Value = serde_json::from_str(compared_text).unwrap();
+    assert_eq!(compared_v["verdict"], "same_title", "got: {compared_text}");
+    assert_eq!(compared_v["comparison"]["same_title"], true);
+
     p.child.kill().await.ok();
 }

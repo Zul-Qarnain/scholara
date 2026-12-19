@@ -239,6 +239,29 @@ pub fn embed(text: &str) -> [i8; 384] {
     out
 }
 
+/// Cosine similarity of two embedding vectors, in `[-1.0, 1.0]`.
+///
+/// The vectors are int8, so the dot product and the lengths are computed in
+/// f32. A zero vector (empty text) has no direction: the similarity with it
+/// is 0 rather than a division by zero.
+pub fn cosine_similarity(a: &[i8; 384], b: &[i8; 384]) -> f32 {
+    let mut dot = 0f32;
+    let mut norm_a = 0f32;
+    let mut norm_b = 0f32;
+    for i in 0..384 {
+        let x = a[i] as f32;
+        let y = b[i] as f32;
+        dot += x * y;
+        norm_a += x * x;
+        norm_b += y * y;
+    }
+    if norm_a <= f32::EPSILON || norm_b <= f32::EPSILON {
+        return 0.0;
+    }
+    let sim = dot / (norm_a.sqrt() * norm_b.sqrt());
+    sim.clamp(-1.0, 1.0)
+}
+
 /// The standard RRF damping constant (Cormack et al., 2009).
 ///
 /// Locked to 60 by spec — not a tunable parameter — so that fused scores are
@@ -410,6 +433,31 @@ impl TileCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cosine_is_one_for_the_same_text() {
+        let a = embed("attention is all you need");
+        assert!((cosine_similarity(&a, &a) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn cosine_is_zero_for_a_zero_vector() {
+        let empty = embed("");
+        let a = embed("some title");
+        assert_eq!(cosine_similarity(&empty, &a), 0.0);
+        assert_eq!(cosine_similarity(&a, &empty), 0.0);
+    }
+
+    #[test]
+    fn cosine_ranks_the_closer_text_higher() {
+        let query = embed("transformer attention");
+        let near = embed("attention is all you need transformers");
+        let far = embed("soil salinity in coastal farmland");
+        assert!(
+            cosine_similarity(&query, &near) > cosine_similarity(&query, &far),
+            "the closer text must score higher"
+        );
+    }
 
     #[test]
     fn chunker_covers_and_splits() {

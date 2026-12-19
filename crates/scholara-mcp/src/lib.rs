@@ -2,9 +2,9 @@
 //!
 //! Written against `rmcp` 0.1.5 (manual `ServerHandler`; that version has
 //! no `tool_router` macros). v0: `search_library`, `get_item`, `add_paper`,
-//! and `get_citation_graph` are live. Chunk/annotation/bibliography/compare
-//! tools return explicit unimplemented errors naming the crate that will own
-//! them — never fabricated data.
+//! `get_citation_graph`, `export_bibliography` and `compare_papers` are
+//! live. The chunk and annotation tools return explicit unimplemented errors
+//! naming the crate that will own them — never fabricated data.
 
 use rmcp::{
     Error as McpError, ServerHandler, ServiceExt,
@@ -70,14 +70,17 @@ impl ScholaraMcp {
     }
 
     async fn get_item(&self, args: GetArgs) -> Result<CallToolResult, McpError> {
-        match self.backend.get_item(args.id.clone()).await {
-            Ok(Some(item)) if !item.deleted => Ok(text(
-                json!({"item": item, "deep_link": deep_link(&item.id)}),
-            )),
-            Ok(_) => Err(McpError::invalid_params(
-                format!("unknown item {}", args.id),
-                None,
-            )),
+        let item = self.fetch_item(&args.id).await?;
+        Ok(text(
+            json!({"item": item, "deep_link": deep_link(&item.id)}),
+        ))
+    }
+
+    /// Fetch one live item, or fail with the id that was asked for.
+    async fn fetch_item(&self, id: &str) -> Result<scholara_models::Item, McpError> {
+        match self.backend.get_item(id.to_string()).await {
+            Ok(Some(item)) if !item.deleted => Ok(item),
+            Ok(_) => Err(McpError::invalid_params(format!("unknown item {id}"), None)),
             Err(e) => Err(McpError::internal_error(e.to_string(), None)),
         }
     }
@@ -122,18 +125,140 @@ impl ScholaraMcp {
     async fn export_bibliography(&self, args: ExportArgs) -> Result<CallToolResult, McpError> {
         let mut items = Vec::with_capacity(args.ids.len());
         for id in &args.ids {
-            match self.backend.get_item(id.clone()).await {
-                Ok(Some(item)) if !item.deleted => items.push(item),
-                Ok(_) => {
-                    return Err(McpError::invalid_params(format!("unknown item {id}"), None));
-                }
-                Err(e) => return Err(McpError::internal_error(e.to_string(), None)),
-            }
+            items.push(self.fetch_item(id).await?);
         }
         let bib = scholara_bib::export_biblatex(&items)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         Ok(text(json!({"biblatex": bib})))
     }
+
+    /// Compare two papers.
+    ///
+    /// The comparison is metadata only — DOI, title, year, creators, tags —
+    /// because there is no embedding store yet. It answers the question an
+    /// AI client actually asks: *"are these two records the same paper?"*
+    /// and says how sure it is, instead of pretending to measure meaning.
+    async fn compare_papers(&self, args: CompareArgs) -> Result<CallToolResult, McpError> {
+        let first = self.fetch_item(&args.first).await?;
+        let second = self.fetch_item(&args.second).await?;
+
+        let same_doi = match (&first.doi, &second.doi) {
+            (Some(a), Some(b)) => normalize_doi(a) == normalize_doi(b),
+            _ => false,
+        };
+        let same_title = normalize_title(&first.title) == normalize_title(&second.title);
+
+        let first_creators = creator_keys(&first.creators);
+        let second_creators = creator_keys(&second.creators);
+        let shared_creators: Vec<String> = first_creators
+            .iter()
+            .filter(|key| second_creators.contains(key))
+            .cloned()
+            .collect();
+
+        let shared_tags: Vec<String> = first
+            .tags
+            .iter()
+            .filter(|tag| second.tags.contains(tag))
+            .cloned()
+            .collect();
+        let only_in_first: Vec<String> = first
+            .tags
+            .iter()
+            .filter(|tag| !second.tags.contains(tag))
+            .cloned()
+            .collect();
+        let only_in_second: Vec<String> = second
+            .tags
+            .iter()
+            .filter(|tag| !first.tags.contains(tag))
+            .cloned()
+            .collect();
+
+        let year_delta = match (first.year, second.year) {
+            (Some(a), Some(b)) => Some(a - b),
+            _ => None,
+        };
+
+        // A shared DOI settles it. A shared title only settles it when the
+        // same people are on it.
+        let verdict = if same_doi || (same_title && !shared_creators.is_empty()) {
+            "same_paper"
+        } else if same_title {
+            "same_title"
+        } else {
+            "different"
+        };
+
+        Ok(text(json!({
+            "first": paper_summary(&first),
+            "second": paper_summary(&second),
+            "comparison": {
+                "same_doi": same_doi,
+                "same_title": same_title,
+                "same_type": first.item_type == second.item_type,
+                "year_delta": year_delta,
+                "shared_creators": shared_creators,
+                "shared_tags": shared_tags,
+                "only_in_first_tags": only_in_first,
+                "only_in_second_tags": only_in_second,
+            },
+            "verdict": verdict,
+        })))
+    }
+}
+
+/// The part of a paper the comparison is about.
+fn paper_summary(item: &scholara_models::Item) -> Value {
+    json!({
+        "id": item.id,
+        "title": item.title,
+        "year": item.year,
+        "doi": item.doi,
+        "creators": item.creators.iter().map(|c| c.family_name.clone()).collect::<Vec<_>>(),
+        "tags": item.tags,
+        "deep_link": deep_link(&item.id),
+    })
+}
+
+/// A title reduced to its letters and digits, in lower case.
+///
+/// "Attention Is All You Need." and "attention is all you need" are the
+/// same title as far as a duplicate check is concerned.
+fn normalize_title(title: &str) -> String {
+    title
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// A DOI reduced to its bare form, so `https://doi.org/10.1/x` and
+/// `10.1/X` are the same DOI.
+fn normalize_doi(doi: &str) -> String {
+    let trimmed = doi.trim();
+    let bare = trimmed
+        .strip_prefix("https://doi.org/")
+        .or_else(|| trimmed.strip_prefix("http://doi.org/"))
+        .or_else(|| trimmed.strip_prefix("doi:"))
+        .unwrap_or(trimmed);
+    bare.trim().to_lowercase()
+}
+
+/// The people of a paper, as comparable names.
+fn creator_keys(creators: &[scholara_models::Creator]) -> Vec<String> {
+    creators
+        .iter()
+        .map(|creator| {
+            let family = creator.family_name.trim().to_lowercase();
+            if family.is_empty() {
+                creator.given_name.trim().to_lowercase()
+            } else {
+                family
+            }
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 fn internal(msg: impl Into<std::borrow::Cow<'static, str>>) -> McpError {
@@ -184,6 +309,14 @@ struct GraphArgs {
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
 struct ExportArgs {
     ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+struct CompareArgs {
+    /// The id of the first paper.
+    first: String,
+    /// The id of the second paper.
+    second: String,
 }
 
 fn tool_def<T: schemars::JsonSchema>(name: &'static str, description: &'static str) -> Tool {
@@ -238,7 +371,10 @@ impl ServerHandler for ScholaraMcp {
                 ),
                 tool_def::<Value>("create_annotation", "Annotate an item (v0: unimplemented)"),
                 tool_def::<ExportArgs>("export_bibliography", "Export items as BibLaTeX"),
-                tool_def::<Value>("compare_papers", "Compare two papers (v0: unimplemented)"),
+                tool_def::<CompareArgs>(
+                    "compare_papers",
+                    "Compare two papers by DOI, title, year, creators and tags, and say whether they are the same paper",
+                ),
             ],
             ..Default::default()
         })
@@ -261,9 +397,7 @@ impl ServerHandler for ScholaraMcp {
                 "unimplemented in v0: annotation store (spec 01 follow-up)",
             )),
             "export_bibliography" => self.export_bibliography(parse(request.arguments)?).await,
-            "compare_papers" => Err(internal(
-                "unimplemented in v0: int8 embeddings land with scholara-ai (spec 02)",
-            )),
+            "compare_papers" => self.compare_papers(parse(request.arguments)?).await,
             other => Err(McpError::invalid_params(
                 format!("unknown tool {other}"),
                 None,

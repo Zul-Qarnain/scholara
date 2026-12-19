@@ -68,6 +68,24 @@ enum Cmd {
         #[arg(long)]
         parent: Option<String>,
     },
+    /// Search the library.
+    ///
+    /// Without `--semantic` this is the same text search the app does.
+    /// With `--semantic` the papers are ranked by how close their embedding
+    /// is to the query — no model download, no network, all local.
+    Search {
+        /// The words to look for.
+        query: String,
+        /// Rank by embedding similarity instead of the text index.
+        #[arg(long)]
+        semantic: bool,
+        /// How many results to print.
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// How many papers to scan in a semantic search.
+        #[arg(long, default_value_t = 500)]
+        scan: usize,
+    },
 }
 
 /// Where a mutation is routed.
@@ -294,7 +312,124 @@ async fn main() {
                 }
             }
         }
+        Cmd::Search {
+            query,
+            semantic,
+            limit,
+            scan,
+        } => {
+            let filter = ItemFilter {
+                query: (!semantic).then(|| query.clone()),
+                ..Default::default()
+            };
+            let engine = scholara_core::AppEngine::open_ro(&ctx.db).unwrap_or_else(|e| {
+                eprintln!(
+                    "open db {} read-only: {e}\nhint: create it first with `scholara-d --db {}`",
+                    ctx.db.display(),
+                    ctx.db.display()
+                );
+                std::process::exit(1);
+            });
+
+            if !semantic {
+                // The plain search is the app's own: the text index.
+                match engine.list_items(None, limit.clamp(1, 200), &filter) {
+                    Ok(page) => println!("{}", serde_json::to_string_pretty(&page).unwrap()),
+                    Err(e) => {
+                        eprintln!("search: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+
+            // The semantic search reads the library and ranks it by the
+            // similarity of the embeddings. It is a read: the daemon keeps
+            // the single write connection.
+            let hits = match semantic_search(&engine, &query, limit, scan) {
+                Ok(hits) => hits,
+                Err(e) => {
+                    eprintln!("search: {e}");
+                    std::process::exit(1);
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&hits).unwrap());
+        }
     }
+}
+
+/// Rank the library by how close each paper is to the query.
+///
+/// The embedding is deterministic and local: the title and the abstract of
+/// each paper are hashed into a 384-dim int8 vector, and the papers are
+/// ordered by the cosine similarity to the query's vector. It is not a
+/// neural encoder — paraphrases that share no words are still missed — but
+/// it needs no model, no download and no network.
+fn semantic_search(
+    engine: &scholara_core::AppEngine,
+    query: &str,
+    limit: usize,
+    scan: usize,
+) -> Result<Vec<serde_json::Value>, String> {
+    let query_vector = scholara_ai::embed(query);
+    let mut hits: Vec<(f32, serde_json::Value)> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut seen = 0usize;
+
+    while seen < scan {
+        let page = engine
+            .list_items(cursor.as_deref(), 200, &ItemFilter::default())
+            .map_err(|e| e.to_string())?;
+        if page.items.is_empty() {
+            break;
+        }
+        for summary in &page.items {
+            if seen >= scan {
+                break;
+            }
+            seen += 1;
+            // The abstract is only in the full record, so it is fetched per
+            // paper; the list itself stays cheap.
+            let Ok(Some(item)) = engine.get_item(&summary.id) else {
+                continue;
+            };
+            let mut text = item.title.clone();
+            if let Some(abstract_text) = &item.abstract_text {
+                text.push(' ');
+                text.push_str(abstract_text);
+            }
+            let score = scholara_ai::cosine_similarity(&query_vector, &scholara_ai::embed(&text));
+            hits.push((
+                score,
+                serde_json::json!({
+                    "id": item.id,
+                    "title": item.title,
+                    "year": item.year,
+                    "creators": summary.creators,
+                    "score": score,
+                    "deep_link": deep_link(&item.id),
+                }),
+            ));
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+
+    // The best match first; the id breaks ties so the order is stable.
+    hits.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                a.1["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .cmp(b.1["id"].as_str().unwrap_or_default())
+            })
+    });
+    hits.truncate(limit);
+    Ok(hits.into_iter().map(|(_, hit)| hit).collect())
 }
 
 /// Build the mutation writer: the daemon over IPC, or this process when

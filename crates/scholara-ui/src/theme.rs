@@ -294,8 +294,12 @@ mod tests {
         let ink = ThemeId::Ink.palette();
         assert_ne!(midnight.app_bg, parchment.app_bg);
         assert_ne!(midnight.app_bg, ink.app_bg);
-        assert!(!midnight.is_dark);
-        assert!(parchment.is_dark);
+        // Midnight and Ink are the dark schemes, Parchment is the light one.
+        // The test used to claim the opposite, and it never caught it: the
+        // desktop crate was excluded from the headless gate, so its tests
+        // were never run.
+        assert!(midnight.is_dark);
+        assert!(!parchment.is_dark);
         assert!(ink.is_dark);
     }
 

@@ -17,15 +17,18 @@
   <a href="https://github.com/Zul-Qarnain/scholara/actions/workflows/ci.yml"><img src="https://github.com/Zul-Qarnain/scholara/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/version-0.1.0--alpha.1-orange.svg" alt="0.1.0-alpha.1" />
-  <img src="https://img.shields.io/badge/platforms-linux_%7C_windows_%7C_macos-lightgrey.svg" alt="platforms" />
+  <img src="https://img.shields.io/badge/desktop-linux_(AppImage)-lightgrey.svg" alt="desktop platforms" />
+  <a href="https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.1"><img src="https://img.shields.io/badge/download-AppImage-blue.svg" alt="Download" /></a>
 </p>
 
 > **Alpha status (v0.1.0-alpha.1).** The native desktop app is real: a GPUI
 > window over a live SQLite library, with a native PDFium reader, a command
-> palette, favorites, notes, attachments and an op-log sync modal. The headless
-> core — database, sync, CLI, daemon, IPC, ingest and MCP server — is covered by
-> 86 tests. The browser connector, the embeddings pipeline and three MCP tools
-> are still stubs. See [Limitations](#limitations--roadmap) before adopting.
+> palette, favorites, notes, attachments, three themes and a Zotero import. The
+> headless core — database, sync, CLI, daemon, IPC, ingest and MCP server — is
+> covered by **92 tests**, plus 9 more for the desktop crate's theme, logo and
+> settings helpers. The browser connector, the embeddings pipeline and three MCP
+> tools are still stubs. See [Limitations](#limitations--roadmap) before
+> adopting.
 
 ---
 
@@ -33,7 +36,7 @@
 
 | Area | Status | Notes |
 |---|---|---|
-| **Desktop app (GPUI)** | ✅ Working | Native 3-pane window: library sidebar, paper list, inspector |
+| **Desktop app (GPUI)** | ✅ Working | Native 3-pane window: library sidebar, paper list, inspector (Linux AppImage today) |
 | **Brand mark** | ✅ Working | The real Scholara mark, drawn by GPUI and re-coloured per theme |
 | **Themes** | ✅ Working | Midnight / Parchment / Ink, picked in Settings and remembered on the device |
 | **PDF reader** | ✅ Working | PDFium tiles, 32 MB LRU cache, zoom, page jump, highlight |
@@ -46,16 +49,25 @@
 | **HLC op-log + LWW sync** | ✅ Working | Deterministic convergence, tombstones, batch replay |
 | **Favorites / Notes / Attachments** | ✅ Working | Persisted through the daemon, not the UI process |
 | **CLI** | ✅ Working | `scholara` + `scholara-d` |
-| **MCP server** | ⚠️ Partial | 5 of 8 tools live; see below |
+| **MCP server** | ⚠️ Partial | 6 of 8 tools live; the other two return an explicit error |
 | **Metadata resolvers** | ✅ Working | CrossRef, arXiv, OpenAlex (mock-tested) |
 | **BibLaTeX export** | ✅ Working | Stable cite keys |
 | **Zotero import** | ✅ Working | From the desktop app's **Import** button: items, creators, tags and PDFs |
-| **Embeddings / semantic search** | 🚧 Stub | Needs the `scholara-ai` pipeline |
+| **Similarity search** | ✅ Working | `scholara search --semantic`: local, deterministic embeddings, cosine ranking — no model download |
 | **Browser connector** | 🚧 Stub | Spec 05 |
 
 MCP tools: `search_library` ✅, `get_item` ✅, `add_paper` ✅,
-`get_citation_graph` ✅ (node-only), `export_bibliography` ✅,
-`get_paper_chunks` 🚧, `create_annotation` 🚧, `compare_papers` 🚧.
+`get_citation_graph` ✅ (in-process graph only), `export_bibliography` ✅,
+`compare_papers` ✅ (compares two papers by DOI, title, year, creators and
+tags, and says whether they are the same paper), `get_paper_chunks` 🚧,
+`create_annotation` 🚧 — the last two answer with an explicit "not
+implemented in v0" error instead of pretending to work.
+
+**What is not usable yet**, in one place: no browser connector, no sync
+transports beyond the in-process API, no RSS feeds, group libraries, saved
+searches or plugins. The similarity search is a bootstrap: the embeddings are
+deterministic feature hashes, so exact words match well but a paraphrase with
+no shared words is still missed — a neural encoder is the next step.
 
 ---
 
@@ -186,9 +198,14 @@ export LD_LIBRARY_PATH=/path/to/pdfium/lib:$LD_LIBRARY_PATH
 ./target/release/scholara-desktop --db ~/library.sqlite
 ```
 
-**One-command dev environment (GitHub Codespaces, 2-core friendly):**
-open the repo → *Code → Codespaces → Create codespace*. Everything
-compiles remotely; nothing heavy runs on your machine.
+**Building without a local machine:** every push runs the whole gate on
+GitHub Actions — format, clippy and the test suite on ubuntu, windows and
+macos, and a second workflow builds the desktop app, runs the real window
+under Xvfb and packages the AppImage. Open the **Actions** tab to read the
+result; nothing heavy has to run on your machine.
+
+A Codespace still works for interactive work (open the repo → *Code →
+Codespaces → Create codespace*), but it is not needed for the build.
 
 > **No Python package.** Scholara is pure Rust by design (RAM discipline:
 > 12–25 MB headless). There is no Python API to install. Distributable
@@ -237,6 +254,15 @@ or `$SCHOLARA_DB`.
 
 ### CLI
 
+| Command | What it does |
+|---|---|
+| `scholara add "TITLE" [--kind preprint\|journal_article\|book] [--year Y]` | Adds a paper |
+| `scholara list [--query Q] [--limit N]` | Lists papers as JSON (keyset pages) |
+| `scholara delete <id>` | Soft-deletes a paper (tombstone + op-log) |
+| `scholara collection "NAME" [--parent ID]` | Creates or updates a collection |
+| `scholara serve [--socket PATH]` | Runs the IPC daemon in the foreground |
+| `scholara search "TEXT" [--semantic] [--limit N]` | Searches the library; `--semantic` ranks by embedding similarity |
+
 ```bash
 $ scholara --db library.sqlite add "Deep Learning" --kind preprint --year 2016
 {"deep_link":"scholara://item/01M90…","hlc":"1796395…","id":"01M90…"}
@@ -247,6 +273,9 @@ $ scholara --db library.sqlite list --query deep
   "next_cursor": null
 }
 ```
+
+Every mutation goes to the running daemon over IPC. Pass `--standalone` when
+no daemon is running and this process should be the single writer.
 
 ### Daemon (single writer) and IPC
 
@@ -305,11 +334,15 @@ This is an **alpha**, not production software:
 
 - PDFium is a run-time shared library, not vendored into the source tree
   (it *is* bundled in the AppImage).
-- No `#[gpui::test]` coverage for `crates/scholara-ui`; the window is
-  instead built, linted and smoke-tested under Xvfb by the `desktop`
-  workflow, but there is still no automated test of its behaviour.
+- No `#[gpui::test]` coverage for `crates/scholara-ui`: the window is built,
+  linted and smoke-tested under Xvfb by the `desktop` workflow, and the
+  theme/logo/settings helpers have unit tests, but there is still no
+  automated test of the window's behaviour.
 - Duplicate detection groups by DOI and by normalised title; it does not yet
   compare author lists or publication years.
+- The similarity search uses deterministic feature-hashed embeddings (384-dim
+  int8). It needs no model and no network, but it matches words, not meaning:
+  a paraphrase that shares no words with the query is not found.
 - The `Year ↓` sort reads `COALESCE(year, 0)`, which is not indexed; it is
   the first thing that will slow down on a very large library.
 - Attachments are not written to the op-log, so they do not travel through
@@ -327,8 +360,9 @@ This is an **alpha**, not production software:
   parts of Zotero that are not a local-first library.
 
 Roadmap order: embeddings pipeline → browser connector → sync transports →
-publishing to GitHub Releases. Tracked in [`CHANGELOG.md`](CHANGELOG.md)
-and the specs.
+plugin support. GitHub Releases publishing is done: a tagged build attaches
+the AppImage to the release automatically. Tracked in
+[`CHANGELOG.md`](CHANGELOG.md) and the specs.
 
 ---
 
