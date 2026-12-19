@@ -9,8 +9,8 @@ use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use scholara_models::{
-    Annotation, Attachment, Collection, CollectionCount, Creator, Item, ItemFilter, ItemSort,
-    ItemSummary, Note, OpLogEntry, Page, SidebarCounts, TagCount,
+    Annotation, Attachment, Collection, CollectionCount, Creator, DuplicateGroup, DuplicateMatch,
+    Item, ItemFilter, ItemSort, ItemSummary, Note, OpLogEntry, Page, SidebarCounts, TagCount,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
@@ -344,6 +344,48 @@ fn escape_like(q: &str) -> String {
             out.push('\\');
         }
         out.push(ch);
+    }
+    out
+}
+
+/// Normalise a DOI so the same paper always produces the same key.
+///
+/// `10.1000/xyz`, `https://doi.org/10.1000/xyz` and `DOI: 10.1000/XYZ` are
+/// one paper, so the prefix, the label and the case are all dropped.
+fn normalise_doi(doi: &str) -> String {
+    let mut out = doi.trim().to_ascii_lowercase();
+    for prefix in ["https://doi.org/", "http://doi.org/", "https://dx.doi.org/"] {
+        if let Some(rest) = out.strip_prefix(prefix) {
+            out = rest.to_string();
+            break;
+        }
+    }
+    if let Some(rest) = out.strip_prefix("doi:") {
+        out = rest.to_string();
+    }
+    out.trim().to_string()
+}
+
+/// Normalise a title so two records of the same paper produce the same key.
+///
+/// Case, punctuation and spacing are all noise here: "Attention Is All You
+/// Need", "attention is all you need." and "Attention  is  all you need"
+/// are one paper.
+fn normalise_title(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut pending_space = false;
+    for ch in title.chars() {
+        if ch.is_alphanumeric() {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+        } else {
+            pending_space = true;
+        }
     }
     out
 }
@@ -865,6 +907,41 @@ impl LibraryDb {
             node_id: self.node_id.clone(),
             entity: "collections".to_owned(),
             entity_id: col.id.clone(),
+            op: serde_json::from_str(&op_json)?,
+            ts: ms,
+        })
+    }
+
+    /// Delete a collection and the item links that point at it.
+    ///
+    /// The papers themselves are NOT touched — a collection is a filing
+    /// decision, not the paper. The links are removed explicitly (rather
+    /// than leaning on `ON DELETE CASCADE`) so the delete is the same
+    /// whether or not foreign keys happen to be enforced on this connection.
+    ///
+    /// The `op_log` row makes the delete travel to the other devices, so
+    /// they drop the collection too.
+    pub fn delete_collection(&mut self, id: &str, now_millis: i64) -> Result<OpLogEntry, DbError> {
+        let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+        let op_json = serde_json::json!({"op": "delete", "id": id, "at": now_millis}).to_string();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM item_collections WHERE collection_id = ?1",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM collections WHERE id = ?1", params![id])?;
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts) VALUES (?1,?2,'collections',?3,?4,?5)",
+            params![hlc, self.node_id, id, op_json, ms],
+        )?;
+        tx.commit()?;
+        Ok(OpLogEntry {
+            hlc,
+            node_id: self.node_id.clone(),
+            entity: "collections".to_owned(),
+            entity_id: id.to_owned(),
             op: serde_json::from_str(&op_json)?,
             ts: ms,
         })
@@ -1488,6 +1565,156 @@ impl LibraryDb {
         Ok(out)
     }
 
+    /// Groups of records that look like the same paper.
+    ///
+    /// Zotero calls this its "duplicate items" view. Two records are
+    /// duplicates when they carry the same DOI; when they have no DOI, they
+    /// are duplicates when their titles are the same once case, punctuation
+    /// and spacing are ignored.
+    ///
+    /// The DOI wins: a pair that shares a DOI is reported once, as a DOI
+    /// group, and never again as a title group.
+    ///
+    /// Only the identifying columns are read for the whole library; the
+    /// full list rows are fetched afterwards for the records that actually
+    /// turned out to be duplicates, so the scan stays cheap.
+    pub fn find_duplicates(&self) -> Result<Vec<DuplicateGroup>, DbError> {
+        // One cheap pass over the live records: what could they be grouped
+        // by? Titles and DOIs are all that is needed to find the groups.
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, title, doi FROM items WHERE deleted = 0 ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+
+        let mut by_doi: Vec<(String, Vec<String>)> = Vec::new();
+        let mut by_title: Vec<(String, Vec<String>)> = Vec::new();
+        let mut doi_index: Vec<(String, usize)> = Vec::new();
+        let mut title_index: Vec<(String, usize)> = Vec::new();
+        // The records that already belong to a DOI group must not be
+        // reported a second time as a title group.
+        let mut in_doi_group: Vec<String> = Vec::new();
+
+        for row in rows {
+            let (id, title, doi) = row?;
+            if let Some(doi) = doi.as_deref().map(normalise_doi)
+                && !doi.is_empty()
+            {
+                match doi_index.iter().find(|(key, _)| key == &doi) {
+                    Some(&(_, at)) => by_doi[at].1.push(id.clone()),
+                    None => {
+                        doi_index.push((doi.clone(), by_doi.len()));
+                        by_doi.push((doi, vec![id.clone()]));
+                    }
+                }
+                in_doi_group.push(id);
+                continue;
+            }
+            let key = normalise_title(&title);
+            if key.is_empty() {
+                continue;
+            }
+            match title_index.iter().find(|(other, _)| other == &key) {
+                Some(&(_, at)) => by_title[at].1.push(id),
+                None => {
+                    title_index.push((key.clone(), by_title.len()));
+                    by_title.push((key, vec![id]));
+                }
+            }
+        }
+
+        let mut groups: Vec<DuplicateGroup> = Vec::new();
+        for (key, ids) in by_doi {
+            if ids.len() < 2 {
+                continue;
+            }
+            groups.push(DuplicateGroup {
+                key,
+                matched_on: DuplicateMatch::Doi,
+                items: self.item_summaries_by_ids(&ids)?,
+            });
+        }
+        for (key, ids) in by_title {
+            if ids.len() < 2 {
+                continue;
+            }
+            // Skip the records a DOI group already reported.
+            let ids: Vec<String> = ids
+                .into_iter()
+                .filter(|id| !in_doi_group.contains(id))
+                .collect();
+            if ids.len() < 2 {
+                continue;
+            }
+            groups.push(DuplicateGroup {
+                key,
+                matched_on: DuplicateMatch::Title,
+                items: self.item_summaries_by_ids(&ids)?,
+            });
+        }
+        Ok(groups)
+    }
+
+    /// The list rows of the given records, in the order the ids came in.
+    fn item_summaries_by_ids(&self, ids: &[String]) -> Result<Vec<ItemSummary>, DbError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = ids
+            .iter()
+            .enumerate()
+            .map(|(n, _)| format!("?{}", n + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT i.id, i.item_type, i.title, i.year,
+                    COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators,
+                    i.is_favorite,
+                    COALESCE((SELECT GROUP_CONCAT(t.tag, ', ') FROM item_tags t WHERE t.item_id = i.id), '') AS tags
+             FROM items i
+             LEFT JOIN item_creators ic ON ic.item_id = i.id
+             LEFT JOIN creators c ON c.id = ic.creator_id
+             WHERE i.id IN ({placeholders})
+             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::ToSql> =
+            ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        let rows = stmt.query_map(params.as_slice(), |r| {
+            let type_str: String = r.get(1)?;
+            Ok(ItemSummary {
+                id: r.get(0)?,
+                item_type: type_str.parse().expect("ItemType parse is infallible"),
+                title: r.get(2)?,
+                year: r.get(3)?,
+                creators: r.get(4)?,
+                is_favorite: r.get::<_, i64>(5)? != 0,
+                tags: r
+                    .get::<_, String>(6)?
+                    .split(", ")
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            })
+        })?;
+        let mut found: Vec<ItemSummary> = Vec::new();
+        for row in rows {
+            found.push(row?);
+        }
+        // Keep the order the caller asked for (oldest record first).
+        found.sort_by_key(|item| {
+            ids.iter()
+                .position(|id| id == &item.id)
+                .unwrap_or(usize::MAX)
+        });
+        Ok(found)
+    }
+
     /// Live counts for the left sidebar: totals, favourites, unfiled items,
     /// and per-collection / per-tag counts.
     ///
@@ -1742,6 +1969,106 @@ mod tests {
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), 5);
+    }
+
+    #[test]
+    fn duplicates_are_grouped_by_doi_and_by_title() {
+        let mut t = TempDb::new();
+
+        // Two records that share a DOI — the strongest signal.
+        let mut a = sample("Deep Learning", None);
+        a.doi = Some("10.1000/xyz".into());
+        let mut b = sample("Deep Learning, revisited", None);
+        b.doi = Some("https://doi.org/10.1000/XYZ".into());
+        t.db.insert_item(&a).unwrap();
+        t.db.insert_item(&b).unwrap();
+
+        // Two records whose titles differ only in case and punctuation.
+        let mut c = sample("Cooking Basics", None);
+        c.doi = None;
+        let mut d = sample("cooking  basics.", None);
+        d.doi = None;
+        t.db.insert_item(&c).unwrap();
+        t.db.insert_item(&d).unwrap();
+
+        // A paper that is alone is never a duplicate.
+        t.db.insert_item(&sample("Something Else", None)).unwrap();
+
+        let groups = t.db.find_duplicates().unwrap();
+        assert_eq!(groups.len(), 2);
+
+        let doi_group = groups
+            .iter()
+            .find(|g| g.matched_on == DuplicateMatch::Doi)
+            .expect("a DOI group");
+        assert_eq!(doi_group.key, "10.1000/xyz");
+        assert_eq!(doi_group.items.len(), 2);
+
+        let title_group = groups
+            .iter()
+            .find(|g| g.matched_on == DuplicateMatch::Title)
+            .expect("a title group");
+        assert_eq!(title_group.key, "cooking basics");
+        assert_eq!(title_group.items.len(), 2);
+    }
+
+    #[test]
+    fn a_deleted_record_is_not_a_duplicate() {
+        let mut t = TempDb::new();
+        let mut a = sample("Deep Learning", None);
+        a.doi = Some("10.1000/xyz".into());
+        let mut b = sample("Deep Learning", None);
+        b.doi = Some("10.1000/xyz".into());
+        let id = b.id.clone();
+        t.db.insert_item(&a).unwrap();
+        t.db.insert_item(&b).unwrap();
+        assert_eq!(t.db.find_duplicates().unwrap().len(), 1);
+
+        t.db.delete_item(&id, 1_700_000_000_000).unwrap();
+        assert!(t.db.find_duplicates().unwrap().is_empty());
+    }
+
+    #[test]
+    fn deleting_a_collection_keeps_the_papers() {
+        let mut t = TempDb::new();
+        let item = sample("Deep Learning", None);
+        let item_id = item.id.clone();
+        t.db.insert_item(&item).unwrap();
+
+        let col = Collection {
+            id: ulid::Ulid::new().to_string(),
+            name: "Machine Learning".into(),
+            parent_id: None,
+        };
+        t.db.upsert_collection(&col, 1_700_000_000_000).unwrap();
+        let mut linked = sample("Deep Learning", None);
+        linked.collections.push(col.id.clone());
+        t.db.insert_item(&linked).unwrap();
+
+        assert_eq!(t.db.list_collections().unwrap().len(), 1);
+
+        t.db.delete_collection(&col.id, 1_700_000_000_001).unwrap();
+
+        // The collection is gone ...
+        assert!(t.db.list_collections().unwrap().is_empty());
+        // ... the papers are not ...
+        let f = ItemFilter::default();
+        assert_eq!(t.db.list_items_keyset(None, 10, &f).unwrap().items.len(), 2);
+        // ... and no link points at it any more.
+        assert!(
+            t.db.list_items_keyset(
+                None,
+                10,
+                &ItemFilter {
+                    collection_id: Some(col.id.clone()),
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .items
+            .is_empty()
+        );
+        assert!(t.db.get_item(&item_id).unwrap().is_some());
     }
 
     #[test]

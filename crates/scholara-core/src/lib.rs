@@ -169,6 +169,35 @@ impl AppEngine {
         Ok(entry)
     }
 
+    /// Delete a collection; broadcasts `collection.deleted`.
+    ///
+    /// The papers in it stay in the library — only the filing decision is
+    /// undone.
+    pub fn delete_collection(&self, id: &str, now_millis: i64) -> Result<OpLogEntry, CoreError> {
+        let entry = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .delete_collection(id, now_millis)?;
+        let _ = self.events.send(DomainEvent {
+            kind: "collection.deleted".into(),
+            entity_id: entry.entity_id.clone(),
+            hlc: entry.hlc.clone(),
+        });
+        Ok(entry)
+    }
+
+    /// The groups of records that look like the same paper.
+    ///
+    /// This is a read, so it is served straight from the database.
+    pub fn find_duplicates(&self) -> Result<Vec<scholara_models::DuplicateGroup>, CoreError> {
+        Ok(self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .find_duplicates()?)
+    }
+
     /// Keyset item listing (delegates to `LibraryDb`; never full-scans).
     /// Save a highlight / annotation.
     ///

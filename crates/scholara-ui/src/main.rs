@@ -68,9 +68,12 @@ fn main() -> anyhow::Result<()> {
     let pdf_path = pdf_path.clone();
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_comp::init(cx);
-        // The shell is dark slate (docs/app-ui-mockup.png); the component
-        // library defaults to a light theme.
-        gpui_comp::theme::Theme::change(gpui_comp::theme::ThemeMode::Dark, None, cx);
+        // The scheme the user picked last time. It is applied before the
+        // window opens, so the app never flashes the wrong colours; the
+        // default is the dark-slate scheme of docs/app-ui-mockup.png.
+        let saved = scholara_ui::settings::load();
+        scholara_ui::theme::set_active_theme(saved.theme);
+        gpui_comp::theme::Theme::change(scholara_ui::theme::component_theme_mode(), None, cx);
         let fonts = resolve_fonts(cx);
 
         let options = gpui::WindowOptions {

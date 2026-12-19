@@ -10,8 +10,13 @@
 
 pub mod app;
 pub mod library;
+pub mod logo;
 pub mod palette;
 pub mod pdf;
+pub mod settings;
+pub mod theme;
 
 pub use app::{ScholaraApp, Scope, Workspace};
 pub use pdf::{PdfPane, socket_path};
+pub use settings::Settings;
+pub use theme::{Palette, ThemeId};

@@ -1,0 +1,144 @@
+name: desktop
+
+# The desktop app (GPUI) is a Linux-first, native window. It is built and
+# smoke-tested here on every push to `main`, and packaged as an AppImage.
+#
+# The Codespace used to do this job; GitHub Actions does it now, so the
+# pipeline no longer depends on a machine that can be shut down.
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+  schedule:
+    # Rebuild the AppImage weekly, so a broken packaging script is caught
+    # even on a quiet repository.
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The PDF reader links against PDFium at run time.
+  PDFIUM_DIR: ${{ github.workspace }}/.pdfium
+
+jobs:
+  build:
+    name: build + headless smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+
+      - name: Install the desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev libfontconfig1-dev libfreetype6-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libxcb1-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev \
+            libudev-dev xvfb imagemagick x11-utils xdotool
+
+      - name: Cache PDFium
+        run: |
+          set -euo pipefail
+          mkdir -p "$PDFIUM_DIR"
+          curl -fsSL -o /tmp/pdfium.tgz \
+            https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-linux-x64.tgz
+          tar xzf /tmp/pdfium.tgz -C "$PDFIUM_DIR" --strip-components=1
+          ls -la "$PDFIUM_DIR/lib"
+
+      - name: Clippy (the desktop crate is linted here, not in the headless gate)
+        run: cargo clippy -p scholara-ui --all-targets -- -D warnings
+
+      - name: Build the desktop app, the daemon and the CLI
+        run: cargo build --release -p scholara-ui --bin scholara-desktop -p scholara-cli
+        env:
+          SCHOLARA_PDFIUM_LIB: ${{ env.PDFIUM_DIR }}/lib
+
+      - name: Smoke-test the window under Xvfb
+        run: scripts/smoke-test.sh
+        env:
+          LD_LIBRARY_PATH: ${{ env.PDFIUM_DIR }}/lib
+          SCHOLARA_PDFIUM_LIB: ${{ env.PDFIUM_DIR }}/lib
+
+      - name: Upload the screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-screenshots
+          path: dist/screenshots/*.png
+          if-no-files-found: warn
+          retention-days: 30
+
+  appimage:
+    name: package the Linux AppImage
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+
+      - name: Install the packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev libfontconfig1-dev libfreetype6-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libxcb1-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev \
+            libudev-dev squashfs-tools desktop-file-utils file
+
+      - name: Cache PDFium
+        run: |
+          set -euo pipefail
+          mkdir -p "$PDFIUM_DIR"
+          curl -fsSL -o /tmp/pdfium.tgz \
+            https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-linux-x64.tgz
+          tar xzf /tmp/pdfium.tgz -C "$PDFIUM_DIR" --strip-components=1
+
+      - name: Fetch the AppImage runtime
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/runtime-x86_64 \
+            https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
+          chmod +x /tmp/runtime-x86_64
+          /tmp/runtime-x86_64 --appimage-version 2>/dev/null || true
+
+      - name: Package
+        run: scripts/package-appimage.sh dist
+        env:
+          APPIMAGE_RUNTIME: /tmp/runtime-x86_64
+          SCHOLARA_PDFIUM_LIB: ${{ env.PDFIUM_DIR }}/lib
+
+      - name: Check the image
+        run: |
+          set -euo pipefail
+          IMAGE="$(ls dist/Scholara-*.AppImage)"
+          ls -lh "$IMAGE"
+          # The type-2 runtime finds its filesystem by the squashfs magic at
+          # the end of the file; extracting it proves both are in place.
+          chmod +x "$IMAGE"
+          (cd /tmp && rm -rf ai-check && mkdir ai-check && cd ai-check && "$IMAGE" --appimage-extract >/dev/null)
+          test -x /tmp/ai-check/squashfs-root/usr/bin/scholara-desktop
+          test -f /tmp/ai-check/squashfs-root/usr/lib/libpdfium.so
+          echo "the AppImage is well formed"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scholara-appimage
+          path: dist/Scholara-*.AppImage
+          if-no-files-found: error
+          retention-days: 30

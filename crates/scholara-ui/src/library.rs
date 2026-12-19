@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use scholara_db::{DbError, LibraryDb};
 use scholara_models::{
-    Annotation, Attachment, Collection, Item, ItemFilter, ItemSummary, Note, Page, SidebarCounts,
+    Annotation, Attachment, Collection, DuplicateGroup, Item, ItemFilter, ItemSummary, Note, Page,
+    SidebarCounts,
 };
 
 /// A read-only handle on the library database.
@@ -78,6 +79,14 @@ impl LibraryStore {
     /// All collections, for the sidebar tree.
     pub fn collections(&self) -> Result<Vec<Collection>, DbError> {
         self.with(|db| db.list_collections())
+    }
+
+    /// The groups of records that look like the same paper.
+    ///
+    /// This is a read, so it comes straight from the read-only handle; only
+    /// removing a record needs the daemon.
+    pub fn duplicates(&self) -> Result<Vec<DuplicateGroup>, DbError> {
+        self.with(|db| db.find_duplicates())
     }
 
     /// Files attached to an item.

@@ -17,11 +17,12 @@
 //! [`LibraryStore`] (read-only) and every mutation is a daemon round trip.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    Context, Div, Entity, Focusable, FontWeight, KeyBinding, Render, SharedString, Subscription,
-    Task, Window, div, px,
+    Context, Div, Entity, Focusable, FontWeight, ImageSource, KeyBinding, Render, RenderImage,
+    SharedString, Subscription, Task, Window, div, img, px,
 };
 use gpui_component::IndexPath;
 use gpui_component::clipboard::Clipboard;
@@ -30,13 +31,16 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::input::{Textarea, TextareaState};
 
 use scholara_models::{
-    Annotation, Attachment, Collection, Item, ItemFilter, ItemSort, ItemSummary, ItemType, Note,
-    SidebarCounts,
+    Annotation, Attachment, Collection, DuplicateGroup, Item, ItemFilter, ItemSort, ItemSummary,
+    ItemType, Note, SidebarCounts,
 };
 
 use crate::library::LibraryStore;
+use crate::logo;
 use crate::palette;
 use crate::pdf::{PdfPane, now_millis, socket_path};
+use crate::settings;
+use crate::theme::{self, ThemeId};
 
 // The action that opens the command palette.
 //
@@ -77,6 +81,10 @@ enum Modal {
     Sync,
     /// Search the library and run a command.
     CommandPalette,
+    /// Create a collection, or rename the one that is being renamed.
+    Collection,
+    /// Review the records that look like the same paper.
+    Duplicates,
 }
 
 /// What a row of the command palette does.
@@ -216,6 +224,49 @@ pub struct ScholaraApp {
     palette_actions: Vec<PaletteAction>,
     /// How many of the `palette_actions` belong to the papers group.
     palette_paper_count: usize,
+    /// The colour scheme the user picked.
+    theme: ThemeId,
+    /// The Scholara mark, drawn in the theme's colour.
+    logo: Arc<RenderImage>,
+    /// The collection form: the name of the collection.
+    collection_name: Entity<InputState>,
+    /// What the collection dialog is doing.
+    collection_mode: Option<CollectionMode>,
+    /// The last failure of the collection form.
+    collection_error: Option<String>,
+    /// The in-flight collection request.
+    collection_task: Option<Task<()>>,
+    /// The groups of records that look like the same paper.
+    duplicate_groups: Vec<DuplicateGroup>,
+    /// Whether the duplicate scan has run at least once.
+    duplicates_scanned: bool,
+    /// The in-flight duplicate scan.
+    duplicate_task: Option<Task<()>>,
+}
+
+/// What the collection dialog is for.
+///
+/// Creating and renaming a collection are the same operation on the wire
+/// (`library.collections.upsert`), but they read very differently to the
+/// user, so the dialog says which one it is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CollectionMode {
+    /// A new collection.
+    Create,
+    /// An existing collection, with its current name.
+    Rename {
+        /// The id of the collection.
+        id: String,
+        /// Its current name.
+        name: String,
+    },
+    /// An existing collection, waiting for confirmation.
+    Delete {
+        /// The id of the collection.
+        id: String,
+        /// Its name, so the confirmation can name it.
+        name: String,
+    },
 }
 
 impl ScholaraApp {
@@ -241,6 +292,10 @@ impl ScholaraApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/paper.pdf"));
         let sync_path =
             cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/peer-ops.jsonl"));
+        // The collection form keeps its own input state so the field can be
+        // reset when the dialog opens again.
+        let collection_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Collection name"));
         // The command palette keeps its own query, highlight and scroll
         // state; the shell only tells it what the rows are.
         let command_state = cx.new(|cx| CommandState::new(window, cx));
@@ -306,7 +361,24 @@ impl ScholaraApp {
             command_state,
             palette_actions: Vec::new(),
             palette_paper_count: 0,
+            theme: ThemeId::default(),
+            logo: logo::render(palette::logo_stroke()),
+            collection_name,
+            collection_mode: None,
+            collection_error: None,
+            collection_task: None,
+            duplicate_groups: Vec::new(),
+            duplicates_scanned: false,
+            duplicate_task: None,
         };
+
+        // The theme the user picked last time. It is applied before the
+        // first frame, so the window never flashes the wrong colours.
+        let saved = settings::load();
+        app.apply_theme(saved.theme, cx);
+        if let Err(e) = settings::save(&saved) {
+            tracing::warn!(error = %e, "could not save the settings");
+        }
 
         // Typing in the global search re-filters the library list.
         let subscription = cx.subscribe(&app.search, |this, _, event, cx| {
@@ -334,6 +406,234 @@ impl ScholaraApp {
     pub fn set_status_message(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.status_message = message.into();
         cx.notify();
+    }
+
+    /// Switch the shell to another colour scheme.
+    ///
+    /// The change is applied to the whole process: every painter asks the
+    /// active palette for its colours, so the whole window repaints in the
+    /// new scheme. The choice is written to the settings file, so it
+    /// survives a restart.
+    fn apply_theme(&mut self, id: ThemeId, cx: &mut Context<Self>) {
+        theme::set_active_theme(id);
+        self.theme = id;
+        // The component library draws its own widgets (inputs, buttons)
+        // from its own theme, so it has to follow the shell's light/dark
+        // choice.
+        gpui_component::theme::Theme::change(theme::component_theme_mode(), None, &mut *cx);
+        // The mark is drawn in the theme's colour, so it is redrawn too.
+        self.logo = logo::render(palette::logo_stroke());
+        cx.notify();
+    }
+
+    /// Pick a scheme and remember it.
+    fn choose_theme(&mut self, id: ThemeId, cx: &mut Context<Self>) {
+        self.apply_theme(id, cx);
+        let mut saved = settings::load();
+        saved.theme = id;
+        match settings::save(&saved) {
+            Ok(()) => {
+                self.status_message = format!("Theme: {}", id.label());
+            }
+            Err(e) => {
+                self.status_message = format!("Theme changed, but it could not be saved: {e}");
+            }
+        }
+        cx.notify();
+    }
+
+    /// Open the collection dialog for a new collection.
+    fn open_new_collection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.collection_mode = Some(CollectionMode::Create);
+        self.collection_error = None;
+        self.collection_name
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.modal = Some(Modal::Collection);
+        cx.notify();
+    }
+
+    /// Open the collection dialog to rename an existing collection.
+    fn open_rename_collection(
+        &mut self,
+        id: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.collection_mode = Some(CollectionMode::Rename {
+            id: id.clone(),
+            name: name.clone(),
+        });
+        self.collection_error = None;
+        self.collection_name
+            .update(cx, |state, cx| state.set_value(&name, window, cx));
+        self.modal = Some(Modal::Collection);
+        cx.notify();
+    }
+
+    /// Ask before deleting a collection.
+    ///
+    /// The papers in it are not deleted — only the collection is — but a
+    /// misclick that empties the sidebar is still worth a confirmation.
+    fn confirm_delete_collection(&mut self, id: String, name: String, cx: &mut Context<Self>) {
+        self.collection_mode = Some(CollectionMode::Delete { id, name });
+        self.collection_error = None;
+        self.modal = Some(Modal::Collection);
+        cx.notify();
+    }
+
+    /// Create or rename the collection the dialog is about.
+    ///
+    /// Both are an upsert: a rename keeps the id and the parent, and only
+    /// changes the name. The write goes to the daemon — the app never opens
+    /// `library.sqlite` for writing (AGENTS.md §3.2).
+    fn submit_collection(&mut self, cx: &mut Context<Self>) {
+        let name = self
+            .collection_name
+            .read_with(cx, |state, _| state.value().to_string());
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            self.collection_error = Some("Give the collection a name.".into());
+            cx.notify();
+            return;
+        }
+        let socket = socket_path();
+        let now = now_millis();
+        let mode = self
+            .collection_mode
+            .clone()
+            .unwrap_or(CollectionMode::Create);
+
+        let collection = match &mode {
+            CollectionMode::Create => Collection {
+                id: ulid(),
+                name,
+                parent_id: None,
+            },
+            CollectionMode::Rename { id, .. } => {
+                // Keep the parent it already has: an upsert writes the whole
+                // row, so a missing parent would move the collection to the
+                // top of the tree.
+                let parent_id = self
+                    .collections
+                    .iter()
+                    .find(|c| &c.id == id)
+                    .and_then(|c| c.parent_id.clone());
+                Collection {
+                    id: id.clone(),
+                    name,
+                    parent_id,
+                }
+            }
+            CollectionMode::Delete { .. } => {
+                self.submit_delete_collection(cx);
+                return;
+            }
+        };
+
+        let task = cx.spawn(async move |this, cx| {
+            let result = upsert_collection(&socket, &collection, now).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
+                match result {
+                    Ok(()) => {
+                        this.status_message = format!("Collection “{}” saved", collection.name);
+                        this.modal = None;
+                        this.reload(cx);
+                    }
+                    Err(e) => {
+                        this.collection_error = Some(format!("Could not save the collection: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.collection_task = Some(task);
+    }
+
+    /// Delete the collection the dialog is about to confirm.
+    fn submit_delete_collection(&mut self, cx: &mut Context<Self>) {
+        let Some(CollectionMode::Delete { id, name }) = self.collection_mode.clone() else {
+            return;
+        };
+        let socket = socket_path();
+        let now = now_millis();
+
+        let task = cx.spawn(async move |this, cx| {
+            let result = delete_collection(&socket, &id, now).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
+                match result {
+                    Ok(()) => {
+                        this.status_message = format!("Deleted the collection “{name}”");
+                        this.modal = None;
+                        // The deleted collection must not stay selected.
+                        if this.filter.collection_id.as_deref() == Some(id.as_str()) {
+                            this.filter.collection_id = None;
+                        }
+                        this.reload(cx);
+                    }
+                    Err(e) => {
+                        this.collection_error =
+                            Some(format!("Could not delete the collection: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.collection_task = Some(task);
+    }
+
+    /// Look for records that look like the same paper and show them.
+    fn open_duplicates(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            // The scan reads every title, so it runs on the background
+            // executor rather than on the UI thread.
+            let groups = cx
+                .background_executor()
+                .spawn(async move { store.duplicates() })
+                .await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
+                match groups {
+                    Ok(groups) => {
+                        this.duplicate_groups = groups;
+                        this.duplicates_scanned = true;
+                    }
+                    Err(e) => {
+                        this.status_message = format!("Could not look for duplicates: {e}");
+                    }
+                }
+                this.modal = Some(Modal::Duplicates);
+                cx.notify();
+            });
+        });
+        self.duplicate_task = Some(task);
+    }
+
+    /// Delete one of the records in a duplicate group.
+    fn delete_duplicate(&mut self, id: String, title: String, cx: &mut Context<Self>) {
+        let socket = socket_path();
+        let task = cx.spawn(async move |this, cx| {
+            let result = delete_item(&socket, &id).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
+                match result {
+                    Ok(()) => {
+                        this.status_message = format!("Removed “{title}”");
+                        this.duplicate_groups.retain_mut(|group| {
+                            group.items.retain(|item| item.id != id);
+                            !group.items.is_empty()
+                        });
+                        this.reload(cx);
+                    }
+                    Err(e) => {
+                        this.status_message = format!("Could not remove the record: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.duplicate_task = Some(task);
     }
 
     /// Open a PDF in the centre workspace.
@@ -733,6 +1033,8 @@ impl Render for ScholaraApp {
             Some(Modal::AttachPdf) => self.attach_pdf_modal(entity.clone(), cx),
             Some(Modal::Sync) => self.sync_modal(entity.clone(), cx),
             Some(Modal::CommandPalette) => self.command_palette_modal(cx),
+            Some(Modal::Collection) => self.collection_modal(entity.clone(), cx),
+            Some(Modal::Duplicates) => self.duplicates_modal(entity.clone(), cx),
             None => div()
                 .flex_1()
                 .flex()
@@ -785,16 +1087,22 @@ impl ScholaraApp {
                     .items_center()
                     .gap(px(10.))
                     .child(
+                        // The real Scholara mark — an "S" drawn from an open
+                        // book — in the theme's colour. It used to be a blue
+                        // square with the letter "S" in it, which was not
+                        // the logo and did not match it either.
                         div()
-                            .size(px(28.))
+                            .size(px(32.))
                             .rounded_md()
-                            .bg(palette::accent())
+                            .bg(palette::logo_badge_bg())
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(gpui::rgb(0x06121c))
-                            .font_weight(FontWeight::BOLD)
-                            .child("S"),
+                            .child(
+                                img(ImageSource::Render(self.logo.clone()))
+                                    .w(px(26.))
+                                    .h(px(26.)),
+                            ),
                     )
                     .child(
                         div()
@@ -1058,7 +1366,11 @@ impl ScholaraApp {
     }
 
     /// The settings dialog.
+    ///
+    /// It is a real preferences dialog now: the theme is picked here, the
+    /// change is applied at once and written to `settings.json`.
     fn settings_modal(&self, entity: Entity<ScholaraApp>, cx: &mut Context<Self>) -> Div {
+        let version = env!("CARGO_PKG_VERSION");
         let cache_bytes = self
             .pdf
             .as_ref()
@@ -1073,6 +1385,278 @@ impl ScholaraApp {
                 format!("{:.1} MB of 32 MB", cache_bytes as f64 / (1024.0 * 1024.0)),
             ),
         ];
+
+        // The theme picker: every scheme with a swatch of its own colours.
+        let mut theme_rows = div().flex().flex_col().gap(px(6.));
+        for id in ThemeId::ALL {
+            let active = self.theme == id;
+            let select_entity = entity.clone();
+            let swatch = id.palette();
+            theme_rows = theme_rows.child(
+                div()
+                    .id(format!("theme-{}", id.as_str()))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded_md()
+                    .bg(if active {
+                        palette::card_active_bg()
+                    } else {
+                        palette::card_bg()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette::accent()
+                    } else {
+                        palette::border()
+                    })
+                    .cursor_pointer()
+                    // The radio dot.
+                    .child(
+                        div()
+                            .size(px(12.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(palette::text_faint())
+                            .bg(if active {
+                                palette::accent()
+                            } else {
+                                gpui::rgba(0x00000000)
+                            }),
+                    )
+                    // A swatch of the scheme's own colours.
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .size(px(14.))
+                                    .rounded_sm()
+                                    .bg(swatch.app_bg)
+                                    .border_1()
+                                    .border_color(palette::border()),
+                            )
+                            .child(
+                                div()
+                                    .size(px(14.))
+                                    .rounded_sm()
+                                    .bg(swatch.panel_bg)
+                                    .border_1()
+                                    .border_color(palette::border()),
+                            )
+                            .child(
+                                div()
+                                    .size(px(14.))
+                                    .rounded_sm()
+                                    .bg(swatch.accent)
+                                    .border_1()
+                                    .border_color(palette::border()),
+                            )
+                            .child(
+                                div()
+                                    .size(px(14.))
+                                    .rounded_sm()
+                                    .bg(swatch.logo_stroke)
+                                    .border_1()
+                                    .border_color(palette::border()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(palette::text())
+                                    .child(id.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(palette::text_muted())
+                                    .child(id.description()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(if active {
+                                palette::accent()
+                            } else {
+                                palette::text_faint()
+                            })
+                            .child(if active { "Active" } else { "Use" }),
+                    )
+                    .on_click(move |_, _window, cx| {
+                        select_entity.update(cx, |this, cx| this.choose_theme(id, cx));
+                    }),
+            );
+        }
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(palette::app_bg())
+            .p(px(24.))
+            .child(
+                div()
+                    .w(px(520.))
+                    .p(px(20.))
+                    .rounded_lg()
+                    .bg(palette::panel_bg())
+                    .border_1()
+                    .border_color(palette::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        // The brand mark, big enough to be recognised — the
+                        // page fans that make it an open book are hairlines
+                        // at 20 pixels.
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .size(px(44.))
+                                    .rounded_md()
+                                    .bg(palette::logo_badge_bg())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        img(ImageSource::Render(self.logo.clone()))
+                                            .w(px(36.))
+                                            .h(px(36.)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("Settings"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(palette::text_faint())
+                                            .child(format!("Scholara v{version}")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(palette::text_faint())
+                            .child("APPEARANCE"),
+                    )
+                    .child(theme_rows)
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(palette::text_faint())
+                            .mt(px(6.))
+                            .child("ABOUT"),
+                    )
+                    .child({
+                        let mut list = div().flex().flex_col().gap(px(6.));
+                        for (label, value) in rows.iter() {
+                            list = list.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .text_size(px(11.))
+                                    .child(div().text_color(palette::text_faint()).child(*label))
+                                    .child(div().text_color(palette::text()).child(value.clone())),
+                            );
+                        }
+                        list
+                    })
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(palette::text_faint())
+                            .child("The theme is remembered in settings.json — it is a preference of this device, not library data.")
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .justify_end()
+                            .child(self.action_button(
+                                "btn-clear-cache",
+                                "Clear page cache",
+                                entity.clone(),
+                                |this, cx| {
+                                    if let Some(pane) = &this.pdf {
+                                        pane.update(cx, |pane, cx| pane.clear_cache(cx));
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.action_button(
+                                "btn-close-settings",
+                                "Close",
+                                entity.clone(),
+                                |this, cx| {
+                                    this.modal = None;
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            )
+    }
+
+    /// The collection dialog: create, rename or delete a collection.
+    ///
+    /// Zotero lets a collection be created, renamed and deleted from the
+    /// sidebar; this is that dialog. All three go through the daemon.
+    fn collection_modal(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> Div {
+        let mode = self
+            .collection_mode
+            .clone()
+            .unwrap_or(CollectionMode::Create);
+        let (title, body, confirm_label) = match &mode {
+            CollectionMode::Create => (
+                "New collection",
+                "A collection files your papers. The papers themselves stay where they are."
+                    .to_string(),
+                "Create",
+            ),
+            CollectionMode::Rename { name, .. } => (
+                "Rename collection",
+                format!("The collection “{name}” keeps its id and its papers."),
+                "Save",
+            ),
+            CollectionMode::Delete { name, .. } => (
+                "Delete collection",
+                format!(
+                    "Delete “{name}”? The papers in it stay in the library — only the collection goes."
+                ),
+                "Delete",
+            ),
+        };
 
         div()
             .flex_1()
@@ -1097,22 +1681,30 @@ impl ScholaraApp {
                         div()
                             .text_size(px(16.))
                             .font_weight(FontWeight::BOLD)
-                            .child("Settings"),
+                            .child(title),
                     )
-                    .child({
-                        let mut list = div().flex().flex_col().gap(px(6.));
-                        for (label, value) in rows.iter() {
-                            list = list.child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .justify_between()
-                                    .text_size(px(11.))
-                                    .child(div().text_color(palette::text_faint()).child(*label))
-                                    .child(div().text_color(palette::text()).child(value.clone())),
-                            );
-                        }
-                        list
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette::text_muted())
+                            .child(body),
+                    )
+                    .when(!matches!(mode, CollectionMode::Delete { .. }), |this| {
+                        this.child(Input::new(&self.collection_name).h(px(34.)))
+                    })
+                    .when(self.collection_error.is_some(), |this| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .p(px(8.))
+                                .rounded_md()
+                                .bg(palette::code_bg())
+                                .border_1()
+                                .border_color(palette::border())
+                                .text_size(px(11.))
+                                .text_color(palette::text_muted())
+                                .child(self.collection_error.clone().unwrap_or_default()),
+                        )
                     })
                     .child(
                         div()
@@ -1121,18 +1713,170 @@ impl ScholaraApp {
                             .gap(px(8.))
                             .justify_end()
                             .child(self.action_button(
-                                "btn-clear-cache",
-                                "Clear page cache",
+                                "btn-cancel-collection",
+                                "Cancel",
                                 entity.clone(),
                                 |this, cx| {
-                                    if let Some(pane) = &this.pdf {
-                                        pane.update(cx, |pane, cx| pane.clear_cache(cx));
-                                    }
+                                    this.modal = None;
                                     cx.notify();
                                 },
                             ))
                             .child(self.action_button(
-                                "btn-close-settings",
+                                "btn-confirm-collection",
+                                confirm_label,
+                                entity.clone(),
+                                |this, cx| this.submit_collection(cx),
+                            )),
+                    ),
+            )
+    }
+
+    /// The duplicates dialog: the records that look like the same paper.
+    ///
+    /// Zotero's "duplicate items" view. Two records are duplicates when
+    /// they share a DOI, or — when they have none — when their titles are
+    /// the same once case and punctuation are ignored.
+    fn duplicates_modal(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> Div {
+        let mut body = div().flex().flex_col().gap(px(8.));
+        if self.duplicate_groups.is_empty() {
+            body = body.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(palette::text_muted())
+                    .child("No duplicates found. Every record in this library looks distinct."),
+            );
+        }
+        for group in &self.duplicate_groups {
+            let matched = match group.matched_on {
+                scholara_models::DuplicateMatch::Doi => format!("same DOI · {}", group.key),
+                scholara_models::DuplicateMatch::Title => {
+                    format!("same title · {}", group.key)
+                }
+            };
+            let mut rows = div().flex().flex_col().gap(px(4.));
+            for item in &group.items {
+                let delete_entity = entity.clone();
+                let id = item.id.clone();
+                let title = item.title.clone();
+                rows = rows.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded_md()
+                        .bg(palette::card_bg())
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(11.))
+                                .text_color(palette::text())
+                                .child(item.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(palette::text_faint())
+                                .child(match item.year {
+                                    Some(year) => year.to_string(),
+                                    None => "—".to_string(),
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(format!("btn-dup-{}", id))
+                                .text_size(px(10.))
+                                .text_color(palette::accent())
+                                .cursor_pointer()
+                                .child("Remove")
+                                .on_click(move |_, _window, cx| {
+                                    delete_entity.update(cx, |this, cx| {
+                                        this.delete_duplicate(id.clone(), title.clone(), cx);
+                                    });
+                                }),
+                        ),
+                );
+            }
+            body = body.child(
+                div()
+                    .w_full()
+                    .p(px(10.))
+                    .rounded_md()
+                    .bg(palette::card_bg())
+                    .border_1()
+                    .border_color(palette::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(palette::text_faint())
+                            .child(matched),
+                    )
+                    .child(rows),
+            );
+        }
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(palette::app_bg())
+            .p(px(24.))
+            .child(
+                div()
+                    .w(px(620.))
+                    .max_h(px(560.))
+                    .p(px(20.))
+                    .rounded_lg()
+                    .bg(palette::panel_bg())
+                    .border_1()
+                    .border_color(palette::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Duplicate items"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette::text_muted())
+                            .child("Records that look like the same paper. Removing one keeps the other."),
+                    )
+                    .child(
+                        div()
+                            .id("duplicates-scroll")
+                            .w_full()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(body),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .justify_end()
+                            .child(self.action_button(
+                                "btn-rescan-duplicates",
+                                "Scan again",
+                                entity.clone(),
+                                |this, cx| this.open_duplicates(cx),
+                            ))
+                            .child(self.action_button(
+                                "btn-close-duplicates",
                                 "Close",
                                 entity.clone(),
                                 |this, cx| {
@@ -1601,6 +2345,15 @@ impl ScholaraApp {
             let id = collection.id.clone();
             let name = collection.name.clone();
             let active = active_collection.as_deref() == Some(collection.id.as_str());
+            // The two small actions on the row. They stop the click from
+            // bubbling up, so pressing "delete" does not also select the
+            // collection.
+            let rename_entity = entity.clone();
+            let rename_id = id.clone();
+            let rename_name = name.clone();
+            let delete_entity = entity.clone();
+            let delete_id = id.clone();
+            let delete_name = name.clone();
             div()
                 .id(format!("collection-{id}"))
                 .id(format!("collection-{}", collection.id))
@@ -1639,6 +2392,45 @@ impl ScholaraApp {
                         .text_size(px(11.))
                         .text_color(palette::text_faint())
                         .child(count.to_string()),
+                )
+                .child(
+                    div()
+                        .id(format!("collection-rename-{id}"))
+                        .w(px(16.))
+                        .text_size(px(10.))
+                        .text_color(palette::text_faint())
+                        .cursor_pointer()
+                        .child("✎")
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            rename_entity.update(cx, |this, cx| {
+                                this.open_rename_collection(
+                                    rename_id.clone(),
+                                    rename_name.clone(),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .child(
+                    div()
+                        .id(format!("collection-delete-{id}"))
+                        .w(px(16.))
+                        .text_size(px(10.))
+                        .text_color(palette::text_faint())
+                        .cursor_pointer()
+                        .child("✕")
+                        .on_click(move |_, _window, cx| {
+                            cx.stop_propagation();
+                            delete_entity.update(cx, |this, cx| {
+                                this.confirm_delete_collection(
+                                    delete_id.clone(),
+                                    delete_name.clone(),
+                                    cx,
+                                );
+                            });
+                        }),
                 )
                 .on_click(move |_, _window, cx| {
                     entity.update(cx, |this, cx| {
@@ -1749,14 +2541,85 @@ impl ScholaraApp {
                 counts.unfiled,
                 Scope::Unfiled,
             ))
+            // The records that look like the same paper — Zotero's
+            // "duplicate items" view.
+            .child({
+                let dup_entity = entity.clone();
+                let count = self.duplicate_groups.len() as i64;
+                let known = self.duplicates_scanned;
+                div()
+                    .id("scope-duplicates")
+                    .h(px(30.))
+                    .px(px(8.))
+                    .rounded_md()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .w(px(16.))
+                            .text_color(palette::text_muted())
+                            .child("⧉".to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.))
+                            .text_color(palette::text_muted())
+                            .child("Duplicates"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette::text_faint())
+                            .child(if known {
+                                count.to_string()
+                            } else {
+                                "—".to_string()
+                            }),
+                    )
+                    .on_click(move |_, _window, cx| {
+                        dup_entity.update(cx, |this, cx| this.open_duplicates(cx));
+                    })
+            })
             .child(
                 div()
-                    .text_size(px(10.))
-                    .text_color(palette::text_faint())
-                    .font_weight(FontWeight::BOLD)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
                     .mt(px(14.))
                     .mb(px(4.))
-                    .child("COLLECTIONS"),
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(palette::text_faint())
+                            .font_weight(FontWeight::BOLD)
+                            .child("COLLECTIONS"),
+                    )
+                    // Create a collection.
+                    .child({
+                        let add_entity = entity.clone();
+                        div()
+                            .id("btn-new-collection")
+                            .w(px(18.))
+                            .h(px(18.))
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.))
+                            .text_color(palette::text_faint())
+                            .cursor_pointer()
+                            .child("+")
+                            .on_click(move |_, window, cx| {
+                                add_entity.update(cx, |this, cx| {
+                                    this.open_new_collection(window, cx);
+                                });
+                            })
+                    }),
             )
             .children(collection_rows)
             .child(
@@ -2532,6 +3395,28 @@ async fn delete_item(socket: &Path, id: &str) -> Result<(), String> {
         socket,
         "library.delete",
         serde_json::json!({ "id": id, "now_millis": now_millis() }),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Create or rename a collection.
+async fn upsert_collection(socket: &Path, collection: &Collection, now: i64) -> Result<(), String> {
+    daemon_request(
+        socket,
+        "library.collections.upsert",
+        serde_json::json!({ "collection": collection, "now_millis": now }),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Delete a collection. The papers in it stay in the library.
+async fn delete_collection(socket: &Path, id: &str, now: i64) -> Result<(), String> {
+    daemon_request(
+        socket,
+        "library.collections.delete",
+        serde_json::json!({ "id": id, "now_millis": now }),
     )
     .await
     .map(|_| ())

@@ -178,6 +178,31 @@ pub struct Page<T> {
     pub next_cursor: Option<String>,
 }
 
+/// Why two items were judged to be the same paper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicateMatch {
+    /// Both records carry the same DOI — the strongest signal there is.
+    Doi,
+    /// The titles are the same once case and punctuation are ignored.
+    Title,
+}
+
+/// A set of library records that look like the same paper.
+///
+/// Zotero calls this "duplicate items"; Scholara reports the groups so the
+/// user can decide which record to keep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateGroup {
+    /// The value the records were matched on: the DOI, or the normalised
+    /// title when there is no DOI.
+    pub key: String,
+    /// What the group was matched on.
+    pub matched_on: DuplicateMatch,
+    /// The records in the group, oldest first.
+    pub items: Vec<ItemSummary>,
+}
+
 /// Sort order for the library list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]

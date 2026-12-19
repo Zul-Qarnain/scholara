@@ -5,7 +5,8 @@
 //!
 //! Frame: `u32` little-endian length + UTF-8 JSON (cap 64 MiB). Methods:
 //! `library.list`, `library.upsert`, `library.get_item`, `library.delete`,
-//! `library.collections.upsert`, `library.annotation.upsert`,
+//! `library.collections.upsert`, `library.collections.delete`,
+//! `library.duplicates`, `library.annotation.upsert`,
 //! `library.favorite.set`, `library.note.upsert`, `library.attachment.add`,
 //! `library.sync.run`, `library.subscribe` (after the ack, the
 //! server streams `{"jsonrpc":"2.0","method":"event","params":{...}}`
@@ -280,6 +281,8 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         | "library.collections.upsert"
         | "library.annotation.upsert" => library_frame(req, engine).await,
         "library.favorite.set" => favorite_set_frame(req, engine).await,
+        "library.collections.delete" => collection_delete_frame(req, engine).await,
+        "library.duplicates" => duplicates_frame(req, engine).await,
         "library.note.upsert" => note_upsert_frame(req, engine).await,
         "library.attachment.add" => attachment_add_frame(req, engine).await,
         "library.sync.run" => sync_run_frame(req, engine).await,
@@ -411,6 +414,42 @@ async fn favorite_set_frame(
     let res = tokio::task::spawn_blocking(move || eng.set_favorite(&id_arg, favorite)).await;
     Ok(match res {
         Ok(Ok(())) => ok(&req.id, serde_json::json!({"id": id, "favorite": favorite})),
+        Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for `library.collections.delete`.
+async fn collection_delete_frame(
+    req: &RpcRequest,
+    engine: &Arc<AppEngine>,
+) -> Result<Vec<u8>, IpcError> {
+    let (Some(id), Some(now)) = (
+        req.params.get("id").and_then(Value::as_str),
+        req.params.get("now_millis").and_then(Value::as_i64),
+    ) else {
+        return Ok(bad_params(&req.id, "need id + now_millis"));
+    };
+    let id = id.to_owned();
+    let eng = Arc::clone(engine);
+    // SQLite on the blocking pool: never block a Tokio worker (AGENTS.md).
+    let res = tokio::task::spawn_blocking(move || eng.delete_collection(&id, now)).await;
+    Ok(match res {
+        Ok(Ok(entry)) => ok(&req.id, serde_json::to_value(entry)?),
+        Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for `library.duplicates`.
+///
+/// The groups of records that look like the same paper — Zotero's
+/// "duplicate items" view.
+async fn duplicates_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
+    let eng = Arc::clone(engine);
+    let res = tokio::task::spawn_blocking(move || eng.find_duplicates()).await;
+    Ok(match res {
+        Ok(Ok(groups)) => ok(&req.id, serde_json::to_value(groups)?),
         Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
         Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
     })
