@@ -74,27 +74,33 @@ no shared words is still missed — a neural encoder is the next step.
 
 ## Screenshots
 
-These are real screenshots of the running desktop app, not mockups.
+These are real screenshots of the running desktop app, not mockups. They are
+captured by the `desktop` workflow on every push, so they cannot drift away
+from the code.
 
-**The desktop app** — three panes: library scope and tags, the paper list,
-and the inspector for the selected paper.
+**The desktop app** — three panes: library scope, collections and tags, the
+paper list, and the inspector for the selected paper.
 
 ![Scholara desktop app](docs/screenshots/scholara-desktop.png)
 
-**The inspector** — favorites, abstract, an editable note that persists to
-SQLite, and the attachment list.
+**The inspector** — the selected paper, its citation, an editable note that
+persists to SQLite, and the attachment list.
 
 ![The inspector pane](docs/screenshots/scholara-inspector.png)
 
-**An attachment opened in the native PDF reader** — tiled PDFium rendering
-with zoom, page navigation and highlighting.
+**Importing a Zotero library** — the two paths, and what the import brought
+across.
 
-![A PDF open in the native reader](docs/screenshots/scholara-attachment-pdf.png)
+![The Zotero import dialog](docs/screenshots/scholara-import.png)
 
-**The command palette** — `Cmd+K` / `Ctrl+K` searches papers and commands
-in one place.
+**The settings** — the theme picker, with a swatch of every scheme.
 
-![The command palette](docs/screenshots/scholara-command-palette.png)
+![The settings dialog](docs/screenshots/scholara-settings.png)
+
+**Parchment**, the light scheme, to show that the picker really repaints
+the app.
+
+![The Parchment theme](docs/screenshots/scholara-parchment.png)
 
 ---
 

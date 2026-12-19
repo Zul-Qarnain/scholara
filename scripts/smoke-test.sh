@@ -70,9 +70,17 @@ chmod 700 "$XDG_RUNTIME_DIR"
 
 shot() {
   local name="$1"
-  import -window root "$OUT_DIR/$name.png" 2>/dev/null \
-    && echo "    captured $name.png" \
-    || echo "    could not capture $name.png"
+  # The screen is captured, then cut down to the app's own window: the
+  # screen is bigger than the window, and the rest of it is black.
+  import -window root "$OUT_DIR/.full-$name.png" 2>/dev/null || true
+  if [ -f "$OUT_DIR/.full-$name.png" ] && convert "$OUT_DIR/.full-$name.png" \
+      -crop "${WIDTH}x${HEIGHT}+${X}+${Y}" +repage "$OUT_DIR/$name.png" 2>/dev/null; then
+    rm -f "$OUT_DIR/.full-$name.png"
+    echo "    captured $name.png"
+  else
+    mv "$OUT_DIR/.full-$name.png" "$OUT_DIR/$name.png" 2>/dev/null || true
+    echo "    captured $name.png (uncropped)"
+  fi
 }
 
 say "Starting the app"
@@ -153,6 +161,11 @@ shot 04-settings
 xdotool mousemove "$PARCHMENT_X" "$PARCHMENT_Y" click 1 2>/dev/null || true
 sleep 2
 shot 05-parchment
+
+# The command palette: the app binds both cmd-k and ctrl-k.
+xdotool key --clearmodifiers ctrl+k 2>/dev/null || true
+sleep 2
+shot 06-palette
 
 if cmp -s "$OUT_DIR/01-library.png" "$OUT_DIR/04-settings.png"; then
   echo "the settings dialog did not open -- the click on the gear missed" >&2
