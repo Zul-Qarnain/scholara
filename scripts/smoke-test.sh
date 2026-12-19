@@ -52,8 +52,16 @@ trap 'kill $XVFB_PID 2>/dev/null || true; kill $APP_PID 2>/dev/null || true' EXI
 sleep 2
 
 export DISPLAY="$DISPLAY_NUM"
+# There is no GPU on a CI runner, so the window has to be drawn by a
+# software renderer. GPUI talks to Vulkan or GL: Mesa's lavapipe is the
+# software Vulkan, and llvmpipe is the software GL. Both are installed by
+# the workflow, and both are pointed at here.
 export LIBGL_ALWAYS_SOFTWARE=1
-export VK_ICD_FILENAMES=/nonexistent/none.json
+export GALLIUM_DRIVER=llvmpipe
+LAVAPIPE=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+if [ -f "$LAVAPIPE" ]; then
+  export VK_ICD_FILENAMES="$LAVAPIPE"
+fi
 export XDG_RUNTIME_DIR="$WORK/xdg"
 export HOME="$WORK/home"
 export SCHOLARA_DB="$LIB"

@@ -45,7 +45,9 @@ jobs:
             pkg-config libssl-dev libfontconfig1-dev libfreetype6-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libxcb1-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev \
-            libudev-dev xvfb imagemagick x11-utils xdotool
+            libudev-dev xvfb imagemagick x11-utils xdotool \
+            libegl1 libegl-mesa0 libgl1-mesa-dri libglx-mesa0 \
+            libvulkan1 mesa-vulkan-drivers
 
       - name: Fetch PDFium
         run: |
