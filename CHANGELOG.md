@@ -6,15 +6,42 @@ All notable changes to Scholara are documented here, following
 
 ## [Unreleased]
 
+### Added
+- `scholara-ui`: the GPUI desktop edition (Spec 04) — a native three-pane
+  window (library sidebar, paper list, inspector), the command palette
+  (`Cmd+K` / `Ctrl+K`) and the native PDF reader (PDFium tiles, a 32 MB LRU
+  tile cache, zoom, page jump, highlight).
+- The real Scholara brand mark, drawn from
+  `assets/scholara-logo-transparent.png` and recoloured for the active theme.
+- Themes: Midnight, Parchment and Ink, picked in Settings and remembered per
+  device in `$XDG_CONFIG_HOME/scholara/settings.json` — never in the library
+  file, which the daemon owns and which syncs.
+- Collections: create, rename and delete from the sidebar. The papers stay.
+- Duplicate detection: records grouped by DOI, then by normalised title.
+- Zotero import (Spec 01): the app names the two Zotero paths and the daemon
+  brings the papers, their creators, their tags and their PDF attachments
+  across, with the blobs deduplicated on the way in.
+- `desktop` workflow: the app is built, linted and smoke-tested under Xvfb on
+  every push, and packaged as a Linux AppImage. A tagged build attaches the
+  image to the release.
+
+### Changed
+- The Zotero importer runs in the daemon, which is the only writer of
+  `library.sqlite`, and takes one of the two heavy-work permits while it
+  runs.
+- `ImportReport` lives in `scholara-models`, so the app can render the
+  outcome without depending on the importer and its HTTP stack.
+
+### Fixed
+- The daemon expands a leading `~` in the paths it is given, so the path the
+  import dialog suggests can be typed as it stands.
+
 ### Planned
 - `scholara-connector`: axum browser-extension bridge (Spec 05).
 - Tier-2 `rquickjs` translators with 30s idle drop (Spec 05 AT2).
-- `ZoteroImporter` EAV implementation + blob dedup report (Spec 01 AT1).
-- `scholara-pdf` / `scholara-ai`: pdfium text+bbox, chunks, int8 vec search,
-  32 MB TileCache (Spec 02).
+- `scholara-pdf` / `scholara-ai`: pdfium text+bbox, chunks, int8 vec search.
 - Live MCP tools: `get_paper_chunks`, `create_annotation`, `compare_papers`.
 - Sync file transports: local folders, S3/R2/WebDAV.
-- `scholara-ui`: GPUI desktop edition (Spec 04).
 - Streamable HTTP transport for `scholara-mcp` (after `rmcp` upgrade).
 
 ## [0.1.0-alpha.1] - 2026-12-04
