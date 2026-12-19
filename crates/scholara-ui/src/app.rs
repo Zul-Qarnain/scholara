@@ -40,6 +40,7 @@ use crate::logo;
 use crate::palette;
 use crate::pdf::{PdfPane, now_millis, socket_path};
 use crate::settings;
+use crate::settings::SyncTransport;
 use crate::theme::{self, ThemeId};
 
 // The action that opens the command palette.
@@ -66,57 +67,6 @@ pub enum Scope {
     Favorites,
     /// Items that belong to no collection.
     Unfiled,
-}
-
-/// Where the operation log travels when a group syncs.
-///
-/// A group library is a shared place the members of a group meet: a file
-/// handed over by hand, a shared folder (a cloud drive, a sync folder, a
-/// network mount) or a Git repository — the group works on a repo together,
-/// so the op log lives in the repo as ordinary files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SyncTransport {
-    /// One JSONL file, handed over by hand.
-    File,
-    /// A shared folder every member can see.
-    Folder,
-    /// A Git repository: a local clone and the group's remote.
-    Git,
-}
-
-impl SyncTransport {
-    /// The name of the transport, as the daemon knows it.
-    fn id(self) -> &'static str {
-        match self {
-            SyncTransport::File => "file",
-            SyncTransport::Folder => "folder",
-            SyncTransport::Git => "git",
-        }
-    }
-
-    /// The label on the button.
-    fn label(self) -> &'static str {
-        match self {
-            SyncTransport::File => "Peer file",
-            SyncTransport::Folder => "Shared folder",
-            SyncTransport::Git => "Git repository",
-        }
-    }
-
-    /// What this transport needs, in one sentence.
-    fn hint(self) -> &'static str {
-        match self {
-            SyncTransport::File => {
-                "Exchange the operation log with a peer file: one JSONL file, handed over by hand."
-            }
-            SyncTransport::Folder => {
-                "Point every member at the same folder — a cloud drive, a sync folder or a network mount. Each member writes its own batch files, so nobody overwrites anybody."
-            }
-            SyncTransport::Git => {
-                "The group works on a repository together: the operation log lives in the repo as ordinary files, so the group gets the history and the review for free. Point the app at the clone and at the group's remote."
-            }
-        }
-    }
 }
 
 /// The dialog that takes over the workspace while it is open.
@@ -263,6 +213,11 @@ pub struct ScholaraApp {
     sync_remote: Entity<InputState>,
     /// The sync form: the group's Git branch.
     sync_branch: Entity<InputState>,
+    /// The group's connection waiting to be pushed into the sync form.
+    ///
+    /// `InputState::set_value` needs a `Window`, which only `render` has, so
+    /// the connection is staged here and applied on the next frame.
+    pending_group: Option<settings::GroupSettings>,
     /// The note body waiting to be pushed into the notes editor.
     ///
     /// `InputState::set_value` needs a `Window`, which only `render` has, so
@@ -429,6 +384,7 @@ impl ScholaraApp {
             attachments: Vec::new(),
             note_editor,
             editing_note: None,
+            pending_group: None,
             pending_note: None,
             attach_path,
             sync_path,
@@ -465,6 +421,8 @@ impl ScholaraApp {
         // first frame, so the window never flashes the wrong colours.
         let saved = settings::load();
         app.apply_theme(saved.theme, cx);
+        // The group this library belongs to, if the user set one up before.
+        app.pending_group = Some(saved.group.clone());
         if let Err(e) = settings::save(&saved) {
             tracing::warn!(error = %e, "could not save the settings");
         }
@@ -1066,6 +1024,34 @@ impl ScholaraApp {
         self.attach_task = Some(task);
     }
 
+    /// Remember where the group lives, so the next sync is one click.
+    fn remember_group(&mut self, cx: &mut Context<Self>) {
+        let path = self
+            .sync_path
+            .read_with(cx, |state, _| state.value().to_string());
+        let remote = self
+            .sync_remote
+            .read_with(cx, |state, _| state.value().to_string());
+        let branch = self
+            .sync_branch
+            .read_with(cx, |state, _| state.value().to_string());
+        let branch = if branch.trim().is_empty() {
+            "main".to_string()
+        } else {
+            branch.trim().to_string()
+        };
+        let mut saved = settings::load();
+        saved.group = settings::GroupSettings {
+            transport: self.sync_transport,
+            path: path.trim().to_string(),
+            remote: remote.trim().to_string(),
+            branch,
+        };
+        if let Err(e) = settings::save(&saved) {
+            tracing::warn!(error = %e, "could not save the settings");
+        }
+    }
+
     /// Exchange the op log with a peer file, a shared folder or a group repo.
     fn run_sync(&mut self, cx: &mut Context<Self>) {
         let path = self
@@ -1110,6 +1096,7 @@ impl ScholaraApp {
                             "Sync — applied {applied}, skipped {skipped}, exported {exported}"
                         );
                         this.modal = None;
+                        this.remember_group(cx);
                         this.reload(cx);
                     }
                     Err(e) => {
@@ -1180,6 +1167,21 @@ impl Render for ScholaraApp {
 
         // The notes editor gets its text here, because setting an input's
         // value needs the window.
+        // The saved group is applied on the first frame, so the sync form
+        // is already filled in when the user opens it.
+        if let Some(group) = self.pending_group.take() {
+            self.sync_transport = group.transport;
+            let path = group.path.clone();
+            self.sync_path
+                .update(cx, |state, cx| state.set_value(path, window, cx));
+            let remote = group.remote.clone();
+            self.sync_remote
+                .update(cx, |state, cx| state.set_value(remote, window, cx));
+            let branch = group.branch.clone();
+            self.sync_branch
+                .update(cx, |state, cx| state.set_value(branch, window, cx));
+        }
+
         if let Some(body) = self.pending_note.take() {
             self.note_editor
                 .update(cx, |state, cx| state.set_value(body, window, cx));

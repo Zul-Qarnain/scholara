@@ -17,6 +17,83 @@ use crate::theme::ThemeId;
 pub struct Settings {
     /// The active colour scheme.
     pub theme: ThemeId,
+    /// The group this library belongs to. Remembered on the device, never in
+    /// the library: a preference is not library data.
+    #[serde(default)]
+    pub group: GroupSettings,
+}
+
+/// Where the group's operation log lives.
+///
+/// Several people can work on the same papers. Everyone points their copy at
+/// the same place, and the operations are merged there — last writer wins.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSettings {
+    /// Which transport the group uses.
+    #[serde(default)]
+    pub transport: SyncTransport,
+    /// The op-log file, the shared folder, or the local clone of the repo.
+    #[serde(default)]
+    pub path: String,
+    /// The group's Git remote.
+    #[serde(default)]
+    pub remote: String,
+    /// The group's Git branch.
+    #[serde(default)]
+    pub branch: String,
+}
+
+/// Where the operation log travels when a group syncs.
+///
+/// A group library is a shared place the members of a group meet: a file
+/// handed over by hand, a shared folder (a cloud drive, a sync folder, a
+/// network mount) or a Git repository — the group works on a repo together,
+/// so the op log lives in the repo as ordinary files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncTransport {
+    /// One JSONL file, handed over by hand.
+    #[default]
+    File,
+    /// A shared folder every member can see.
+    Folder,
+    /// A Git repository: a local clone and the group's remote.
+    Git,
+}
+
+impl SyncTransport {
+    /// The name of the transport, as the daemon knows it.
+    pub fn id(self) -> &'static str {
+        match self {
+            SyncTransport::File => "file",
+            SyncTransport::Folder => "folder",
+            SyncTransport::Git => "git",
+        }
+    }
+
+    /// The label on the button.
+    pub fn label(self) -> &'static str {
+        match self {
+            SyncTransport::File => "Peer file",
+            SyncTransport::Folder => "Shared folder",
+            SyncTransport::Git => "Git repository",
+        }
+    }
+
+    /// What this transport needs, in one sentence.
+    pub fn hint(self) -> &'static str {
+        match self {
+            SyncTransport::File => {
+                "Exchange the operation log with a peer file: one JSONL file, handed over by hand."
+            }
+            SyncTransport::Folder => {
+                "Point every member at the same folder — a cloud drive, a sync folder or a network mount. Each member writes its own batch files, so nobody overwrites anybody."
+            }
+            SyncTransport::Git => {
+                "The group works on a repository together: the operation log lives in the repo as ordinary files, so the group gets the history and the review for free. Point the app at the clone and at the group's remote."
+            }
+        }
+    }
 }
 
 /// The file the settings live in.
@@ -79,10 +156,25 @@ mod tests {
     fn settings_round_trip_through_json() {
         let settings = Settings {
             theme: ThemeId::Parchment,
+            group: GroupSettings {
+                transport: SyncTransport::Git,
+                path: "/home/me/papers-group".into(),
+                remote: "git@github.com:our-lab/papers.git".into(),
+                branch: "main".into(),
+            },
         };
         let text = serde_json::to_string(&settings).expect("settings serialise");
         let back: Settings = serde_json::from_str(&text).expect("settings parse");
         assert_eq!(settings, back);
+    }
+
+    #[test]
+    fn an_old_settings_file_still_loads() {
+        // A file written before the group existed has no `group` key.
+        let settings: Settings =
+            serde_json::from_str(r#"{"theme":"parchment"}"#).expect("the old file parses");
+        assert_eq!(settings.theme, ThemeId::Parchment);
+        assert_eq!(settings.group, GroupSettings::default());
     }
 
     #[test]
