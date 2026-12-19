@@ -646,8 +646,8 @@ mod tests {
     fn sync_transport_shares_a_group() {
         let dir = tmp_dir();
         let group = dir.join("group");
-        let alice = AppEngine::open(&dir.join("alice.sqlite")).unwrap();
-        let bob = AppEngine::open(&dir.join("bob.sqlite")).unwrap();
+        let alice = AppEngine::open(dir.join("alice.sqlite")).unwrap();
+        let bob = AppEngine::open(dir.join("bob.sqlite")).unwrap();
 
         let paper = Item::new(ItemType::JournalArticle, "Group Paper", 1_700_000_000_000).unwrap();
         alice.upsert_item(&paper).unwrap();
