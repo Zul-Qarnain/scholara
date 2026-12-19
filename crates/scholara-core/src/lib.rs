@@ -62,6 +62,47 @@ fn storage_root_for(db_path: &Path) -> PathBuf {
         .join("blobs")
 }
 
+/// Expand a leading `~` into the user's home directory.
+///
+/// The desktop app shows `~/.zotero/zotero.sqlite` as the placeholder for the
+/// Zotero database, so a path that starts with `~` has to work when the user
+/// types it. Only `~` and `~/` are expanded — `~someone` is left alone,
+/// because it names another user's home and guessing at it would be wrong.
+fn expand_home(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let Some(rest) = raw.strip_prefix('~') else {
+        return path.to_path_buf();
+    };
+    // `~someone` names another user's home: it is left exactly as it is.
+    if !rest.is_empty() && !rest.starts_with(['/', '\\']) {
+        return path.to_path_buf();
+    }
+    let Some(home) = home_dir() else {
+        return path.to_path_buf();
+    };
+    let rest = rest.trim_start_matches(['/', '\\']);
+    if rest.is_empty() {
+        home
+    } else {
+        home.join(rest)
+    }
+}
+
+/// The user's home directory.
+///
+/// `std::env::home_dir` is deprecated, and the environment variable is the
+/// honest way to ask on both platforms.
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE").map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
+}
+
 /// Map a sync failure onto the core error type.
 ///
 /// A malformed op file is an IO-class problem for the caller: the file lives
@@ -223,8 +264,8 @@ impl AppEngine {
             .map_err(|_| CoreError::Io(std::io::Error::other("the heavy work pool is closed")))?;
         let mut db = self.db.lock().expect("db mutex poisoned");
         Ok(scholara_ingest::zotero::ZoteroSqliteImporter::import(
-            zotero_sqlite,
-            zotero_storage,
+            &expand_home(zotero_sqlite),
+            &expand_home(zotero_storage),
             &mut db,
             &self.storage_root,
         )?)
@@ -398,6 +439,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A path that starts with `~` has to become a real path, because that
+    /// is what the desktop app tells the user to type.
+    #[test]
+    fn expands_a_leading_tilde() {
+        let Some(home) = home_dir() else {
+            // No home directory in this environment: nothing to expand to.
+            return;
+        };
+        assert_eq!(expand_home(Path::new("~")), home);
+        assert_eq!(
+            expand_home(Path::new("~/.zotero/zotero.sqlite")),
+            home.join(".zotero").join("zotero.sqlite")
+        );
+        // Everything else is left exactly as it was.
+        assert_eq!(
+            expand_home(Path::new("/tmp/zotero.sqlite")),
+            Path::new("/tmp/zotero.sqlite")
+        );
+        assert_eq!(
+            expand_home(Path::new("~someone/zotero.sqlite")),
+            Path::new("~someone/zotero.sqlite")
+        );
     }
 
     #[test]
