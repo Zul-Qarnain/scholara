@@ -130,15 +130,14 @@ GEAR_X=$((X + WIDTH - 32))
 GEAR_Y=$((Y + 28))
 echo "    the gear is at ${GEAR_X},${GEAR_Y}"
 
-# The Import button is the third of the five actions, which sit against the
-# right edge of the bar. The offset is measured from the rendered window:
-# the gear is 32 px, "Sync" 51 px and "Import" 60 px, with 8 px of gap
-# each, and the palette button in front of them.
-IMPORT_X=$((X + WIDTH - 207))
+# The Import button, measured from the rendered window: the gear is 32 px
+# from the right edge, "Sync" 50 px, "Import" 64 px and "+ Add" 62 px, with
+# 8 px of gap each. The palette button sits in front of them.
+IMPORT_X=$((X + WIDTH - 150))
 IMPORT_Y=$((Y + 28))
 
 # The command palette button, the leftmost of the actions.
-PALETTE_X=$((X + WIDTH - 267))
+PALETTE_X=$((X + WIDTH - 280))
 PALETTE_Y=$((Y + 28))
 
 # The settings dialog is a 560 px panel centred in the workspace below the
