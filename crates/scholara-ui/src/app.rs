@@ -1200,12 +1200,13 @@ impl ScholaraApp {
                     ),
             )
             .child(
-                // Global search
+                // Global search. The field is capped, but the space it sits
+                // in grows, so the actions on the right stay on the right
+                // instead of huddling next to the search box.
                 div()
                     .flex_1()
-                    .max_w(px(420.))
                     .mx(px(12.))
-                    .child(Input::new(&search).h(px(32.))),
+                    .child(Input::new(&search).h(px(32.)).w_full().max_w(px(420.))),
             )
             .child(
                 // Actions

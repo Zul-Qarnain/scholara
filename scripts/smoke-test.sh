@@ -82,7 +82,7 @@ APP_PID=$!
 # Wait for the window, not for a fixed number of seconds.
 WID=""
 for _ in $(seq 1 60); do
-  WID="$(xdotool search --name Scholara 2>/dev/null | head -1 || true)"
+  WID="$(xdotool search --onlyvisible --name Scholara 2>/dev/null | head -1 || true)"
   [ -n "$WID" ] && break
   sleep 1
 done
@@ -93,21 +93,23 @@ if [ -z "$WID" ]; then
   exit 1
 fi
 
-xdotool windowactivate --sync "$WID" 2>/dev/null || true
-# There is no window manager under Xvfb, so `windowactivate` can be a no-op:
-# the focus has to be set directly for the keyboard to reach the app.
-xdotool windowfocus --sync "$WID" 2>/dev/null || true
-sleep 3
-shot 01-library
-
 # The window geometry, so the clicks do not depend on the screen size.
-eval "$(xdotool getwindowgeometry --shell "$WID" 2>/dev/null || echo 'X=0 Y=0 WIDTH=860 HEIGHT=640')"
+eval "$(xdotool getwindowgeometry --shell "$WID" 2>/dev/null || echo 'X=0 Y=0 WIDTH=1440 HEIGHT=900')"
+
+# There is no window manager under Xvfb, so `windowactivate` is a no-op and
+# the keyboard follows the pointer. The pointer is moved into the window and
+# the focus is set explicitly, so the keys reach the app.
+xdotool mousemove $((X + 60)) $((Y + 400)) 2>/dev/null || true
+xdotool windowfocus --sync "$WID" 2>/dev/null || echo "    could not focus the window"
+sleep 3
+echo "    window ${WIDTH}x${HEIGHT} at ${X},${Y} (id $WID), focus $(xdotool getwindowfocus 2>/dev/null)"
+shot 01-library
 
 # The gear is the last thing in the top bar, so it sits against the right
 # edge: 32 px wide, with 16 px of bar padding around it.
 GEAR_X=$((X + WIDTH - 32))
 GEAR_Y=$((Y + 28))
-echo "    window ${WIDTH}x${HEIGHT} at ${X},${Y}; the gear is at ${GEAR_X},${GEAR_Y}"
+echo "    the gear is at ${GEAR_X},${GEAR_Y}"
 
 # The command palette is driven by keyboard, so the steps below do not depend
 # on where a button happens to sit: `ctrl-k`, type the command, `enter`.
@@ -129,10 +131,17 @@ shot 02-import
 palette "Parchment"
 shot 03-parchment
 
-# The settings dialog, with the theme picker.
+# The settings dialog, with the theme picker. This one is a real check: the
+# mouse does not need the window to be focused, so if the click lands the
+# dialog has to be on the screen.
 xdotool mousemove "$GEAR_X" "$GEAR_Y" click 1 2>/dev/null || true
 sleep 2
 shot 04-settings
+
+if cmp -s "$OUT_DIR/01-library.png" "$OUT_DIR/04-settings.png"; then
+  echo "the settings dialog did not open -- the click on the gear missed" >&2
+  exit 1
+fi
 
 say "The app is up"
 echo "screenshots: $OUT_DIR"
