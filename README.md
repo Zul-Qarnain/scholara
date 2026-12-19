@@ -80,8 +80,8 @@ These are real screenshots of the running desktop app, not mockups. They are
 captured by the `desktop` workflow on every push, so they cannot drift away
 from the code.
 
-**The desktop app** — three panes: library scope, collections and tags, the
-paper list, and the inspector for the selected paper.
+**The desktop app** — three panes: library scope, collections, tags and the
+group, the paper list, and the inspector for the selected paper.
 
 ![Scholara desktop app](docs/screenshots/scholara-desktop.png)
 
@@ -103,6 +103,11 @@ across.
 the app.
 
 ![The Parchment theme](docs/screenshots/scholara-parchment.png)
+
+**The command palette** — `Cmd+K` / `Ctrl+K`, or the button in the top bar,
+searches the papers and the commands in one place.
+
+![The command palette](docs/screenshots/scholara-palette.png)
 
 ---
 
