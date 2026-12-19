@@ -54,17 +54,31 @@ Match the layout and dark-slate visual hierarchy in `docs/app-ui-mockup.png` (fi
   HLC corrupt-entry guard, `is_favorite`/`notes`/`annotations` schema + sidebar
   counts, CORS order + mimalloc + `spawn_blocking`, `PdfBackend` seam +
   `hybrid_search` + shared `deep_link`).
-- `crates/scholara-ui` is still an empty stub — **the native GPUI desktop app is
-  the next milestone** (Steps 2–4 below). Nothing else is.
+- The native GPUI desktop app is **built and shipped** (`scholara-desktop`,
+  a Linux AppImage on the `v0.1.0-alpha.1` release): the three-pane window,
+  the command palette, the native PDF reader, themes, collections, duplicate
+  detection, Zotero import and the group transports. Steps 2–4 below are done;
+  the "next milestone" notes in this file are out of date.
 - `crates/scholara-pdf` has the `PdfBackend` trait seam + `PdfTileCache`; the
   native pdfium path needs the PDFium shared library at run time, and a
   pure-Rust fallback is still future work.
+- The group libraries are the op log over a transport
+  (`scholara-sync::transport`): a peer file, a shared folder, or a Git
+  repository. The transport moves the ops; the library merges them.
 
 Work in **one small milestone at a time**, committing/verifying after each step:
 - **Step 1 (Bug Fixes):** Fix single-writer IPC routing, Axum CORS layer order (`CorsLayer` must run *before* `check_bearer`), missing `mimalloc`, missing DB tables (`notes`, `annotations`, `is_favorite` + sidebar counts), and `hayagriva` CSL support in `scholara-bib`. Run `just verify-headless`.
-- **Step 2 (GPUI Window Boot):** Wire `gpui` + `gpui-component` in `crates/scholara-ui/Cargo.toml` with a `[[bin]] name = "scholara-desktop"`. Open a real dark-slate window with the 3-pane layout from `docs/app-ui-mockup.png` wired to real `LibraryDb::open_ro` + `scholara-ipc` live events. Run `just verify-all`.
-- **Step 3 (Interactive Library & Details):** Wire search, Favorites/Collections/Tags filtering, `+ Add` (DOI/arXiv/local PDF), Notes editing, and Copy Citation / Export BibLaTeX. Verify with `#[gpui::test]`.
-- **Step 4 (Native GPU PDF Reader):** Implement `crates/scholara-pdf` (`PdfBackend` trait + `pdfium-render` + 32 MB LRU `TileCache` + text/bbox extraction) and mount the GPU PDF viewport tab inside `scholara-ui` with highlights saved to `annotations`.
+- **Step 2 (GPUI Window Boot):** done — the three-pane window over a live
+  SQLite library, with live IPC events.
+- **Step 3 (Interactive Library & Details):** done — search, filters,
+  `+ Add`, notes, citations, the command palette, the themes, the Zotero
+  import and the group transports.
+- **Step 4 (Native GPU PDF Reader):** done — `pdfium-render`, a 32 MB LRU
+  tile cache, text/bbox extraction, and highlights saved as annotations.
+
+The next milestones, in order: a neural encoder for the similarity search,
+the browser connector, S3/R2/WebDAV transports on top of the folder and Git
+ones, and `#[gpui::test]` coverage of the window.
 
 ## 5. Mandatory Verification Gate
 Before reporting ANY step complete:

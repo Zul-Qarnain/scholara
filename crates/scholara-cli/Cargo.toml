@@ -16,6 +16,8 @@ path = "src/bin/scholara-d.rs"
 scholara-core = { path = "../scholara-core" }
 # The local embedding: deterministic, offline, no model download.
 scholara-ai = { path = "../scholara-ai" }
+# The transports a group library can use: a shared folder, a Git repo.
+scholara-sync = { path = "../scholara-sync" }
 scholara-models = { path = "../scholara-models" }
 scholara-ipc = { path = "../scholara-ipc" }
 clap = { workspace = true }

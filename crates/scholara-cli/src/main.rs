@@ -68,6 +68,25 @@ enum Cmd {
         #[arg(long)]
         parent: Option<String>,
     },
+    /// Exchange the operation log with a peer, a shared folder or a group.
+    ///
+    /// A group library is a shared place: every member points their app at
+    /// the same folder or the same Git repository, and the operations are
+    /// merged there (last writer wins).
+    Sync {
+        /// The op-log file, the shared folder, or the local clone of the
+        /// group's repo.
+        path: PathBuf,
+        /// Where the operations travel: `file`, `folder` or `git`.
+        #[arg(long, default_value = "file")]
+        transport: String,
+        /// The group's remote — the git transport needs it.
+        #[arg(long, default_value = "")]
+        remote: String,
+        /// The group's branch — the git transport.
+        #[arg(long, default_value = "main")]
+        branch: String,
+    },
     /// Search the library.
     ///
     /// Without `--semantic` this is the same text search the app does.
@@ -123,6 +142,57 @@ impl Writer {
                 serde_json::from_value(v).map_err(|e| e.to_string())
             }
             Writer::Local(e) => e.delete_item(id, now_millis).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Exchange the operation log with a peer file, a shared folder or a
+    /// group repo.
+    ///
+    /// The daemon is the single writer, so the exchange goes through it;
+    /// in standalone mode this process is the writer and does it itself.
+    async fn sync(
+        &mut self,
+        path: &Path,
+        transport: &str,
+        remote: &str,
+        branch: &str,
+    ) -> Result<(u64, u64, u64), String> {
+        match self {
+            Writer::Daemon(c) => {
+                let v = c
+                    .request(
+                        "library.sync.run",
+                        serde_json::json!({
+                            "path": path.to_string_lossy(),
+                            "transport": transport,
+                            "remote": remote,
+                            "branch": branch,
+                        }),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok((
+                    v["applied"].as_u64().unwrap_or(0),
+                    v["skipped"].as_u64().unwrap_or(0),
+                    v["exported"].as_u64().unwrap_or(0),
+                ))
+            }
+            Writer::Local(e) => {
+                let outcome = match transport {
+                    "folder" => e
+                        .sync_transport(&scholara_sync::FolderTransport::new(path))
+                        .map_err(|e| e.to_string())?,
+                    "git" => e
+                        .sync_transport(&scholara_sync::GitTransport::new(path, remote, branch))
+                        .map_err(|e| e.to_string())?,
+                    _ => e.sync_ops(path).map_err(|e| e.to_string())?,
+                };
+                Ok((
+                    outcome.applied as u64,
+                    outcome.skipped as u64,
+                    outcome.exported as u64,
+                ))
+            }
         }
     }
 
@@ -308,6 +378,37 @@ async fn main() {
                 Ok(entry) => println!("{}", serde_json::json!({"id": col.id, "hlc": entry.hlc})),
                 Err(e) => {
                     eprintln!("collection: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Sync {
+            path,
+            transport,
+            remote,
+            branch,
+        } => {
+            if !matches!(transport.as_str(), "file" | "folder" | "git") {
+                eprintln!("unknown transport {transport}: use file, folder or git");
+                std::process::exit(1);
+            }
+            if transport == "git" && remote.trim().is_empty() {
+                eprintln!("the git transport needs --remote <url>");
+                std::process::exit(1);
+            }
+            let mut writer = open_writer(&ctx).await;
+            match writer.sync(&path, &transport, &remote, &branch).await {
+                Ok((applied, skipped, exported)) => println!(
+                    "{}",
+                    serde_json::json!({
+                        "transport": transport,
+                        "applied": applied,
+                        "skipped": skipped,
+                        "exported": exported,
+                    })
+                ),
+                Err(e) => {
+                    eprintln!("sync: {e}");
                     std::process::exit(1);
                 }
             }

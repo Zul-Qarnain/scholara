@@ -535,21 +535,59 @@ async fn attachment_add_frame(
 }
 
 /// Response frame for `library.sync.run`.
+/// Exchange the operation log with a peer or a group.
+///
+/// The transport decides where the ops travel:
+/// * `file` (the default) — one JSONL file, handed over by hand.
+/// * `folder` — a shared folder: a cloud drive, a sync folder, a mount.
+/// * `git` — a Git repository, which is how a group works on a repo
+///   together: the op log lives in the repo as ordinary files.
+///
+/// The params are `transport`, `path` (the file, the folder, or the local
+/// clone), `remote` (the Git URL) and `branch` (the Git branch).
 async fn sync_run_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
     let Some(path) = req.params.get("path").and_then(Value::as_str) else {
         return Ok(bad_params(&req.id, "need path"));
     };
     let path = PathBuf::from(path);
+    let transport = req
+        .params
+        .get("transport")
+        .and_then(Value::as_str)
+        .unwrap_or("file")
+        .to_string();
+    let remote = req
+        .params
+        .get("remote")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let branch = req
+        .params
+        .get("branch")
+        .and_then(Value::as_str)
+        .unwrap_or("main")
+        .to_string();
+    if transport == "git" && remote.trim().is_empty() {
+        return Ok(bad_params(&req.id, "the git transport needs a remote"));
+    }
     let eng = Arc::clone(engine);
+    let kind = transport.clone();
     // The op log is read and written on the blocking pool.
-    let res = tokio::task::spawn_blocking(move || eng.sync_ops(&path)).await;
+    let res = tokio::task::spawn_blocking(move || match kind.as_str() {
+        "folder" => eng.sync_transport(&scholara_sync::FolderTransport::new(path)),
+        "git" => eng.sync_transport(&scholara_sync::GitTransport::new(path, remote, branch)),
+        _ => eng.sync_ops(&path),
+    })
+    .await;
     Ok(match res {
         Ok(Ok(outcome)) => ok(
             &req.id,
             serde_json::json!({
                 "applied": outcome.applied,
                 "skipped": outcome.skipped,
-                "exported": outcome.exported
+                "exported": outcome.exported,
+                "transport": transport
             }),
         ),
         Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
@@ -676,6 +714,74 @@ mod tests {
 
     /// The new write methods: parameter and result shapes are a contract
     /// with the desktop app, so they are pinned here.
+    /// The group transports over IPC: the daemon is the single writer, so
+    /// the exchange happens there.
+    #[tokio::test]
+    async fn sync_with_a_group_folder() {
+        let sock = tmp_sock("sync");
+        let engine = Arc::new(AppEngine::open(tmp_db()).unwrap());
+        let engine2 = engine.clone();
+        let sock2 = sock.clone();
+        tokio::spawn(async move { serve(&sock2, engine2).await });
+        let mut c = None;
+        for _ in 0..50 {
+            if let Ok(client) = Client::connect(&sock).await {
+                c = Some(client);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let mut c = c.expect("server bound");
+
+        let item = Item::new(ItemType::Preprint, "Group Paper", 1_700_000_000_000).unwrap();
+        c.request("library.upsert", json!({ "item": item }))
+            .await
+            .unwrap();
+
+        let group = std::env::temp_dir().join(format!("scholara-ipc-group-{}", ulid::Ulid::new()));
+        let first = c
+            .request(
+                "library.sync.run",
+                json!({
+                    "path": group.to_string_lossy(),
+                    "transport": "folder",
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first["transport"], "folder");
+        assert_eq!(first["exported"], 1);
+
+        // The group already holds the op: nothing is applied, nothing is sent.
+        let second = c
+            .request(
+                "library.sync.run",
+                json!({
+                    "path": group.to_string_lossy(),
+                    "transport": "folder",
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second["applied"], 0);
+        assert_eq!(second["exported"], 0);
+
+        // A transport that needs a remote says so.
+        let err = c
+            .request(
+                "library.sync.run",
+                json!({
+                    "path": group.to_string_lossy(),
+                    "transport": "git",
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IpcError::Rpc { code: -32602, .. }));
+
+        let _ = std::fs::remove_dir_all(&group);
+    }
+
     #[tokio::test]
     async fn new_write_methods_round_trip() {
         let sock = tmp_sock("new");

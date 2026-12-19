@@ -30,6 +30,12 @@ All notable changes to Scholara are documented here, following
   of its embeddings. The embedding is deterministic and local — no model
   download, no network — so the ranking is the same on every machine.
 - `scholara-ai`: `cosine_similarity` over the 384-dim int8 vectors.
+- Group libraries. The operation log can travel to a shared folder (a cloud
+  drive, a sync folder, a network mount) or to a Git repository — a GitHub
+  one, if you like — where it lives as ordinary files under `ops/`, so the
+  group gets the history and the review for free. The **Sync** dialog picks
+  the transport; `scholara sync <path> --transport folder|git` does the same
+  from the command line.
 
 ### Changed
 - The Zotero importer runs in the daemon, which is the only writer of

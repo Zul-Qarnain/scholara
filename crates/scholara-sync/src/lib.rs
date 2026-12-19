@@ -2,7 +2,8 @@
 //!
 //! Transport-agnostic v0: [`pull_ops`] reads an ordered batch from a local
 //! db, [`push_ops`] replays a remote batch through [`LibraryDb::replay_op`].
-//! File/remote transports (local folders, S3/R2) move these batches as JSON.
+//! The [`transport`] module moves these batches to the group and back: a
+//! shared folder, a Git repository, or a file handed over by hand.
 
 use scholara_db::{DbError, LibraryDb};
 use scholara_models::OpLogEntry;
@@ -21,7 +22,16 @@ pub enum SyncError {
     /// Malformed op file.
     #[error("bad op file {path}: {msg}")]
     BadFile { path: String, msg: String },
+    /// The Git transport could not do its work.
+    #[error("git: {0}")]
+    Git(String),
 }
+
+/// Where a group of libraries meet: a shared folder, a Git repository, or a
+/// file handed over by hand.
+pub mod transport;
+
+pub use transport::{FolderTransport, GitTransport, Transport};
 
 /// Outcome of one [`push_ops`] batch.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -30,6 +40,29 @@ pub struct SyncReport {
     pub skipped: usize,
     /// Highest HLC seen in the batch (applied or not).
     pub last_hlc: Option<String>,
+}
+
+/// Every op in the log, oldest first.
+///
+/// The log is read in pages, because one page is bounded by the database.
+pub fn all_ops(db: &LibraryDb) -> Result<Vec<OpLogEntry>, SyncError> {
+    let mut out: Vec<OpLogEntry> = Vec::new();
+    let mut since: Option<String> = None;
+    // The loop is bounded: if two ops ever shared an HLC, the page would
+    // not move forward and this would spin forever.
+    for _ in 0..1_000 {
+        let page = pull_ops(db, since.as_deref(), 5_000)?;
+        if page.is_empty() {
+            break;
+        }
+        let last = page.last().map(|op| op.hlc.clone());
+        out.extend(page);
+        match last {
+            Some(hlc) if Some(&hlc) != since.as_ref() => since = Some(hlc),
+            _ => break,
+        }
+    }
+    Ok(out)
 }
 
 /// Pull ops after `since` (exclusive), oldest first, bounded. `since=None`

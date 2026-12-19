@@ -47,6 +47,7 @@
 | **Duplicate detection** | ✅ Working | Groups records by DOI, then by title, the way Zotero does |
 | **Single-writer daemon** | ✅ Working | `scholara-d`, Unix-socket JSON-RPC; the app auto-spawns it |
 | **HLC op-log + LWW sync** | ✅ Working | Deterministic convergence, tombstones, batch replay |
+| **Group libraries** | ✅ Working | The op log over a peer file, a shared folder or a Git repository |
 | **Favorites / Notes / Attachments** | ✅ Working | Persisted through the daemon, not the UI process |
 | **CLI** | ✅ Working | `scholara` + `scholara-d` |
 | **MCP server** | ⚠️ Partial | 6 of 8 tools live; the other two return an explicit error |
@@ -262,6 +263,7 @@ or `$SCHOLARA_DB`.
 | `scholara collection "NAME" [--parent ID]` | Creates or updates a collection |
 | `scholara serve [--socket PATH]` | Runs the IPC daemon in the foreground |
 | `scholara search "TEXT" [--semantic] [--limit N]` | Searches the library; `--semantic` ranks by embedding similarity |
+| `scholara sync <PATH> [--transport file\|folder\|git] [--remote URL] [--branch B]` | Exchanges the op log with a peer or a group |
 
 ```bash
 $ scholara --db library.sqlite add "Deep Learning" --kind preprint --year 2016
@@ -276,6 +278,40 @@ $ scholara --db library.sqlite list --query deep
 
 Every mutation goes to the running daemon over IPC. Pass `--standalone` when
 no daemon is running and this process should be the single writer.
+
+### Group libraries
+
+Several people working on the same papers can share one library. Everyone
+points their copy at the same place, and the operations are merged there:
+last writer wins, so the same paper edited in two places keeps the newer
+edit and the older one is skipped.
+
+Three places to meet, chosen in the app's **Sync** dialog or on the command
+line:
+
+| Transport | The group is | Good for |
+|---|---|---|
+| `file` | one JSONL file | handing a library over by hand |
+| `folder` | a shared folder — a cloud drive, a sync folder, a network mount | a small group on Dropbox, OneDrive or Syncthing |
+| `git` | a Git repository | a group working on a repository together |
+
+**The Git one is the interesting one.** The operation log lives in the
+repository as ordinary files under `ops/`, so the group gets the history,
+the blame and the pull request that a Git workflow already gives you — and
+the repository can be a GitHub one:
+
+```bash
+# every member clones the group's repository once
+$ git clone git@github.com:our-lab/papers.git ~/papers-group
+
+# and points their library at it
+$ scholara --db library.sqlite sync ~/papers-group \
+    --transport git --remote git@github.com:our-lab/papers.git --branch main
+{"applied":3,"exported":2,"skipped":1,"transport":"git"}
+```
+
+The daemon is the single writer, so the exchange always happens there; the
+app and the CLI only name the place.
 
 ### Daemon (single writer) and IPC
 

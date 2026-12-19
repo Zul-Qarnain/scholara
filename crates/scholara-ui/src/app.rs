@@ -68,6 +68,57 @@ pub enum Scope {
     Unfiled,
 }
 
+/// Where the operation log travels when a group syncs.
+///
+/// A group library is a shared place the members of a group meet: a file
+/// handed over by hand, a shared folder (a cloud drive, a sync folder, a
+/// network mount) or a Git repository — the group works on a repo together,
+/// so the op log lives in the repo as ordinary files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncTransport {
+    /// One JSONL file, handed over by hand.
+    File,
+    /// A shared folder every member can see.
+    Folder,
+    /// A Git repository: a local clone and the group's remote.
+    Git,
+}
+
+impl SyncTransport {
+    /// The name of the transport, as the daemon knows it.
+    fn id(self) -> &'static str {
+        match self {
+            SyncTransport::File => "file",
+            SyncTransport::Folder => "folder",
+            SyncTransport::Git => "git",
+        }
+    }
+
+    /// The label on the button.
+    fn label(self) -> &'static str {
+        match self {
+            SyncTransport::File => "Peer file",
+            SyncTransport::Folder => "Shared folder",
+            SyncTransport::Git => "Git repository",
+        }
+    }
+
+    /// What this transport needs, in one sentence.
+    fn hint(self) -> &'static str {
+        match self {
+            SyncTransport::File => {
+                "Exchange the operation log with a peer file: one JSONL file, handed over by hand."
+            }
+            SyncTransport::Folder => {
+                "Point every member at the same folder — a cloud drive, a sync folder or a network mount. Each member writes its own batch files, so nobody overwrites anybody."
+            }
+            SyncTransport::Git => {
+                "The group works on a repository together: the operation log lives in the repo as ordinary files, so the group gets the history and the review for free. Point the app at the clone and at the group's remote."
+            }
+        }
+    }
+}
+
 /// The dialog that takes over the workspace while it is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Modal {
@@ -203,8 +254,15 @@ pub struct ScholaraApp {
     editing_note: Option<String>,
     /// The attach-PDF form: the path of the file to attach.
     attach_path: Entity<InputState>,
-    /// The sync form: the peer op-log file.
+    /// The sync form: the peer op-log file, the shared folder, or the local
+    /// clone of the group's repo.
     sync_path: Entity<InputState>,
+    /// Which transport the sync form uses.
+    sync_transport: SyncTransport,
+    /// The sync form: the group's Git remote.
+    sync_remote: Entity<InputState>,
+    /// The sync form: the group's Git branch.
+    sync_branch: Entity<InputState>,
     /// The note body waiting to be pushed into the notes editor.
     ///
     /// `InputState::set_value` needs a `Window`, which only `render` has, so
@@ -308,6 +366,11 @@ impl ScholaraApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/paper.pdf"));
         let sync_path =
             cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/peer-ops.jsonl"));
+        // The Git transport needs a remote and a branch; the branch starts
+        // on the one a group repo usually has.
+        let sync_remote = cx
+            .new(|cx| InputState::new(window, cx).placeholder("git@github.com:you/your-group.git"));
+        let sync_branch = cx.new(|cx| InputState::new(window, cx).placeholder("main"));
         // The collection form keeps its own input state so the field can be
         // reset when the dialog opens again.
         let collection_name =
@@ -369,6 +432,9 @@ impl ScholaraApp {
             pending_note: None,
             attach_path,
             sync_path,
+            sync_transport: SyncTransport::File,
+            sync_remote,
+            sync_branch,
             attach_task: None,
             sync_task: None,
             note_task: None,
@@ -1000,21 +1066,43 @@ impl ScholaraApp {
         self.attach_task = Some(task);
     }
 
-    /// Exchange the op log with a peer file.
+    /// Exchange the op log with a peer file, a shared folder or a group repo.
     fn run_sync(&mut self, cx: &mut Context<Self>) {
         let path = self
             .sync_path
             .read_with(cx, |state, _| state.value().to_string());
         let path = path.trim().to_string();
+        let transport = self.sync_transport;
         if path.is_empty() {
-            self.status_message = "Type the path of the peer op-log file".into();
+            self.status_message = match transport {
+                SyncTransport::File => "Type the path of the peer op-log file".into(),
+                SyncTransport::Folder => "Type the path of the shared folder".into(),
+                SyncTransport::Git => "Type the path of the local clone of the group's repo".into(),
+            };
+            cx.notify();
+            return;
+        }
+        let remote = self
+            .sync_remote
+            .read_with(cx, |state, _| state.value().to_string());
+        let remote = remote.trim().to_string();
+        let branch = self
+            .sync_branch
+            .read_with(cx, |state, _| state.value().to_string());
+        let branch = if branch.trim().is_empty() {
+            "main".to_string()
+        } else {
+            branch.trim().to_string()
+        };
+        if transport == SyncTransport::Git && remote.is_empty() {
+            self.status_message = "Type the URL of the group's repository".into();
             cx.notify();
             return;
         }
         let socket = socket_path();
 
         let task = cx.spawn(async move |this, cx| {
-            let result = run_sync(&socket, &path).await;
+            let result = run_sync(&socket, &path, transport, &remote, &branch).await;
             let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
                 match result {
                     Ok((applied, skipped, exported)) => {
@@ -2131,6 +2219,57 @@ impl ScholaraApp {
     ///
     /// The op log is exchanged with a peer file: the daemon replays the
     /// peer's operations and writes the merged stream back.
+    /// The row of transport buttons: a file, a shared folder, a Git repo.
+    fn sync_transport_picker(&self, entity: Entity<ScholaraApp>) -> Div {
+        let mut row = div().flex().flex_row().gap(px(6.));
+        for transport in [
+            SyncTransport::File,
+            SyncTransport::Folder,
+            SyncTransport::Git,
+        ] {
+            let active = self.sync_transport == transport;
+            let pick = entity.clone();
+            row = row.child(
+                div()
+                    .id(format!("sync-transport-{}", transport.id()))
+                    .flex_1()
+                    .h(px(30.))
+                    .px(px(8.))
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.))
+                    .text_color(if active {
+                        palette::text()
+                    } else {
+                        palette::text_muted()
+                    })
+                    .bg(if active {
+                        palette::card_active_bg()
+                    } else {
+                        palette::card_bg()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette::accent()
+                    } else {
+                        palette::border()
+                    })
+                    .hover(|style| style.border_color(palette::accent()))
+                    .cursor_pointer()
+                    .child(div().min_w(px(0.)).truncate().child(transport.label()))
+                    .on_click(move |_, _window, cx| {
+                        pick.update(cx, |this, cx| {
+                            this.sync_transport = transport;
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+        row
+    }
+
     fn sync_modal(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> Div {
         div()
             .flex_1()
@@ -2165,15 +2304,40 @@ impl ScholaraApp {
                         div()
                             .text_size(px(11.))
                             .text_color(palette::text_muted())
-                            .child("Exchange the operation log with a peer file."),
+                            .child(self.sync_transport.hint()),
+                    )
+                    // The transport: a file, a shared folder or a Git repo.
+                    .child(self.sync_transport_picker(entity.clone()))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(palette::text_faint())
+                            .child(match self.sync_transport {
+                                SyncTransport::File => "The op-log file to exchange.",
+                                SyncTransport::Folder => {
+                                    "The shared folder every member points at."
+                                }
+                                SyncTransport::Git => "The local clone of the group's repo.",
+                            }),
                     )
                     .child(Input::new(&self.sync_path).h(px(32.)))
+                    // The Git transport needs a remote and a branch as well.
+                    .when(self.sync_transport == SyncTransport::Git, |this| {
+                        this.child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(palette::text_faint())
+                                .child("The group's remote and branch."),
+                        )
+                        .child(Input::new(&self.sync_remote).h(px(32.)))
+                        .child(Input::new(&self.sync_branch).h(px(32.)))
+                    })
                     .child(
                         div()
                             .text_size(px(10.))
                             .text_color(palette::text_faint())
                             .child(
-                                "The peer's operations are replayed (last writer wins) and the merged log is written back.",
+                                "The group's operations are replayed (last writer wins) and the ops the group is missing are sent back.",
                             ),
                     )
                     .child(
@@ -3904,14 +4068,25 @@ async fn attach_pdf(socket: &Path, item_id: &str, path: &str) -> Result<Attachme
     serde_json::from_value(value["attachment"].clone()).map_err(|e| e.to_string())
 }
 
-/// Exchange the op log with a peer file.
+/// Exchange the op log with a peer file, a shared folder or a group repo.
 ///
 /// Returns `(applied, skipped, exported)`.
-async fn run_sync(socket: &Path, path: &str) -> Result<(u64, u64, u64), String> {
+async fn run_sync(
+    socket: &Path,
+    path: &str,
+    transport: SyncTransport,
+    remote: &str,
+    branch: &str,
+) -> Result<(u64, u64, u64), String> {
     let value = daemon_request(
         socket,
         "library.sync.run",
-        serde_json::json!({ "path": path }),
+        serde_json::json!({
+            "path": path,
+            "transport": transport.id(),
+            "remote": remote,
+            "branch": branch,
+        }),
     )
     .await?;
     let applied = value["applied"].as_u64().unwrap_or(0);

@@ -16,7 +16,7 @@ use scholara_models::{
     Annotation, Attachment, Collection, DomainEvent, Item, ItemFilter, ItemSummary, Note,
     OpLogEntry, Page,
 };
-use scholara_sync::SyncError;
+use scholara_sync::{SyncError, Transport};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -359,6 +359,35 @@ impl AppEngine {
             .list_attachments(item_id)?)
     }
 
+    /// Exchange the op log with a group through a transport.
+    ///
+    /// This is what a group library is: the group's ops are replayed first
+    /// (last writer wins; the ops we already have are skipped), then the ops
+    /// the group is missing are sent to it. The group never receives an op
+    /// it already holds, so syncing twice in a row does not grow the
+    /// transport.
+    ///
+    /// The transport does the moving — a shared folder, a Git repository —
+    /// and the library does the merging, so every transport behaves the
+    /// same way.
+    pub fn sync_transport(&self, transport: &dyn Transport) -> Result<SyncOutcome, CoreError> {
+        let mut guard = self.db.lock().expect("db mutex poisoned");
+        let mut outcome = SyncOutcome::default();
+
+        let remote_ops = transport.pull().map_err(map_sync_err)?;
+        let local_ops = scholara_sync::all_ops(&guard).map_err(map_sync_err)?;
+
+        if !remote_ops.is_empty() {
+            let report = scholara_sync::push_ops(&mut guard, &remote_ops).map_err(map_sync_err)?;
+            outcome.applied = report.applied;
+            outcome.skipped = report.skipped;
+        }
+
+        let missing = scholara_sync::transport::ops_missing_from(&remote_ops, &local_ops);
+        outcome.exported = transport.push(&missing).map_err(map_sync_err)?;
+        Ok(outcome)
+    }
+
     /// Exchange the op log with a peer through one JSONL file.
     ///
     /// The peer's ops are replayed first (last-writer-wins; ops we already
@@ -424,6 +453,7 @@ impl AppEngine {
 mod tests {
     use super::*;
     use scholara_models::ItemType;
+    use scholara_sync::FolderTransport;
 
     fn tmp_db() -> (AppEngine, PathBuf) {
         let path =
@@ -605,6 +635,48 @@ mod tests {
         assert!(eng.get_item(&item.id).unwrap().is_some());
 
         drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two libraries over a shared folder: the group converges.
+    #[test]
+    fn sync_transport_shares_a_group() {
+        let dir = tmp_dir();
+        let group = dir.join("group");
+        let alice = AppEngine::open(&dir.join("alice.sqlite")).unwrap();
+        let bob = AppEngine::open(&dir.join("bob.sqlite")).unwrap();
+
+        let paper = Item::new(ItemType::JournalArticle, "Group Paper", 1_700_000_000_000).unwrap();
+        alice.upsert_item(&paper).unwrap();
+
+        // Alice pushes to the group, Bob pulls it in.
+        let transport = FolderTransport::new(&group);
+        let outcome = alice.sync_transport(&transport).unwrap();
+        assert_eq!(outcome.exported, 1);
+
+        let transport = FolderTransport::new(&group);
+        let outcome = bob.sync_transport(&transport).unwrap();
+        assert_eq!(outcome.applied, 1);
+        assert!(bob.get_item(&paper.id).unwrap().is_some());
+
+        // A second exchange changes nothing: the group already holds the op.
+        let transport = FolderTransport::new(&group);
+        let outcome = bob.sync_transport(&transport).unwrap();
+        assert_eq!(outcome.applied, 0);
+        assert_eq!(outcome.exported, 0);
+
+        // And the paper Bob adds reaches Alice.
+        let note = Item::new(ItemType::Preprint, "Bob's Note", 1_700_000_000_001).unwrap();
+        bob.upsert_item(&note).unwrap();
+        let transport = FolderTransport::new(&group);
+        bob.sync_transport(&transport).unwrap();
+        let transport = FolderTransport::new(&group);
+        let outcome = alice.sync_transport(&transport).unwrap();
+        assert_eq!(outcome.applied, 1);
+        assert!(alice.get_item(&note.id).unwrap().is_some());
+
+        drop(alice);
+        drop(bob);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

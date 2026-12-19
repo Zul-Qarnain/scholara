@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 scholara-core = { path = "../scholara-core" }
 scholara-models = { path = "../scholara-models" }
+# The transports a group library can use: a shared folder, a Git repo.
+scholara-sync = { path = "../scholara-sync" }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 interprocess = { workspace = true }
