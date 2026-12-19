@@ -434,7 +434,7 @@ impl AppEngine {
     /// has of it.
     pub fn op_count(&self) -> Result<usize, CoreError> {
         let guard = self.db.lock().expect("db mutex poisoned");
-        Ok(scholara_sync::all_ops(&guard)?.len())
+        Ok(scholara_sync::all_ops(&guard).map_err(map_sync_err)?.len())
     }
 
     /// Full item by id, or `None`.
