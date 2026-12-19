@@ -24,6 +24,12 @@ All notable changes to Scholara are documented here, following
 - `desktop` workflow: the app is built, linted and smoke-tested under Xvfb on
   every push, and packaged as a Linux AppImage. A tagged build attaches the
   image to the release.
+- The MCP tool `compare_papers`: two papers compared by DOI, title, year,
+  creators and tags, with a verdict on whether they are the same paper.
+- `scholara search --semantic`: the library ranked by the cosine similarity
+  of its embeddings. The embedding is deterministic and local — no model
+  download, no network — so the ranking is the same on every machine.
+- `scholara-ai`: `cosine_similarity` over the 384-dim int8 vectors.
 
 ### Changed
 - The Zotero importer runs in the daemon, which is the only writer of
@@ -35,12 +41,21 @@ All notable changes to Scholara are documented here, following
 ### Fixed
 - The daemon expands a leading `~` in the paths it is given, so the path the
   import dialog suggests can be typed as it stands.
+- The layout no longer overlaps itself: the search field may shrink so the
+  top-bar buttons stay on the bar, every dialog keeps its width but gives way
+  on a narrow window and is capped so it cannot print over the frame around
+  it, and long names (collections, tags, papers, PDF titles, status
+  messages) are cut with an ellipsis instead of wrapping into the row below.
+- The desktop crate's unit tests run in CI now. They never ran before, and
+  one of them was wrong: it claimed the Midnight scheme was light and
+  Parchment was dark, the opposite of the palettes.
 
 ### Planned
 - `scholara-connector`: axum browser-extension bridge (Spec 05).
 - Tier-2 `rquickjs` translators with 30s idle drop (Spec 05 AT2).
 - `scholara-pdf` / `scholara-ai`: pdfium text+bbox, chunks, int8 vec search.
-- Live MCP tools: `get_paper_chunks`, `create_annotation`, `compare_papers`.
+- Live MCP tools: `get_paper_chunks`, `create_annotation`.
+- A neural encoder for the similarity search, so paraphrases are found too.
 - Sync file transports: local folders, S3/R2/WebDAV.
 - Streamable HTTP transport for `scholara-mcp` (after `rmcp` upgrade).
 

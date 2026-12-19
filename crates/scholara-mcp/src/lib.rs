@@ -152,26 +152,26 @@ impl ScholaraMcp {
         let second_creators = creator_keys(&second.creators);
         let shared_creators: Vec<String> = first_creators
             .iter()
-            .filter(|key| second_creators.contains(key))
+            .filter(|key| second_creators.contains(*key))
             .cloned()
             .collect();
 
         let shared_tags: Vec<String> = first
             .tags
             .iter()
-            .filter(|tag| second.tags.contains(tag))
+            .filter(|tag| second.tags.contains(*tag))
             .cloned()
             .collect();
         let only_in_first: Vec<String> = first
             .tags
             .iter()
-            .filter(|tag| !second.tags.contains(tag))
+            .filter(|tag| !second.tags.contains(*tag))
             .cloned()
             .collect();
         let only_in_second: Vec<String> = second
             .tags
             .iter()
-            .filter(|tag| !first.tags.contains(tag))
+            .filter(|tag| !first.tags.contains(*tag))
             .cloned()
             .collect();
 

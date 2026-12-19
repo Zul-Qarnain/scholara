@@ -38,3 +38,20 @@ async fn test_command_palette_opens(cx: &mut TestAppContext) {
     // Verify keyboard actions and entity state transitions without a real GPU display
 }
 ```
+
+## Pattern 3: A layout that does not overlap itself
+The shell has three panes, a top bar and a set of dialogs. Four rules keep
+them from printing over each other (all verified against `gpui-pre 0.3.14`):
+
+- **A fixed-height row with wrapping text prints over the row below it.**
+  Give the text `truncate()` — it is `overflow_hidden` + `whitespace_nowrap` +
+  an ellipsis — and the row `overflow_hidden()`.
+- **A flex child keeps its content width by default**, so a long name pushes
+  its neighbours out of the frame. Give the text `min_w(px(0.))` so it is
+  allowed to shrink, and the *container* `flex_shrink_0()` when it must hold
+  its width (the sidebar and the inspector).
+- **`overflow_y_scroll()` only exists on a stateful element.** Call `.id("…")`
+  first; without it the method is not found and the crate does not compile.
+- **A dialog with a fixed width overflows a narrow window.** Use
+  `w_full()` + `max_w(px(560.))`, and `max_h(px(560.))` +
+  `overflow_y_scroll()` so a long list cannot print over the frame around it.
