@@ -20,19 +20,16 @@ fn a_group_over_a_shared_folder() {
     let bob = dir.join("bob.sqlite");
     let bin = env!("CARGO_BIN_EXE_scholara");
 
-    let run = |args: &[&str]| -> (bool, String) {
+    let run = |args: &[&str]| -> (bool, String, String) {
         let out = Command::new(bin).args(args).output().expect("run scholara");
         (
             out.status.success(),
-            format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            ),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     };
 
-    let (ok, out) = run(&[
+    let (ok, _, err) = run(&[
         "--db",
         alice.to_str().unwrap(),
         "--standalone",
@@ -41,10 +38,10 @@ fn a_group_over_a_shared_folder() {
         "--kind",
         "preprint",
     ]);
-    assert!(ok, "add failed: {out}");
+    assert!(ok, "add failed: {err}");
 
     // Alice pushes to the group.
-    let (ok, out) = run(&[
+    let (ok, out, err) = run(&[
         "--db",
         alice.to_str().unwrap(),
         "--standalone",
@@ -53,11 +50,13 @@ fn a_group_over_a_shared_folder() {
         "--transport",
         "folder",
     ]);
-    assert!(ok, "sync failed: {out}");
-    assert!(out.contains("\"exported\": 1"), "got: {out}");
+    assert!(ok, "sync failed: {err}");
+    let value: serde_json::Value = serde_json::from_str(&out).expect("the sync prints json");
+    assert_eq!(value["transport"], "folder");
+    assert_eq!(value["exported"], 1, "got: {out}");
 
     // Bob pulls it in.
-    let (ok, out) = run(&[
+    let (ok, out, err) = run(&[
         "--db",
         bob.to_str().unwrap(),
         "--standalone",
@@ -66,16 +65,17 @@ fn a_group_over_a_shared_folder() {
         "--transport",
         "folder",
     ]);
-    assert!(ok, "sync failed: {out}");
-    assert!(out.contains("\"applied\": 1"), "got: {out}");
+    assert!(ok, "sync failed: {err}");
+    let value: serde_json::Value = serde_json::from_str(&out).expect("the sync prints json");
+    assert_eq!(value["applied"], 1, "got: {out}");
 
     // The paper is in Bob's library.
-    let (ok, out) = run(&["--db", bob.to_str().unwrap(), "--standalone", "list"]);
-    assert!(ok, "list failed: {out}");
+    let (ok, out, err) = run(&["--db", bob.to_str().unwrap(), "--standalone", "list"]);
+    assert!(ok, "list failed: {err}");
     assert!(out.contains("Group Paper"), "got: {out}");
 
     // A second exchange changes nothing.
-    let (ok, out) = run(&[
+    let (ok, out, err) = run(&[
         "--db",
         bob.to_str().unwrap(),
         "--standalone",
@@ -84,8 +84,10 @@ fn a_group_over_a_shared_folder() {
         "--transport",
         "folder",
     ]);
-    assert!(ok, "sync failed: {out}");
-    assert!(out.contains("\"exported\": 0"), "got: {out}");
+    assert!(ok, "sync failed: {err}");
+    let value: serde_json::Value = serde_json::from_str(&out).expect("the sync prints json");
+    assert_eq!(value["exported"], 0, "got: {out}");
+    assert_eq!(value["applied"], 0, "got: {out}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
