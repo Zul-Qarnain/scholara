@@ -1162,6 +1162,10 @@ impl ScholaraApp {
                     .items_center()
                     .gap(px(10.))
                     .px(px(16.))
+                    // Nothing in the bar may spill out of it: the row has a
+                    // fixed height, so a label that wrapped would print over
+                    // the row below.
+                    .overflow_hidden()
                     .child(
                         // Brand
                         div()
@@ -1169,6 +1173,7 @@ impl ScholaraApp {
                             .flex_row()
                             .items_center()
                             .gap(px(10.))
+                            .min_w(px(0.))
                             .child(
                                 // The real Scholara mark — an "S" drawn from an open
                                 // book — in the theme's colour. It used to be a blue
@@ -1191,16 +1196,22 @@ impl ScholaraApp {
                                 div()
                                     .flex()
                                     .flex_col()
+                                    // The brand block gives up space before the
+                                    // search field does, so the field never
+                                    // collapses to nothing.
+                                    .min_w(px(0.))
                                     .child(
                                         div()
                                             .text_size(px(15.))
                                             .font_weight(FontWeight::BOLD)
+                                            .truncate()
                                             .child("Scholara"),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(10.))
                                             .text_color(palette::text_faint())
+                                            .truncate()
                                             .child(format!(
                                                 "v{version} · local-first · {}",
                                                 self.theme.label()
@@ -1212,8 +1223,14 @@ impl ScholaraApp {
                         // Global search. The field is capped, but the space it sits
                         // in grows, so the actions on the right stay on the right
                         // instead of huddling next to the search box.
+                        //
+                        // `min_w(0)` is what lets the field shrink: a flex child
+                        // keeps its content width by default, so on a narrow
+                        // window the field used to push the buttons off the
+                        // edge of the bar.
                         div()
                             .flex_1()
+                            .min_w(px(0.))
                             .mx(px(12.))
                             .child(Input::new(&search).h(px(32.)).w_full().max_w(px(420.))),
                     )
@@ -1224,6 +1241,9 @@ impl ScholaraApp {
                             .flex_row()
                             .items_center()
                             .gap(px(8.))
+                            // The buttons are the last thing that should give
+                            // up room.
+                            .flex_shrink_0()
                             .child({
                                 // The button owns its own handle so the rest of the
                                 // top bar can keep using the shared one.
@@ -1233,6 +1253,7 @@ impl ScholaraApp {
                                     .h(px(32.))
                                     .px(px(12.))
                                     .rounded_md()
+                                    .flex_shrink_0()
                                     .bg(palette::button_bg())
                                     .hover(|style| style.bg(palette::button_hover_bg()))
                                     .flex()
@@ -1288,6 +1309,7 @@ impl ScholaraApp {
                                     .id("btn-settings")
                                     .size(px(32.))
                                     .rounded_md()
+                                    .flex_shrink_0()
                                     .bg(palette::button_bg())
                                     .hover(|style| style.bg(palette::button_hover_bg()))
                                     .flex()
@@ -1319,6 +1341,10 @@ impl ScholaraApp {
                         .items_center()
                         .text_size(px(11.))
                         .text_color(palette::text_muted())
+                        // The strip is one line tall. A long message used to
+                        // wrap and print over the workspace below it.
+                        .min_w(px(0.))
+                        .truncate()
                         .child(self.status_message.clone()),
                 )
             })
@@ -1346,7 +1372,13 @@ impl ScholaraApp {
             .p(px(24.))
             .child(
                 div()
-                    .w(px(560.))
+                    // The dialog keeps the width it was designed for, but
+                    // gives way when the window is narrower, and it never
+                    // grows taller than the space under the top bar.
+                    .w_full()
+                    .max_w(px(560.))
+                    .max_h(px(560.))
+                    .overflow_y_scroll()
                     .p(px(20.))
                     .rounded_lg()
                     .bg(palette::panel_bg())
@@ -1621,7 +1653,10 @@ impl ScholaraApp {
             .p(px(24.))
             .child(
                 div()
-                    .w(px(520.))
+                    .w_full()
+                    .max_w(px(520.))
+                    .max_h(px(560.))
+                    .overflow_y_scroll()
                     .p(px(20.))
                     .rounded_lg()
                     .bg(palette::panel_bg())
@@ -1778,7 +1813,10 @@ impl ScholaraApp {
             .p(px(24.))
             .child(
                 div()
-                    .w(px(520.))
+                    .w_full()
+                    .max_w(px(520.))
+                    .max_h(px(560.))
+                    .overflow_y_scroll()
                     .p(px(20.))
                     .rounded_lg()
                     .bg(palette::panel_bg())
@@ -1881,8 +1919,10 @@ impl ScholaraApp {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w(px(0.))
                                 .text_size(px(11.))
                                 .text_color(palette::text())
+                                .truncate()
                                 .child(item.title.clone()),
                         )
                         .child(
@@ -1941,8 +1981,10 @@ impl ScholaraApp {
             .p(px(24.))
             .child(
                 div()
-                    .w(px(620.))
+                    .w_full()
+                    .max_w(px(620.))
                     .max_h(px(560.))
+                    .overflow_y_scroll()
                     .p(px(20.))
                     .rounded_lg()
                     .bg(palette::panel_bg())
@@ -2018,7 +2060,10 @@ impl ScholaraApp {
             .p(px(24.))
             .child(
                 div()
-                    .w(px(520.))
+                    .w_full()
+                    .max_w(px(520.))
+                    .max_h(px(560.))
+                    .overflow_y_scroll()
                     .p(px(20.))
                     .rounded_lg()
                     .bg(palette::panel_bg())
@@ -2092,7 +2137,10 @@ impl ScholaraApp {
             .p(px(24.))
             .child(
                 div()
-                    .w(px(520.))
+                    .w_full()
+                    .max_w(px(520.))
+                    .max_h(px(560.))
+                    .overflow_y_scroll()
                     .p(px(20.))
                     .rounded_lg()
                     .bg(palette::panel_bg())
@@ -2166,7 +2214,10 @@ impl ScholaraApp {
             .p(px(24.))
             .child(
                 div()
-                    .w(px(560.))
+                    .w_full()
+                    .max_w(px(560.))
+                    .max_h(px(560.))
+                    .overflow_y_scroll()
                     .p(px(20.))
                     .rounded_lg()
                     .bg(palette::panel_bg())
@@ -2382,7 +2433,8 @@ impl ScholaraApp {
             .p(px(24.))
             .child(
                 div()
-                    .w(px(560.))
+                    .w_full()
+                    .max_w(px(560.))
                     .rounded_lg()
                     .bg(palette::panel_bg())
                     .border_1()
@@ -2562,6 +2614,7 @@ impl ScholaraApp {
             .h(px(32.))
             .px(px(12.))
             .rounded_md()
+            .flex_shrink_0()
             .bg(palette::button_bg())
             .hover(|style| style.bg(palette::button_hover_bg()))
             .flex()
@@ -2594,6 +2647,7 @@ impl ScholaraApp {
                 .flex_row()
                 .items_center()
                 .gap(px(8.))
+                .overflow_hidden()
                 .bg(if active {
                     palette::card_active_bg()
                 } else {
@@ -2610,12 +2664,14 @@ impl ScholaraApp {
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(0.))
                         .text_size(px(12.))
                         .text_color(if active {
                             palette::text()
                         } else {
                             palette::text_muted()
                         })
+                        .truncate()
                         .child(label.to_string()),
                 )
                 .child(
@@ -2659,6 +2715,7 @@ impl ScholaraApp {
                 .flex_row()
                 .items_center()
                 .gap(px(8.))
+                .overflow_hidden()
                 .bg(if active {
                     palette::card_active_bg()
                 } else {
@@ -2675,12 +2732,14 @@ impl ScholaraApp {
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(0.))
                         .text_size(px(12.))
                         .text_color(if active {
                             palette::text()
                         } else {
                             palette::text_muted()
                         })
+                        .truncate()
                         .child(name.clone()),
                 )
                 .child(
@@ -2756,6 +2815,7 @@ impl ScholaraApp {
                 .flex_row()
                 .items_center()
                 .gap(px(8.))
+                .overflow_hidden()
                 .bg(if active {
                     palette::card_active_bg()
                 } else {
@@ -2771,12 +2831,14 @@ impl ScholaraApp {
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(0.))
                         .text_size(px(12.))
                         .text_color(if active {
                             palette::text()
                         } else {
                             palette::text_muted()
                         })
+                        .truncate()
                         .child(name.clone()),
                 )
                 .child(
@@ -2801,6 +2863,10 @@ impl ScholaraApp {
             .id("sidebar-scroll")
             .w(px(248.))
             .h_full()
+            // The tree keeps its width: without this the sidebar was the
+            // first thing to be squeezed when the window narrowed, and its
+            // rows started to print over each other.
+            .flex_shrink_0()
             .bg(palette::panel_bg())
             .border_r_1()
             .border_color(palette::border())
@@ -2865,8 +2931,10 @@ impl ScholaraApp {
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(0.))
                             .text_size(px(12.))
                             .text_color(palette::text_muted())
+                            .truncate()
                             .child("Duplicates"),
                     )
                     .child(
@@ -2987,6 +3055,7 @@ impl ScholaraApp {
                     .flex_row()
                     .items_center()
                     .gap(px(4.))
+                    .overflow_hidden()
                     .border_b_1()
                     .border_color(palette::border())
                     .child(library_tab)
@@ -3004,11 +3073,17 @@ impl ScholaraApp {
         entity: Entity<ScholaraApp>,
         action: impl Fn(&mut ScholaraApp, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
+        let label: gpui::SharedString = label.into();
         div()
             .id(id.to_string())
             .h(px(22.))
             .px(px(10.))
             .rounded_sm()
+            // A PDF can have a very long file name. The tab keeps its place
+            // in the bar and cuts the name off with an ellipsis instead of
+            // pushing the other tabs out of the window.
+            .max_w(px(220.))
+            .overflow_hidden()
             .bg(if active {
                 palette::card_active_bg()
             } else {
@@ -3023,7 +3098,7 @@ impl ScholaraApp {
                 palette::text_muted()
             })
             .cursor_pointer()
-            .child(label.into())
+            .child(div().min_w(px(0.)).truncate().child(label.into()))
             .on_click(move |_, _window, cx| {
                 entity.update(cx, |this, cx| action(this, cx));
             })
@@ -3067,6 +3142,8 @@ impl ScholaraApp {
                         .font_weight(FontWeight::BOLD)
                         .text_color(palette::text())
                         .line_height(px(18.))
+                        // A very long title takes two lines and no more.
+                        .line_clamp(2)
                         .child(item.title.clone()),
                 )
                 .child(
@@ -3074,6 +3151,7 @@ impl ScholaraApp {
                         .mt(px(4.))
                         .text_size(px(11.))
                         .text_color(palette::text_muted())
+                        .truncate()
                         .child(item_meta(item)),
                 )
                 .child(
@@ -3088,10 +3166,12 @@ impl ScholaraApp {
                                 .px(px(6.))
                                 .py(px(2.))
                                 .rounded_sm()
+                                .max_w(px(160.))
+                                .overflow_hidden()
                                 .bg(palette::tag_bg())
                                 .text_size(px(10.))
                                 .text_color(palette::tag_text())
-                                .child(format!("#{tag}"))
+                                .child(div().min_w(px(0.)).truncate().child(format!("#{tag}")))
                         })),
                 )
                 .on_click(move |_, _window, cx| {
@@ -3107,10 +3187,14 @@ impl ScholaraApp {
             .flex_row()
             .items_center()
             .justify_between()
+            .gap(px(8.))
+            .overflow_hidden()
             .child(
                 div()
                     .text_size(px(16.))
                     .font_weight(FontWeight::BOLD)
+                    .min_w(px(0.))
+                    .truncate()
                     .child(format!("{title} · {} papers", self.counts.all)),
             )
             .child(self.sort_control(entity.clone()));
@@ -3204,6 +3288,7 @@ impl ScholaraApp {
             .flex_row()
             .items_center()
             .gap(px(4.))
+            .flex_shrink_0()
             .child(
                 div()
                     .text_size(px(11.))
@@ -3280,6 +3365,9 @@ impl ScholaraApp {
             .id("inspector-scroll")
             .w(px(340.))
             .h_full()
+            // Like the sidebar, the inspector holds its width and the
+            // workspace in the middle gives way.
+            .flex_shrink_0()
             .bg(palette::panel_bg())
             .border_l_1()
             .border_color(palette::border())
@@ -3396,10 +3484,12 @@ impl ScholaraApp {
                         .px(px(7.))
                         .py(px(2.))
                         .rounded_sm()
+                        .max_w(px(160.))
+                        .overflow_hidden()
                         .bg(palette::tag_bg())
                         .text_size(px(10.))
                         .text_color(palette::tag_text())
-                        .child(format!("#{tag}"))
+                        .child(div().min_w(px(0.)).truncate().child(format!("#{tag}")))
                 }),
             ));
         }

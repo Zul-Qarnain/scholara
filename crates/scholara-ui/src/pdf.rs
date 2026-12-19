@@ -301,6 +301,8 @@ impl Render for PdfPane {
             .flex_row()
             .items_center()
             .gap(px(8.))
+            // The toolbar is one line tall, so nothing in it may wrap.
+            .overflow_hidden()
             .border_b_1()
             .border_color(palette::border())
             .child(
@@ -342,8 +344,11 @@ impl Render for PdfPane {
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(0.))
                     .text_size(px(11.))
                     .text_color(palette::text_faint())
+                    // The status is the first thing to give up room.
+                    .truncate()
                     .child(self.status.clone()),
             )
             .child(self.tool_button(
@@ -430,6 +435,7 @@ impl PdfPane {
             .h(px(24.))
             .px(px(8.))
             .rounded_sm()
+            .flex_shrink_0()
             .bg(palette::button_bg())
             .flex()
             .items_center()
