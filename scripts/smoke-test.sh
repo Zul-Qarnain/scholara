@@ -150,6 +150,15 @@ xdotool mousemove "$IMPORT_X" "$IMPORT_Y" click 1 2>/dev/null || true
 sleep 2
 shot 03-import
 
+# The import dialog is closed again, so the command palette can open: the
+# "Close" button sits at the bottom of the panel, measured from the rendered
+# window.
+IMPORT_CLOSE_X=$((X + 825))
+IMPORT_CLOSE_Y=$((Y + 589))
+echo "    the import dialog closes at ${IMPORT_CLOSE_X},${IMPORT_CLOSE_Y}"
+xdotool mousemove "$IMPORT_CLOSE_X" "$IMPORT_CLOSE_Y" click 1 2>/dev/null || true
+sleep 1
+
 # The settings dialog, with the theme picker. This one is a real check: the
 # mouse does not need the window to be focused, so if the click lands the
 # dialog has to be on the screen.
@@ -162,7 +171,19 @@ xdotool mousemove "$PARCHMENT_X" "$PARCHMENT_Y" click 1 2>/dev/null || true
 sleep 2
 shot 05-parchment
 
-# The command palette: the app binds both cmd-k and ctrl-k.
+# The settings dialog is closed again, so the command palette can open: the
+# "Close" button sits at the bottom of the panel, measured from the rendered
+# window.
+SETTINGS_CLOSE_X=$((X + 905))
+SETTINGS_CLOSE_Y=$((Y + 678))
+echo "    the settings dialog closes at ${SETTINGS_CLOSE_X},${SETTINGS_CLOSE_Y}"
+xdotool mousemove "$SETTINGS_CLOSE_X" "$SETTINGS_CLOSE_Y" click 1 2>/dev/null || true
+sleep 1
+
+# The command palette: the app binds cmd-k and ctrl-k. The pointer is moved
+# into the window first, because without a window manager the keyboard
+# follows the pointer.
+xdotool mousemove $((X + 60)) $((Y + 400)) 2>/dev/null || true
 xdotool key --clearmodifiers ctrl+k 2>/dev/null || true
 sleep 2
 shot 06-palette
