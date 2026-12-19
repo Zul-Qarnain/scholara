@@ -1164,9 +1164,6 @@ impl Render for ScholaraApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         let search = self.search.clone();
-        // The palette button owns its own handle, so the closure does not
-        // take the entity the rest of the bar uses.
-        let palette_entity = entity.clone();
 
         // The notes editor gets its text here, because setting an input's
         // value needs the window.
@@ -1236,6 +1233,9 @@ impl ScholaraApp {
         _cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let version = env!("CARGO_PKG_VERSION");
+        // The palette button owns its own handle, so its closure does not
+        // take the entity the rest of the bar uses.
+        let palette_entity = entity.clone();
 
         // The bar is a column: the row with the brand, the search and the
         // actions, and the status line under it. The status line was a
