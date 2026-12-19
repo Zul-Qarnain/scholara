@@ -153,7 +153,9 @@ jobs:
       - name: Check the image
         run: |
           set -euo pipefail
-          IMAGE="$(ls dist/Scholara-*.AppImage)"
+          # An absolute path: the check moves into another directory, and a
+          # relative one would not be there any more.
+          IMAGE="$(realpath "$(ls dist/Scholara-*.AppImage)")"
           ls -lh "$IMAGE"
           # The type-2 runtime finds its filesystem by the squashfs magic at
           # the end of the file; extracting it proves both are in place.
@@ -191,7 +193,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          IMAGE="$(ls dist/Scholara-*.AppImage)"
+          IMAGE="$(realpath "$(ls dist/Scholara-*.AppImage)")"
           ls -lh "$IMAGE"
           # The release may already exist -- a rebuild of the same tag then
           # replaces the asset instead of failing.
