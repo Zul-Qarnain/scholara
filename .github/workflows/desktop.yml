@@ -69,7 +69,12 @@ jobs:
         run: cargo clippy -p scholara-ui --all-targets -- -D warnings
 
       - name: Build the desktop app, the daemon and the CLI
-        run: cargo build --release -p scholara-ui --bin scholara-desktop -p scholara-cli
+        run: |
+          # The `--bin` filter applies to every package named in one
+          # invocation, so the two builds are separate: naming
+          # `scholara-desktop` here would filter the CLI package out.
+          cargo build --release -p scholara-ui --bin scholara-desktop
+          cargo build --release -p scholara-cli --bin scholara --bin scholara-d
         env:
           SCHOLARA_PDFIUM_LIB: ${{ env.SCHOLARA_PDFIUM_LIB }}
 
