@@ -12,6 +12,8 @@
 
 use clap::{Parser, Subcommand};
 use scholara_models::{Collection, Item, ItemFilter, OpLogEntry, deep_link};
+// The transports a group can use: a shared folder, a Git repository.
+use scholara_sync::Transport;
 use std::path::{Path, PathBuf};
 
 #[global_allocator]
