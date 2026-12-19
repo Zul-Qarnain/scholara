@@ -6385,6 +6385,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "blake3",
  "scholara-db",
+ "scholara-ingest",
  "scholara-models",
  "scholara-sync",
  "thiserror 2.0.21",
@@ -6427,6 +6428,7 @@ name = "scholara-ipc"
 version = "0.1.0-alpha.1"
 dependencies = [
  "interprocess",
+ "rusqlite",
  "scholara-core",
  "scholara-models",
  "serde",

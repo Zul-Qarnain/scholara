@@ -34,10 +34,14 @@
 | Area | Status | Notes |
 |---|---|---|
 | **Desktop app (GPUI)** | ✅ Working | Native 3-pane window: library sidebar, paper list, inspector |
+| **Brand mark** | ✅ Working | The real Scholara mark, drawn by GPUI and re-coloured per theme |
+| **Themes** | ✅ Working | Midnight / Parchment / Ink, picked in Settings and remembered on the device |
 | **PDF reader** | ✅ Working | PDFium tiles, 32 MB LRU cache, zoom, page jump, highlight |
 | **Command palette** | ✅ Working | `Cmd+K` / `Ctrl+K` — papers and commands, live filtering |
 | **Library database** | ✅ Working | SQLite + WAL + FTS5, keyset pagination, 8 MB cache cap, mmap |
 | **Search** | ✅ Working | Title, DOI, abstract, authors and tags in one query |
+| **Collections** | ✅ Working | Create, rename and delete from the sidebar; the papers stay put |
+| **Duplicate detection** | ✅ Working | Groups records by DOI, then by title, the way Zotero does |
 | **Single-writer daemon** | ✅ Working | `scholara-d`, Unix-socket JSON-RPC; the app auto-spawns it |
 | **HLC op-log + LWW sync** | ✅ Working | Deterministic convergence, tombstones, batch replay |
 | **Favorites / Notes / Attachments** | ✅ Working | Persisted through the daemon, not the UI process |
@@ -45,7 +49,7 @@
 | **MCP server** | ⚠️ Partial | 5 of 8 tools live; see below |
 | **Metadata resolvers** | ✅ Working | CrossRef, arXiv, OpenAlex (mock-tested) |
 | **BibLaTeX export** | ✅ Working | Stable cite keys |
-| **Zotero import** | ✅ Working | Item/creator/tag mapping, `abstractNote` → plain text |
+| **Zotero import** | ✅ Working | From the desktop app's **Import** button: items, creators, tags and PDFs |
 | **Embeddings / semantic search** | 🚧 Stub | Needs the `scholara-ai` pipeline |
 | **Browser connector** | 🚧 Stub | Spec 05 |
 
@@ -133,6 +137,10 @@ sudo apt install squashfs-tools        # provides mksquashfs
 SCHOLARA_PDFIUM_LIB=/path/to/pdfium/lib scripts/package-appimage.sh
 ```
 
+The [`desktop` workflow](.github/workflows/desktop.yml) does exactly this on
+every push to `main`: it builds the app, runs the window under Xvfb, uploads
+screenshots and packages the AppImage as an artifact.
+
 To install it into your menu:
 
 ```bash
@@ -202,7 +210,27 @@ compiles remotely; nothing heavy runs on your machine.
 | Edit a note | The NOTES box in the inspector → **Save note** |
 | Open a PDF | Click an attachment → it opens in the centre workspace |
 | Add a PDF | **+ Attach PDF** in the inspector |
+| New collection | **+** next to `COLLECTIONS` in the sidebar |
+| Rename / delete a collection | **✎** / **✕** on the collection row |
+| Review duplicates | **Duplicates** in the sidebar → remove the copies you do not want |
+| Import from Zotero | **Import** in the top bar → point at `zotero.sqlite` and the storage folder |
+| Change the theme | The gear in the top bar → **Settings → Appearance**, or type `Parchment` in the palette |
 | Sync | **Sync** in the top bar, or the `Sync` palette command |
+
+### Themes
+
+The shell ships three schemes, picked in **Settings → Appearance** and applied
+at once:
+
+| Scheme | What it is |
+|---|---|
+| **Midnight** | The blue-slate of `docs/app-ui-mockup.png` — the default |
+| **Parchment** | Warm paper, the brand mark drawn in ink |
+| **Ink** | Warm dark, the brand mark in cream with a gold accent |
+
+The choice is a property of the device, so it is kept in
+`$XDG_CONFIG_HOME/scholara/settings.json` — never in `library.sqlite`, which
+the daemon owns and which syncs to other devices.
 
 The library file defaults to `./library.sqlite`; override it with `--db <path>`
 or `$SCHOLARA_DB`.
@@ -255,7 +283,9 @@ just verify-all        # the above + the GPUI desktop build
 ```
 
 CI runs the headless gate on **ubuntu, windows and macos** for every push to
-`main`.
+`main`, and a second workflow builds the GPUI desktop app on ubuntu: it
+lints `scholara-ui`, builds it, runs the real window under Xvfb and uploads
+screenshots, then packages the AppImage.
 
 ---
 
@@ -275,8 +305,11 @@ This is an **alpha**, not production software:
 
 - PDFium is a run-time shared library, not vendored into the source tree
   (it *is* bundled in the AppImage).
-- No `#[gpui::test]` coverage for `crates/scholara-ui` — the CI gate
-  excludes it because GPUI needs a display.
+- No `#[gpui::test]` coverage for `crates/scholara-ui`; the window is
+  instead built, linted and smoke-tested under Xvfb by the `desktop`
+  workflow, but there is still no automated test of its behaviour.
+- Duplicate detection groups by DOI and by normalised title; it does not yet
+  compare author lists or publication years.
 - The `Year ↓` sort reads `COALESCE(year, 0)`, which is not indexed; it is
   the first thing that will slow down on a very large library.
 - Attachments are not written to the op-log, so they do not travel through
@@ -284,6 +317,8 @@ This is an **alpha**, not production software:
 - MCP `get_paper_chunks`, `create_annotation`, `compare_papers` return explicit v0 errors.
 - Sync is an in-process API; folder/S3/R2 transports are pending.
 - MCP transport is stdio only (Streamable HTTP after the `rmcp` upgrade).
+- No RSS feeds, group libraries, saved searches or plugin support yet — the
+  parts of Zotero that are not a local-first library.
 
 Roadmap order: embeddings pipeline → browser connector → sync transports →
 publishing to GitHub Releases. Tracked in [`CHANGELOG.md`](CHANGELOG.md)

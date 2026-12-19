@@ -86,19 +86,45 @@ if [ -z "$WID" ]; then
 fi
 
 xdotool windowactivate --sync "$WID" 2>/dev/null || true
+# There is no window manager under Xvfb, so `windowactivate` can be a no-op:
+# the focus has to be set directly for the keyboard to reach the app.
+xdotool windowfocus --sync "$WID" 2>/dev/null || true
 sleep 3
 shot 01-library
 
-# The settings dialog — the theme picker.
-xdotool mousemove 828 27 click 1 2>/dev/null || true
-sleep 2
-shot 02-settings
+# The window geometry, so the clicks do not depend on the screen size.
+eval "$(xdotool getwindowgeometry --shell "$WID" 2>/dev/null || echo 'X=0 Y=0 WIDTH=860 HEIGHT=640')"
 
-# The light scheme, to prove the picker really repaints the app.
-if xdotool mousemove 700 417 click 1 2>/dev/null; then
+# The gear is the last thing in the top bar, so it sits against the right
+# edge: 32 px wide, with 16 px of bar padding around it.
+GEAR_X=$((X + WIDTH - 32))
+GEAR_Y=$((Y + 28))
+echo "    window ${WIDTH}x${HEIGHT} at ${X},${Y}; the gear is at ${GEAR_X},${GEAR_Y}"
+
+# The command palette is driven by keyboard, so the steps below do not depend
+# on where a button happens to sit: `ctrl-k`, type the command, `enter`.
+palette() {
+  local query="$1"
+  xdotool key --clearmodifiers ctrl+k 2>/dev/null || true
+  sleep 1
+  xdotool type --clearmodifiers --delay 60 "$query" 2>/dev/null || true
+  sleep 1
+  xdotool key --clearmodifiers Return 2>/dev/null || true
   sleep 2
-  shot 03-parchment
-fi
+}
+
+# The Zotero import dialog.
+palette "Import"
+shot 02-import
+
+# The light scheme, to prove the palette really repaints the app.
+palette "Parchment"
+shot 03-parchment
+
+# The settings dialog, with the theme picker.
+xdotool mousemove "$GEAR_X" "$GEAR_Y" click 1 2>/dev/null || true
+sleep 2
+shot 04-settings
 
 say "The app is up"
 echo "screenshots: $OUT_DIR"

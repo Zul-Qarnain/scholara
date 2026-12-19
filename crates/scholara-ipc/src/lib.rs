@@ -283,6 +283,7 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         "library.favorite.set" => favorite_set_frame(req, engine).await,
         "library.collections.delete" => collection_delete_frame(req, engine).await,
         "library.duplicates" => duplicates_frame(req, engine).await,
+        "library.zotero.import" => zotero_import_frame(req, engine).await,
         "library.note.upsert" => note_upsert_frame(req, engine).await,
         "library.attachment.add" => attachment_add_frame(req, engine).await,
         "library.sync.run" => sync_run_frame(req, engine).await,
@@ -450,6 +451,32 @@ async fn duplicates_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<V
     let res = tokio::task::spawn_blocking(move || eng.find_duplicates()).await;
     Ok(match res {
         Ok(Ok(groups)) => ok(&req.id, serde_json::to_value(groups)?),
+        Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for `library.zotero.import`.
+///
+/// Brings a Zotero library across: the items, their creators and tags, and
+/// their PDF attachments. It is the daemon's job — the app never writes to
+/// `library.sqlite` — and it is heavy, so it runs on the blocking pool.
+async fn zotero_import_frame(
+    req: &RpcRequest,
+    engine: &Arc<AppEngine>,
+) -> Result<Vec<u8>, IpcError> {
+    let (Some(sqlite), Some(storage)) = (
+        req.params.get("zotero_sqlite").and_then(Value::as_str),
+        req.params.get("zotero_storage").and_then(Value::as_str),
+    ) else {
+        return Ok(bad_params(&req.id, "need zotero_sqlite + zotero_storage"));
+    };
+    let sqlite = PathBuf::from(sqlite);
+    let storage = PathBuf::from(storage);
+    let eng = Arc::clone(engine);
+    let res = tokio::task::spawn_blocking(move || eng.import_zotero(&sqlite, &storage)).await;
+    Ok(match res {
+        Ok(Ok(report)) => ok(&req.id, serde_json::to_value(report)?),
         Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
         Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
     })
@@ -716,6 +743,102 @@ mod tests {
         // A missing id is a params error, not a panic.
         let err = c
             .request("library.favorite.set", json!({"favorite": true}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IpcError::Rpc { code: -32602, .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Zotero import, end to end over the socket.
+    ///
+    /// The method name, the parameter names and the shape of the report are a
+    /// contract with the desktop app, so they are pinned here: the app asks
+    /// for `zotero_sqlite` and `zotero_storage` and reads the counts back.
+    #[tokio::test]
+    async fn zotero_import_brings_the_papers_across() {
+        let dir =
+            std::env::temp_dir().join(format!("scholara-ipc-test-zotero-{}", ulid::Ulid::new()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A Zotero library, small but real enough for the importer.
+        let zdb = dir.join("zotero.sqlite");
+        let storage = dir.join("storage");
+        std::fs::create_dir_all(&storage).unwrap();
+        let conn = rusqlite::Connection::open(&zdb).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE itemTypes(itemTypeID INTEGER PRIMARY KEY, typeName TEXT);
+             CREATE TABLE fields(fieldID INTEGER PRIMARY KEY, fieldName TEXT);
+             CREATE TABLE items(itemID INTEGER PRIMARY KEY, itemTypeID INTEGER, key TEXT);
+             CREATE TABLE itemData(itemID INTEGER, fieldID INTEGER, valueID INTEGER);
+             CREATE TABLE itemDataValues(valueID INTEGER PRIMARY KEY, value TEXT);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO itemTypes VALUES (1, 'journalArticle')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO fields VALUES (1, 'title'), (2, 'date'), (3, 'DOI')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO items VALUES (10, 1, 'ABC123')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO itemDataValues VALUES (100, 'Imported Over IPC'), (101, '2024'), (102, '10.1000/ipc')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO itemData VALUES (10, 1, 100), (10, 2, 101), (10, 3, 102)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let sock = tmp_sock("zotero");
+        let engine = Arc::new(AppEngine::open(dir.join("library.sqlite")).unwrap());
+        let engine2 = engine.clone();
+        let sock2 = sock.clone();
+        tokio::spawn(async move { serve(&sock2, engine2).await });
+        let mut c = None;
+        for _ in 0..50 {
+            if let Ok(cl) = Client::connect(&sock).await {
+                c = Some(cl);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let mut c = c.expect("server bound");
+
+        let res = c
+            .request(
+                "library.zotero.import",
+                json!({
+                    "zotero_sqlite": zdb.to_str().unwrap(),
+                    "zotero_storage": storage.to_str().unwrap(),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["items_imported"].as_u64(), Some(1));
+        assert_eq!(res["blobs_deduped"].as_u64(), Some(0));
+        assert_eq!(res["skipped"].as_u64(), Some(0));
+        assert!(res["errors"].as_array().unwrap().is_empty());
+
+        // The paper is really in the library now.
+        let page = c
+            .request("library.list", json!({"limit": 10}))
+            .await
+            .unwrap();
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["title"], "Imported Over IPC");
+        assert_eq!(items[0]["year"], 2024);
+
+        // Both paths are required: a half-asked import is a params error.
+        let err = c
+            .request("library.zotero.import", json!({"zotero_sqlite": "/nope"}))
             .await
             .unwrap_err();
         assert!(matches!(err, IpcError::Rpc { code: -32602, .. }));

@@ -10,6 +10,8 @@
 //! from async daemons, either call inline (fast) or wrap in `spawn_blocking`.
 
 use scholara_db::{DbError, LibraryDb};
+// The importer trait has to be in scope: `import` is a trait method.
+use scholara_ingest::ZoteroImporter;
 use scholara_models::{
     Annotation, Attachment, Collection, DomainEvent, Item, ItemFilter, ItemSummary, Note,
     OpLogEntry, Page,
@@ -32,6 +34,9 @@ pub enum CoreError {
     /// Background task failure.
     #[error("task: {0}")]
     Task(#[from] tokio::task::JoinError),
+    /// A Zotero import failed.
+    #[error("import: {0}")]
+    Import(#[from] scholara_ingest::IngestError),
 }
 
 /// Result of one op-log exchange with a peer.
@@ -196,6 +201,33 @@ impl AppEngine {
             .lock()
             .expect("db mutex poisoned")
             .find_duplicates()?)
+    }
+
+    /// Import a Zotero library.
+    ///
+    /// This is the daemon's job, not the app's: the import writes to
+    /// `library.sqlite`, and the daemon is the only writer of that file
+    /// (AGENTS.md §3.2). It is also heavy — every attachment is hashed and
+    /// copied — so it takes one of the two heavy slots.
+    ///
+    /// This is a blocking call: it must be made from a blocking thread
+    /// (the IPC layer runs it on one), never from a Tokio worker.
+    pub fn import_zotero(
+        &self,
+        zotero_sqlite: &Path,
+        zotero_storage: &Path,
+    ) -> Result<scholara_ingest::ImportReport, CoreError> {
+        let _permit = self
+            .heavy
+            .blocking_acquire()
+            .map_err(|_| CoreError::Io(std::io::Error::other("the heavy work pool is closed")))?;
+        let mut db = self.db.lock().expect("db mutex poisoned");
+        Ok(scholara_ingest::zotero::ZoteroSqliteImporter::import(
+            zotero_sqlite,
+            zotero_storage,
+            &mut db,
+            &self.storage_root,
+        )?)
     }
 
     /// Keyset item listing (delegates to `LibraryDb`; never full-scans).

@@ -31,8 +31,8 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::input::{Textarea, TextareaState};
 
 use scholara_models::{
-    Annotation, Attachment, Collection, DuplicateGroup, Item, ItemFilter, ItemSort, ItemSummary,
-    ItemType, Note, SidebarCounts,
+    Annotation, Attachment, Collection, DuplicateGroup, ImportReport, Item, ItemFilter, ItemSort,
+    ItemSummary, ItemType, Note, SidebarCounts,
 };
 
 use crate::library::LibraryStore;
@@ -85,6 +85,8 @@ enum Modal {
     Collection,
     /// Review the records that look like the same paper.
     Duplicates,
+    /// Import a Zotero library.
+    ImportZotero,
 }
 
 /// What a row of the command palette does.
@@ -99,10 +101,14 @@ enum PaletteAction {
     SelectPaper(String),
     /// Open the add-paper dialog.
     AddPaper,
+    /// Open the Zotero import dialog.
+    ImportZotero,
     /// Open the sync dialog.
     Sync,
     /// Open the settings dialog.
     Settings,
+    /// Switch to one of the schemes.
+    Theme(ThemeId),
 }
 
 /// The orderings the library list can be shown in.
@@ -242,6 +248,16 @@ pub struct ScholaraApp {
     duplicates_scanned: bool,
     /// The in-flight duplicate scan.
     duplicate_task: Option<Task<()>>,
+    /// The Zotero library to import: the path of `zotero.sqlite`.
+    zotero_sqlite: Entity<InputState>,
+    /// The Zotero storage directory that holds the attachments.
+    zotero_storage: Entity<InputState>,
+    /// The last import report.
+    import_report: Option<ImportReport>,
+    /// The last import failure.
+    import_error: Option<String>,
+    /// The in-flight import.
+    import_task: Option<Task<()>>,
 }
 
 /// What the collection dialog is for.
@@ -370,6 +386,13 @@ impl ScholaraApp {
             duplicate_groups: Vec::new(),
             duplicates_scanned: false,
             duplicate_task: None,
+            zotero_sqlite: cx
+                .new(|cx| InputState::new(window, cx).placeholder("~/.zotero/zotero.sqlite")),
+            zotero_storage: cx
+                .new(|cx| InputState::new(window, cx).placeholder("~/.zotero/storage")),
+            import_report: None,
+            import_error: None,
+            import_task: None,
         };
 
         // The theme the user picked last time. It is applied before the
@@ -1010,6 +1033,56 @@ impl ScholaraApp {
         });
         self.sync_task = Some(task);
     }
+
+    /// Import a Zotero library.
+    ///
+    /// The daemon does the work — it is the only writer of `library.sqlite` —
+    /// so the app names the two Zotero paths over IPC and waits for the
+    /// report. The dialog stays open so the outcome is visible.
+    fn submit_import(&mut self, cx: &mut Context<Self>) {
+        let sqlite = self
+            .zotero_sqlite
+            .read_with(cx, |state, _| state.value().to_string());
+        let storage = self
+            .zotero_storage
+            .read_with(cx, |state, _| state.value().to_string());
+        let sqlite = sqlite.trim().to_string();
+        let storage = storage.trim().to_string();
+        if sqlite.is_empty() {
+            self.import_error = Some("Point at Zotero's zotero.sqlite.".into());
+            cx.notify();
+            return;
+        }
+        if storage.is_empty() {
+            self.import_error = Some("Point at Zotero's storage folder.".into());
+            cx.notify();
+            return;
+        }
+        self.import_error = None;
+        self.import_report = None;
+        let socket = socket_path();
+
+        let task = cx.spawn(async move |this, cx| {
+            let result = import_zotero(&socket, &sqlite, &storage).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
+                match result {
+                    Ok(report) => {
+                        this.status_message =
+                            format!("Imported {} items from Zotero", report.items_imported);
+                        this.import_report = Some(report);
+                        // The library now holds the imported papers.
+                        this.reload(cx);
+                    }
+                    Err(e) => {
+                        this.import_error =
+                            Some(format!("Could not import the Zotero library: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.import_task = Some(task);
+    }
 }
 
 impl Render for ScholaraApp {
@@ -1035,6 +1108,7 @@ impl Render for ScholaraApp {
             Some(Modal::CommandPalette) => self.command_palette_modal(cx),
             Some(Modal::Collection) => self.collection_modal(entity.clone(), cx),
             Some(Modal::Duplicates) => self.duplicates_modal(entity.clone(), cx),
+            Some(Modal::ImportZotero) => self.import_zotero_modal(entity.clone(), cx),
             None => div()
                 .flex_1()
                 .flex()
@@ -1150,6 +1224,7 @@ impl ScholaraApp {
                             .px(px(12.))
                             .rounded_md()
                             .bg(palette::button_bg())
+                            .hover(|style| style.bg(palette::button_hover_bg()))
                             .flex()
                             .items_center()
                             .text_size(px(12.))
@@ -1173,6 +1248,19 @@ impl ScholaraApp {
                                 });
                             })
                     })
+                    .child(self.action_button(
+                        "btn-import",
+                        "Import",
+                        entity.clone(),
+                        |this, cx| {
+                            // The paths stay as they were, so a failed import
+                            // can be corrected and retried.
+                            this.import_report = None;
+                            this.import_error = None;
+                            this.modal = Some(Modal::ImportZotero);
+                            cx.notify();
+                        },
+                    ))
                     .child(
                         self.action_button("btn-sync", "Sync", entity.clone(), |this, cx| {
                             this.modal = Some(Modal::Sync);
@@ -1185,6 +1273,7 @@ impl ScholaraApp {
                             .size(px(32.))
                             .rounded_md()
                             .bg(palette::button_bg())
+                            .hover(|style| style.bg(palette::button_hover_bg()))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1416,6 +1505,7 @@ impl ScholaraApp {
                     } else {
                         palette::border()
                     })
+                    .hover(|style| style.border_color(palette::accent()))
                     .cursor_pointer()
                     // The radio dot.
                     .child(
@@ -2040,6 +2130,168 @@ impl ScholaraApp {
             )
     }
 
+    /// The Zotero import dialog.
+    ///
+    /// Zotero keeps its library in a SQLite file beside a storage folder that
+    /// holds the attachment files. The import itself runs in the daemon — the
+    /// app never opens `zotero.sqlite` and never writes `library.sqlite` — so
+    /// this dialog only asks for the two paths and shows the outcome.
+    fn import_zotero_modal(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> Div {
+        let report = self.import_report.clone();
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(palette::app_bg())
+            .p(px(24.))
+            .child(
+                div()
+                    .w(px(560.))
+                    .p(px(20.))
+                    .rounded_lg()
+                    .bg(palette::panel_bg())
+                    .border_1()
+                    .border_color(palette::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Import from Zotero"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette::text_muted())
+                            .child(
+                                "Bring a Zotero library into Scholara: the papers, their creators, their tags and their PDF attachments.",
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(palette::text_faint())
+                            .child("Zotero database"),
+                    )
+                    .child(Input::new(&self.zotero_sqlite).h(px(32.)))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(palette::text_faint())
+                            .child("Attachment storage"),
+                    )
+                    .child(Input::new(&self.zotero_storage).h(px(32.)))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(palette::text_faint())
+                            .child(
+                                "Usually ~/.zotero/zotero.sqlite and ~/.zotero/storage. Quit Zotero first, so it has flushed its database to disk.",
+                            ),
+                    )
+                    .when(self.import_error.is_some(), |this| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .p(px(8.))
+                                .rounded_md()
+                                .bg(palette::code_bg())
+                                .border_1()
+                                .border_color(palette::border())
+                                .text_size(px(11.))
+                                .text_color(palette::text_muted())
+                                .child(self.import_error.clone().unwrap_or_default()),
+                        )
+                    })
+                    .when(report.is_some(), |this| {
+                        let report = report.clone().unwrap_or_default();
+                        this.child(
+                            div()
+                                .w_full()
+                                .p(px(10.))
+                                .rounded_md()
+                                .bg(palette::card_bg())
+                                .border_1()
+                                .border_color(palette::accent())
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(palette::text())
+                                        .child(format!(
+                                            "Imported {} items",
+                                            report.items_imported
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(palette::text_muted())
+                                        .child(format!(
+                                            "{} attachments already in the store · {} skipped",
+                                            report.blobs_deduped, report.skipped
+                                        )),
+                                )
+                                .when(!report.errors.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(palette::text_muted())
+                                            .child(format!(
+                                                "{} record(s) could not be imported",
+                                                report.errors.len()
+                                            )),
+                                    )
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .justify_end()
+                            .child(self.action_button(
+                                "btn-cancel-import",
+                                "Close",
+                                entity.clone(),
+                                |this, cx| {
+                                    this.modal = None;
+                                    cx.notify();
+                                },
+                            ))
+                            .child({
+                                // The primary action carries its own handle,
+                                // like the "Add" button in the top bar.
+                                let import_entity = entity.clone();
+                                div()
+                                    .id("btn-confirm-import")
+                                    .h(px(32.))
+                                    .px(px(14.))
+                                    .rounded_md()
+                                    .bg(palette::accent())
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.))
+                                    .text_color(palette::on_accent())
+                                    .cursor_pointer()
+                                    .child("Import now")
+                                    .on_click(move |_, _window, cx| {
+                                        import_entity.update(cx, |this, cx| this.submit_import(cx));
+                                    })
+                            }),
+                    ),
+            )
+    }
+
     /// The command palette: the loaded papers and the app's commands,
     /// filtered as the user types.
     ///
@@ -2063,13 +2315,21 @@ impl ScholaraApp {
         let paper_count = actions.len();
 
         actions.push(PaletteAction::AddPaper);
+        actions.push(PaletteAction::ImportZotero);
         actions.push(PaletteAction::Sync);
         actions.push(PaletteAction::Settings);
-        let commands = CommandGroup::new()
+        let mut commands = CommandGroup::new()
             .label("Commands")
             .item(CommandItem::new().label("Add paper"))
+            .item(CommandItem::new().label("Import from Zotero"))
             .item(CommandItem::new().label("Sync"))
             .item(CommandItem::new().label("Settings"));
+        // The schemes are commands too: the palette is the quickest way to
+        // switch, without opening the settings dialog first.
+        for id in ThemeId::ALL {
+            actions.push(PaletteAction::Theme(id));
+            commands = commands.item(CommandItem::new().label(format!("Theme: {}", id.label())));
+        }
 
         self.palette_actions = actions;
         self.palette_paper_count = paper_count;
@@ -2193,6 +2453,14 @@ impl ScholaraApp {
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 cx.notify();
             }
+            PaletteAction::ImportZotero => {
+                // The paths stay as they were, so a failed import can be
+                // corrected and retried.
+                self.import_report = None;
+                self.import_error = None;
+                self.modal = Some(Modal::ImportZotero);
+                cx.notify();
+            }
             PaletteAction::Sync => {
                 self.modal = Some(Modal::Sync);
                 cx.notify();
@@ -2200,6 +2468,11 @@ impl ScholaraApp {
             PaletteAction::Settings => {
                 self.modal = Some(Modal::Settings);
                 cx.notify();
+            }
+            PaletteAction::Theme(id) => {
+                // The palette is gone, so the new scheme is the whole window.
+                self.modal = None;
+                self.choose_theme(id, cx);
             }
         }
     }
@@ -2273,6 +2546,7 @@ impl ScholaraApp {
             .px(px(12.))
             .rounded_md()
             .bg(palette::button_bg())
+            .hover(|style| style.bg(palette::button_hover_bg()))
             .flex()
             .items_center()
             .text_size(px(12.))
@@ -3530,6 +3804,27 @@ async fn run_sync(socket: &Path, path: &str) -> Result<(u64, u64, u64), String> 
     let skipped = value["skipped"].as_u64().unwrap_or(0);
     let exported = value["exported"].as_u64().unwrap_or(0);
     Ok((applied, skipped, exported))
+}
+
+/// Import a Zotero library through the daemon.
+///
+/// The daemon owns `library.sqlite`, so the app never opens the Zotero
+/// database itself — it only names the two files.
+async fn import_zotero(
+    socket: &Path,
+    zotero_sqlite: &str,
+    zotero_storage: &str,
+) -> Result<ImportReport, String> {
+    let value = daemon_request(
+        socket,
+        "library.zotero.import",
+        serde_json::json!({
+            "zotero_sqlite": zotero_sqlite,
+            "zotero_storage": zotero_storage,
+        }),
+    )
+    .await?;
+    serde_json::from_value(value).map_err(|e| e.to_string())
 }
 
 /// A fresh ULID for a note.

@@ -14,3 +14,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 ulid = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+# Only the tests need to build a Zotero database to import from.
+rusqlite = { workspace = true }

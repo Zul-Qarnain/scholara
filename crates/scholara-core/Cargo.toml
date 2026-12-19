@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 scholara-db = { path = "../scholara-db" }
+scholara-ingest = { path = "../scholara-ingest" }
 scholara-models = { path = "../scholara-models" }
 scholara-sync = { path = "../scholara-sync" }
 tokio = { workspace = true }

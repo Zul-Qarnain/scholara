@@ -8,7 +8,6 @@ pub mod translators;
 pub mod zotero;
 
 use scholara_models::Item;
-use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
 
@@ -30,13 +29,11 @@ pub enum IngestError {
 }
 
 /// Outcome of one import run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImportReport {
-    pub items_imported: usize,
-    pub blobs_deduped: usize,
-    pub skipped: usize,
-    pub errors: Vec<String>,
-}
+///
+/// It lives in the models crate so that the importer, the daemon and the
+/// desktop app can all speak about it; it is re-exported here so the
+/// importer's own API stays as it was.
+pub use scholara_models::ImportReport;
 
 /// Zotero interchange importer (Spec 01 Required Trait): maps Zotero's EAV
 /// schema + storage dir into normalized `Item`s, ingests PDF blobs

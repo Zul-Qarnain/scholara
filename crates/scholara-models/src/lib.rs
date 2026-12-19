@@ -171,6 +171,23 @@ pub struct ItemSummary {
     pub tags: Vec<String>,
 }
 
+/// Outcome of one import run.
+///
+/// It lives in the models crate so that the importer, the daemon and the
+/// desktop app can all speak about it without the app having to depend on
+/// the importer itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportReport {
+    /// How many items were brought across.
+    pub items_imported: usize,
+    /// How many attachments were already in the blob store.
+    pub blobs_deduped: usize,
+    /// How many records were skipped.
+    pub skipped: usize,
+    /// What could not be imported, and why.
+    pub errors: Vec<String>,
+}
+
 /// A keyset page: `items.len() <= limit`; `next_cursor` is `None` on last page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page<T> {
