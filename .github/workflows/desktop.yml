@@ -46,14 +46,24 @@ jobs:
             libxcb1-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev \
             libudev-dev xvfb imagemagick x11-utils xdotool
 
-      - name: Cache PDFium
+      - name: Fetch PDFium
         run: |
           set -euo pipefail
           mkdir -p "$PDFIUM_DIR"
           curl -fsSL -o /tmp/pdfium.tgz \
             https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-linux-x64.tgz
-          tar xzf /tmp/pdfium.tgz -C "$PDFIUM_DIR" --strip-components=1
-          ls -la "$PDFIUM_DIR/lib"
+          tar xzf /tmp/pdfium.tgz -C "$PDFIUM_DIR"
+          # The archive layout changes between releases, so the library is
+          # looked for rather than assumed.
+          FOUND="$(find "$PDFIUM_DIR" -name 'libpdfium.so' | head -1)"
+          if [ -z "$FOUND" ]; then
+            echo "libpdfium.so is not in the archive" >&2
+            find "$PDFIUM_DIR" -maxdepth 3 | head -20 >&2
+            exit 1
+          fi
+          echo "SCHOLARA_PDFIUM_LIB=$(dirname "$FOUND")" >> "$GITHUB_ENV"
+          echo "PDFium: $FOUND"
+          ls -la "$(dirname "$FOUND")"
 
       - name: Clippy (the desktop crate is linted here, not in the headless gate)
         run: cargo clippy -p scholara-ui --all-targets -- -D warnings
@@ -61,13 +71,13 @@ jobs:
       - name: Build the desktop app, the daemon and the CLI
         run: cargo build --release -p scholara-ui --bin scholara-desktop -p scholara-cli
         env:
-          SCHOLARA_PDFIUM_LIB: ${{ env.PDFIUM_DIR }}/lib
+          SCHOLARA_PDFIUM_LIB: ${{ env.SCHOLARA_PDFIUM_LIB }}
 
       - name: Smoke-test the window under Xvfb
         run: scripts/smoke-test.sh
         env:
-          LD_LIBRARY_PATH: ${{ env.PDFIUM_DIR }}/lib
-          SCHOLARA_PDFIUM_LIB: ${{ env.PDFIUM_DIR }}/lib
+          LD_LIBRARY_PATH: ${{ env.SCHOLARA_PDFIUM_LIB }}
+          SCHOLARA_PDFIUM_LIB: ${{ env.SCHOLARA_PDFIUM_LIB }}
 
       - name: Upload the screenshots
         if: always()
@@ -101,13 +111,22 @@ jobs:
             libxcb1-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev \
             libudev-dev squashfs-tools desktop-file-utils file
 
-      - name: Cache PDFium
+      - name: Fetch PDFium
         run: |
           set -euo pipefail
           mkdir -p "$PDFIUM_DIR"
           curl -fsSL -o /tmp/pdfium.tgz \
             https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-linux-x64.tgz
-          tar xzf /tmp/pdfium.tgz -C "$PDFIUM_DIR" --strip-components=1
+          tar xzf /tmp/pdfium.tgz -C "$PDFIUM_DIR"
+          # The archive layout changes between releases, so the library is
+          # looked for rather than assumed.
+          FOUND="$(find "$PDFIUM_DIR" -name 'libpdfium.so' | head -1)"
+          if [ -z "$FOUND" ]; then
+            echo "libpdfium.so is not in the archive" >&2
+            exit 1
+          fi
+          echo "SCHOLARA_PDFIUM_LIB=$(dirname "$FOUND")" >> "$GITHUB_ENV"
+          echo "PDFium: $FOUND"
 
       - name: Fetch the AppImage runtime
         run: |
@@ -121,7 +140,7 @@ jobs:
         run: scripts/package-appimage.sh dist
         env:
           APPIMAGE_RUNTIME: /tmp/runtime-x86_64
-          SCHOLARA_PDFIUM_LIB: ${{ env.PDFIUM_DIR }}/lib
+          SCHOLARA_PDFIUM_LIB: ${{ env.SCHOLARA_PDFIUM_LIB }}
 
       - name: Check the image
         run: |
