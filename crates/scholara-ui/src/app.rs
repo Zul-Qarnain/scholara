@@ -1144,150 +1144,166 @@ impl ScholaraApp {
     ) -> impl IntoElement {
         let version = env!("CARGO_PKG_VERSION");
 
+        // The bar is a column: the row with the brand, the search and the
+        // actions, and the status line under it. The status line was a
+        // fourth child of the row, and because it fills the width it
+        // squeezed the search field whenever a message was showing.
         div()
-            .h(px(56.))
             .w_full()
             .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.))
-            .px(px(16.))
+            .flex_col()
             .bg(palette::bar_bg())
             .child(
-                // Brand
                 div()
+                    .h(px(56.))
+                    .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(10.))
+                    .px(px(16.))
                     .child(
-                        // The real Scholara mark — an "S" drawn from an open
-                        // book — in the theme's colour. It used to be a blue
-                        // square with the letter "S" in it, which was not
-                        // the logo and did not match it either.
+                        // Brand
                         div()
-                            .size(px(32.))
-                            .rounded_md()
-                            .bg(palette::logo_badge_bg())
                             .flex()
+                            .flex_row()
                             .items_center()
-                            .justify_center()
+                            .gap(px(10.))
                             .child(
-                                img(ImageSource::Render(self.logo.clone()))
-                                    .w(px(26.))
-                                    .h(px(26.)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
+                                // The real Scholara mark — an "S" drawn from an open
+                                // book — in the theme's colour. It used to be a blue
+                                // square with the letter "S" in it, which was not
+                                // the logo and did not match it either.
                                 div()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("Scholara"),
+                                    .size(px(32.))
+                                    .rounded_md()
+                                    .bg(palette::logo_badge_bg())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        img(ImageSource::Render(self.logo.clone()))
+                                            .w(px(26.))
+                                            .h(px(26.)),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.))
-                                    .text_color(palette::text_faint())
-                                    .child(format!(
-                                        "v{version} · local-first · {}",
-                                        self.theme.label()
-                                    )),
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(15.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("Scholara"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(palette::text_faint())
+                                            .child(format!(
+                                                "v{version} · local-first · {}",
+                                                self.theme.label()
+                                            )),
+                                    ),
                             ),
-                    ),
-            )
-            .child(
-                // Global search. The field is capped, but the space it sits
-                // in grows, so the actions on the right stay on the right
-                // instead of huddling next to the search box.
-                div()
-                    .flex_1()
-                    .mx(px(12.))
-                    .child(Input::new(&search).h(px(32.)).w_full().max_w(px(420.))),
-            )
-            .child(
-                // Actions
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .child({
-                        // The button owns its own handle so the rest of the
-                        // top bar can keep using the shared one.
-                        let add_entity = entity.clone();
-                        div()
-                            .id("btn-add")
-                            .h(px(32.))
-                            .px(px(12.))
-                            .rounded_md()
-                            .bg(palette::button_bg())
-                            .hover(|style| style.bg(palette::button_hover_bg()))
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.))
-                            .text_color(palette::text())
-                            .cursor_pointer()
-                            .child("+ Add")
-                            .on_click(move |_, window, cx| {
-                                add_entity.update(cx, |this, cx| {
-                                    this.add_error = None;
-                                    this.modal = Some(Modal::AddPaper);
-                                    cx.notify();
-                                });
-                                // Every paper starts from an empty form.
-                                add_entity.update(cx, |this, cx| {
-                                    this.add_title
-                                        .update(cx, |state, cx| state.set_value("", window, cx));
-                                    this.add_doi
-                                        .update(cx, |state, cx| state.set_value("", window, cx));
-                                    this.add_year
-                                        .update(cx, |state, cx| state.set_value("", window, cx));
-                                });
-                            })
-                    })
-                    .child(self.action_button(
-                        "btn-import",
-                        "Import",
-                        entity.clone(),
-                        |this, cx| {
-                            // The paths stay as they were, so a failed import
-                            // can be corrected and retried.
-                            this.import_report = None;
-                            this.import_error = None;
-                            this.modal = Some(Modal::ImportZotero);
-                            cx.notify();
-                        },
-                    ))
-                    .child(
-                        self.action_button("btn-sync", "Sync", entity.clone(), |this, cx| {
-                            this.modal = Some(Modal::Sync);
-                            cx.notify();
-                        }),
                     )
                     .child(
+                        // Global search. The field is capped, but the space it sits
+                        // in grows, so the actions on the right stay on the right
+                        // instead of huddling next to the search box.
                         div()
-                            .id("btn-settings")
-                            .size(px(32.))
-                            .rounded_md()
-                            .bg(palette::button_bg())
-                            .hover(|style| style.bg(palette::button_hover_bg()))
+                            .flex_1()
+                            .mx(px(12.))
+                            .child(Input::new(&search).h(px(32.)).w_full().max_w(px(420.))),
+                    )
+                    .child(
+                        // Actions
+                        div()
                             .flex()
+                            .flex_row()
                             .items_center()
-                            .justify_center()
-                            .text_color(palette::text_muted())
-                            .text_size(px(14.))
-                            .cursor_pointer()
-                            .child("⚙")
-                            .on_click(move |_, _window, cx| {
-                                entity.clone().update(cx, |this, cx| {
-                                    this.modal = Some(Modal::Settings);
+                            .gap(px(8.))
+                            .child({
+                                // The button owns its own handle so the rest of the
+                                // top bar can keep using the shared one.
+                                let add_entity = entity.clone();
+                                div()
+                                    .id("btn-add")
+                                    .h(px(32.))
+                                    .px(px(12.))
+                                    .rounded_md()
+                                    .bg(palette::button_bg())
+                                    .hover(|style| style.bg(palette::button_hover_bg()))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.))
+                                    .text_color(palette::text())
+                                    .cursor_pointer()
+                                    .child("+ Add")
+                                    .on_click(move |_, window, cx| {
+                                        add_entity.update(cx, |this, cx| {
+                                            this.add_error = None;
+                                            this.modal = Some(Modal::AddPaper);
+                                            cx.notify();
+                                        });
+                                        // Every paper starts from an empty form.
+                                        add_entity.update(cx, |this, cx| {
+                                            this.add_title.update(cx, |state, cx| {
+                                                state.set_value("", window, cx)
+                                            });
+                                            this.add_doi.update(cx, |state, cx| {
+                                                state.set_value("", window, cx)
+                                            });
+                                            this.add_year.update(cx, |state, cx| {
+                                                state.set_value("", window, cx)
+                                            });
+                                        });
+                                    })
+                            })
+                            .child(self.action_button(
+                                "btn-import",
+                                "Import",
+                                entity.clone(),
+                                |this, cx| {
+                                    // The paths stay as they were, so a failed import
+                                    // can be corrected and retried.
+                                    this.import_report = None;
+                                    this.import_error = None;
+                                    this.modal = Some(Modal::ImportZotero);
                                     cx.notify();
-                                });
-                            }),
+                                },
+                            ))
+                            .child(self.action_button(
+                                "btn-sync",
+                                "Sync",
+                                entity.clone(),
+                                |this, cx| {
+                                    this.modal = Some(Modal::Sync);
+                                    cx.notify();
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .id("btn-settings")
+                                    .size(px(32.))
+                                    .rounded_md()
+                                    .bg(palette::button_bg())
+                                    .hover(|style| style.bg(palette::button_hover_bg()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(palette::text_muted())
+                                    .text_size(px(14.))
+                                    .cursor_pointer()
+                                    .child("⚙")
+                                    .on_click(move |_, _window, cx| {
+                                        entity.clone().update(cx, |this, cx| {
+                                            this.modal = Some(Modal::Settings);
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
                     ),
             )
             .when(!self.status_message.is_empty(), |this| {
