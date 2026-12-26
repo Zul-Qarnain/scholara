@@ -1,0 +1,30 @@
+name: lockfile
+
+# Regenerate Cargo.lock from the manifests and offer it as an artifact.
+# The release workflow builds with --locked, so the committed lockfile
+# must match the manifests exactly; when it drifts (a dependency added
+# without a lock update), run this, download the artifact, and commit
+# the result. `cargo metadata` resolves minimally: it adds the missing
+# dependency edges without bumping any resolved versions.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regenerate:
+    name: regenerate Cargo.lock
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve the workspace (updates Cargo.lock in place)
+        run: cargo metadata --format-version 1 > /dev/null
+      - name: Offer the lockfile as an artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-lock
+          path: Cargo.lock
+          if-no-files-found: error
