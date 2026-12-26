@@ -647,11 +647,15 @@ mod tests {
         let mut files = store.write().unwrap();
         match method.as_str() {
             "MKCOL" => {
-                if files.contains_key(&path) {
-                    (StatusCode::METHOD_NOT_ALLOWED, String::new()).into_response()
-                } else {
-                    files.insert(path, String::new());
-                    (StatusCode::CREATED, String::new()).into_response()
+                use std::collections::hash_map::Entry;
+                match files.entry(path) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(String::new());
+                        (StatusCode::CREATED, String::new()).into_response()
+                    }
+                    Entry::Occupied(_) => {
+                        (StatusCode::METHOD_NOT_ALLOWED, String::new()).into_response()
+                    }
                 }
             }
             "PUT" => {
