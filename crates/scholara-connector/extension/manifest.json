@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Scholara",
+  "version": "0.1.0",
+  "description": "Save the current page to your local Scholara library (one click, nothing leaves your machine).",
+  "permissions": ["activeTab", "storage"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "action": {
+    "default_title": "Save to Scholara",
+    "default_popup": "popup.html"
+  }
+}

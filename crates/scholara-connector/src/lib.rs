@@ -394,6 +394,21 @@ mod tests {
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     }
 
+    #[test]
+    fn extension_manifest_is_valid_mv3() {
+        // The files are embedded at compile time: a missing popup makes
+        // this fail to build rather than shipping a broken extension.
+        let manifest: Value =
+            serde_json::from_str(include_str!("../extension/manifest.json")).unwrap();
+        assert_eq!(manifest["manifest_version"], 3);
+        assert_eq!(manifest["action"]["default_popup"], "popup.html");
+        let _popup_html = include_str!("../extension/popup.html");
+        let _popup_js = include_str!("../extension/popup.js");
+        // The popup must post to the connector's save route, bearer-first.
+        assert!(_popup_js.contains("/v1/save"));
+        assert!(_popup_js.contains("Authorization"));
+    }
+
     #[tokio::test]
     async fn health_is_public_save_needs_bearer() {
         let (base, _) = spawn_app().await;

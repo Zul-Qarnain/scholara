@@ -276,6 +276,15 @@ impl AppEngine {
     }
 
     /// Keyset item listing (delegates to `LibraryDb`; never full-scans).
+    /// The stored text chunks of one item, oldest first.
+    pub fn item_chunks(&self, item_id: &str) -> Result<Vec<scholara_models::ItemChunk>, CoreError> {
+        Ok(self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .list_item_chunks(item_id)?)
+    }
+
     /// Save a highlight / annotation.
     ///
     /// Only the daemon calls this: the desktop app proxies it over IPC.

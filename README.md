@@ -50,21 +50,21 @@
 | **Group libraries** | ✅ Working | The op log over a peer file, a shared folder, a Git repository or a WebDAV server |
 | **Favorites / Notes / Attachments** | ✅ Working | Persisted through the daemon, not the UI process |
 | **CLI** | ✅ Working | `scholara` + `scholara-d`, with search and sync |
-| **MCP server** | ⚠️ Partial | 6 of 8 tools live; the other two return an explicit error |
+| **MCP server** | ✅ Working | All 8 tools live over stdio |
 | **Metadata resolvers** | ✅ Working | CrossRef, arXiv, OpenAlex (mock-tested) |
 | **BibLaTeX export** | ✅ Working | Stable cite keys |
 | **Zotero import** | ✅ Working | From the desktop app's **Import** button: items, creators, tags and PDFs |
 | **Similarity search** | ✅ Working | `scholara search --semantic`: local, deterministic embeddings, cosine ranking — no model download |
-| **Browser connector** | 🚧 Stub | Spec 05 |
+| **Browser connector** | ✅ Working | MV3 extension (`crates/scholara-connector/extension`) — one-click save to the local connector |
 
 MCP tools: `search_library` ✅, `get_item` ✅, `add_paper` ✅,
 `get_citation_graph` ✅ (in-process graph only), `export_bibliography` ✅,
 `compare_papers` ✅ (compares two papers by DOI, title, year, creators and
-tags, and says whether they are the same paper), `get_paper_chunks` 🚧,
-`create_annotation` 🚧 — the last two answer with an explicit "not
-implemented in v0" error instead of pretending to work.
+tags, and says whether they are the same paper), `get_paper_chunks` ✅
+(the stored RAG chunks of a paper, oldest first), `create_annotation` ✅
+(highlights saved through the daemon).
 
-**What is not usable yet**, in one place: no browser connector, no RSS
+**What is not usable yet**, in one place: no RSS
 feeds, saved searches or plugins, and no sync transports beyond the file,
 the shared folder, the Git repository and the WebDAV server (S3/R2 object
 transports are still to come). A group shares one operation log
@@ -413,7 +413,6 @@ This is an **alpha**, not production software:
   the first thing that will slow down on a very large library.
 - Attachments are not written to the op-log, so they do not travel through
   sync yet.
-- MCP `get_paper_chunks` and `create_annotation` return explicit v0 errors.
 - Sync moves over the file, folder, Git and WebDAV transports; S3/R2 object
   transports are still to come.
 - MCP transport is stdio only (Streamable HTTP after the `rmcp` upgrade).

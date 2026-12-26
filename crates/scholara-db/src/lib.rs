@@ -1465,6 +1465,30 @@ impl LibraryDb {
             .optional()?)
     }
 
+    /// Every chunk stored for one item, oldest chunk first.
+    pub fn list_item_chunks(
+        &self,
+        item_id: &str,
+    ) -> Result<Vec<scholara_models::ItemChunk>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT chunk_id, idx, text, bbox FROM chunks \
+             WHERE item_id = ?1 ORDER BY idx, chunk_id",
+        )?;
+        let rows = stmt.query_map(params![item_id], |r| {
+            Ok(scholara_models::ItemChunk {
+                chunk_id: r.get(0)?,
+                idx: r.get(1)?,
+                text: r.get(2)?,
+                bbox: r.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// BM25 chunk search over `chunks_fts`; `(chunk_id, rank)` best first.
     pub fn fts_chunks(&self, query: &str, limit: usize) -> Result<Vec<(i64, f32)>, DbError> {
         let Some(mq) = fts_query(query) else {
@@ -2445,6 +2469,31 @@ mod tests {
         assert_eq!(anns[0].text, "highlighted span");
         assert!(t.db.delete_annotation(&ann.id).unwrap());
         assert!(t.db.list_annotations(&item.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_item_chunks_returns_them_oldest_first() {
+        let mut t = TempDb::new();
+        let item = sample("Chunked paper", None);
+        t.db.insert_item(&item).unwrap();
+        let c1 = t.db.insert_chunk(&item.id, 0, "first chunk", "[]").unwrap();
+        let c2 =
+            t.db.insert_chunk(&item.id, 1, "second chunk", "[[1,2,3,4]]")
+                .unwrap();
+        // Another item's chunks must not leak in.
+        let other = sample("Other paper", None);
+        t.db.insert_item(&other).unwrap();
+        t.db.insert_chunk(&other.id, 0, "not this item", "[]")
+            .unwrap();
+
+        let chunks = t.db.list_item_chunks(&item.id).unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].chunk_id, c1);
+        assert_eq!(chunks[0].text, "first chunk");
+        assert_eq!(chunks[1].chunk_id, c2);
+        assert_eq!(chunks[1].idx, 1);
+        assert_eq!(chunks[1].bbox, "[[1,2,3,4]]");
+        assert!(t.db.list_item_chunks("no-such-item").unwrap().is_empty());
     }
 
     #[test]
