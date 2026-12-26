@@ -543,8 +543,14 @@ async fn attachment_add_frame(
 /// * `git` — a Git repository, which is how a group works on a repo
 ///   together: the op log lives in the repo as ordinary files.
 ///
+/// * `webdav` — a WebDAV server (Nextcloud, mod_dav…): the op log lives in
+///   an `ops/` collection on the server named by `remote` (the collection
+///   URL). Credentials come from `username`/`password` params, falling back
+///   to `SCHOLARA_WEBDAV_USERNAME`/`SCHOLARA_WEBDAV_PASSWORD`.
+///
 /// The params are `transport`, `path` (the file, the folder, or the local
-/// clone), `remote` (the Git URL) and `branch` (the Git branch).
+/// clone), `remote` (the Git URL or the WebDAV collection URL) and `branch`
+/// (the Git branch).
 async fn sync_run_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
     let Some(path) = req.params.get("path").and_then(Value::as_str) else {
         return Ok(bad_params(&req.id, "need path"));
@@ -571,12 +577,39 @@ async fn sync_run_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
     if transport == "git" && remote.trim().is_empty() {
         return Ok(bad_params(&req.id, "the git transport needs a remote"));
     }
+    if transport == "webdav" && remote.trim().is_empty() {
+        return Ok(bad_params(
+            &req.id,
+            "the webdav transport needs a remote (the collection URL)",
+        ));
+    }
+    // WebDAV credentials: explicit params win, the daemon's environment is
+    // the fallback (the app auto-spawns the daemon, so its env is the app's).
+    let username = req
+        .params
+        .get("username")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            std::env::var("SCHOLARA_WEBDAV_USERNAME").unwrap_or_default()
+        });
+    let password = req
+        .params
+        .get("password")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            std::env::var("SCHOLARA_WEBDAV_PASSWORD").unwrap_or_default()
+        });
     let eng = Arc::clone(engine);
     let kind = transport.clone();
     // The op log is read and written on the blocking pool.
     let res = tokio::task::spawn_blocking(move || match kind.as_str() {
         "folder" => eng.sync_transport(&scholara_sync::FolderTransport::new(path)),
         "git" => eng.sync_transport(&scholara_sync::GitTransport::new(path, remote, branch)),
+        "webdav" => eng.sync_transport(&scholara_sync::WebDavTransport::new(
+            remote, username, password,
+        )),
         _ => eng.sync_ops(&path),
     })
     .await;

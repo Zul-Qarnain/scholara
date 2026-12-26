@@ -3801,7 +3801,7 @@ impl ScholaraApp {
         body = body.child(
             div().w_full().flex().justify_center().child(
                 Clipboard::new("export-bibtex")
-                    .label("Export BibLaTeX")
+                    .label("Copy BibLaTeX")
                     .value(citation_text(item)),
             ),
         );
@@ -4006,17 +4006,19 @@ fn venue_line(item: &Item) -> String {
     }
 }
 
-/// A readable BibLaTeX-ish citation block.
+/// The BibLaTeX entry for one paper, from the one real exporter
+/// (`scholara-bib`): correct entry type per item kind, stable
+/// author+year cite keys, `and`-joined authors, DOI/URL/date carried
+/// through. On the (currently unreachable) export error, fall back to a
+/// minimal entry so the inspector always shows something copyable.
 fn citation_text(item: &Item) -> String {
-    let authors = creator_line(item);
-    let year = item.year.map(|y| y.to_string()).unwrap_or_default();
-    format!(
-        "@article{{{},\n  title = {{{}}},\n  author = {{{}}},\n  year = {{{}}},\n}}",
-        slug(&item.title),
-        item.title,
-        authors,
-        year
-    )
+    scholara_bib::export_biblatex(std::slice::from_ref(item)).unwrap_or_else(|_| {
+        format!(
+            "@misc{{{},\n  title = {{{}}},\n}}",
+            slug(&item.title),
+            item.title
+        )
+    })
 }
 
 /// A BibLaTeX key from a title.
@@ -4228,4 +4230,49 @@ async fn import_zotero(
 /// A fresh ULID for a note.
 fn ulid() -> String {
     ulid::Ulid::new().to_string()
+}
+
+#[cfg(test)]
+mod citation_tests {
+    use super::citation_text;
+    use scholara_models::{Creator, ItemType};
+
+    fn creator(family: &str, given: &str) -> Creator {
+        Creator {
+            id: family.to_lowercase(),
+            given_name: given.to_owned(),
+            family_name: family.to_owned(),
+            role: "author".to_owned(),
+        }
+    }
+
+    #[test]
+    fn book_exports_as_book_with_and_joined_authors_and_doi() {
+        let mut item =
+            scholara_models::Item::new(ItemType::Book, "Structure and Interpretation", 1)
+                .unwrap();
+        item.year = Some(1996);
+        item.doi = Some("10.1000/sicp".into());
+        item.creators.push(creator("Abelson", "Harold"));
+        item.creators.push(creator("Sussman", "Gerald Jay"));
+
+        let out = citation_text(&item);
+        assert!(out.contains("@book{abelson1996structure"), "got:\n{out}");
+        assert!(out.contains(" and "), "authors not `and`-joined:\n{out}");
+        assert!(out.contains("10.1000/sicp"), "doi dropped:\n{out}");
+        assert!(out.contains("1996"), "year dropped:\n{out}");
+    }
+
+    #[test]
+    fn preprint_never_exports_as_article() {
+        let mut item =
+            scholara_models::Item::new(ItemType::Preprint, "Attention Is All You Need", 1)
+                .unwrap();
+        item.year = Some(2017);
+        item.creators.push(creator("Vaswani", "Ashish"));
+
+        let out = citation_text(&item);
+        assert!(!out.contains("@article"), "preprint mislabelled:\n{out}");
+        assert!(out.contains("@misc{vaswani2017attention"), "got:\n{out}");
+    }
 }

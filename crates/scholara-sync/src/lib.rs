@@ -25,13 +25,16 @@ pub enum SyncError {
     /// The Git transport could not do its work.
     #[error("git: {0}")]
     Git(String),
+    /// The HTTP (WebDAV) transport could not do its work.
+    #[error("http: {0}")]
+    Http(String),
 }
 
 /// Where a group of libraries meet: a shared folder, a Git repository, or a
 /// file handed over by hand.
 pub mod transport;
 
-pub use transport::{FolderTransport, GitTransport, Transport};
+pub use transport::{FolderTransport, GitTransport, Transport, WebDavTransport};
 
 /// Outcome of one [`push_ops`] batch.
 #[derive(Debug, Default, PartialEq, Eq)]

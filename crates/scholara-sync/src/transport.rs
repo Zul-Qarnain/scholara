@@ -13,6 +13,9 @@
 //! * [`GitTransport`] — a Git repository. The group hub is a repo (a GitHub
 //!   one, for instance); the op log lives in it as ordinary files, so the
 //!   group gets history, review and a pull request for free.
+//! * [`WebDavTransport`] — a WebDAV server (Nextcloud, Apache mod_dav, a
+//!   hosted DAV folder). Same `ops/` layout over HTTP: MKCOL creates the
+//!   collection, PUT stores a batch, PROPFIND lists the group.
 //! * the plain file exchange that predates this module: one JSONL file,
 //!   handed over by hand.
 //!
@@ -213,6 +216,248 @@ impl Transport for GitTransport {
     }
 }
 
+/// A WebDAV server.
+///
+/// The group's hub is a DAV collection — Nextcloud, Apache `mod_dav`, a
+/// hosted WebDAV folder. Batches live under `ops/` in the collection the
+/// caller names, with the same file names the folder transport uses, and
+/// the transport talks HTTP basic auth with the blocking reqwest client:
+/// the trait is synchronous, and callers on async runtimes must invoke it
+/// off the async workers (the IPC daemon already runs sync on the blocking
+/// pool).
+///
+/// `base_url` is the collection the group owns; it must already exist on
+/// the server (creating parent collections is left to the server admin).
+/// Credentials may be empty for an anonymous server.
+pub struct WebDavTransport {
+    /// The group's collection, without a trailing slash.
+    base_url: String,
+    username: String,
+    password: String,
+}
+
+impl WebDavTransport {
+    /// A transport over the DAV collection at `base_url`.
+    pub fn new(
+        base_url: impl Into<String>,
+        username: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            username: username.into(),
+            password: password.into(),
+        }
+    }
+
+    /// The ops collection inside the group's collection.
+    fn ops_url(&self) -> String {
+        format!("{}/ops/", self.base_url)
+    }
+
+    fn client(&self) -> Result<reqwest::blocking::Client, SyncError> {
+        reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|e| SyncError::Http(e.to_string()))
+    }
+
+    /// Attach basic auth when the transport has a username.
+    fn authed(&self, req: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
+        if self.username.is_empty() {
+            req
+        } else {
+            req.basic_auth(&self.username, Some(self.password.as_str()))
+        }
+    }
+
+    /// Create the ops collection if the server has not got it yet.
+    ///
+    /// 201 = created, 200/405 = already there (Apache answers 405 to MKCOL
+    /// on an existing collection). Anything else is a real failure.
+    fn ensure_collection(
+        &self,
+        client: &reqwest::blocking::Client,
+    ) -> Result<(), SyncError> {
+        let url = self.ops_url();
+        let resp = self
+            .authed(client.request(dav_method(b"MKCOL"), &url))
+            .send()
+            .map_err(|e| SyncError::Http(format!("MKCOL {url}: {e}")))?;
+        let status = resp.status();
+        if status.as_u16() == 201 || status.is_success() || status.as_u16() == 405 {
+            Ok(())
+        } else {
+            Err(SyncError::Http(format!(
+                "MKCOL {url}: HTTP {}",
+                status.as_u16()
+            )))
+        }
+    }
+
+    /// Resolve a PROPFIND href (an absolute path, or a full URL on some
+    /// servers) against this transport's origin.
+    fn resolve_href(&self, href: &str) -> String {
+        if href.starts_with("http://") || href.starts_with("https://") {
+            return href.to_owned();
+        }
+        let origin = match self.base_url.find("://") {
+            Some(scheme_end) => match self.base_url[scheme_end + 3..].find('/') {
+                Some(path_start) => &self.base_url[..scheme_end + 3 + path_start],
+                None => &self.base_url,
+            },
+            None => &self.base_url,
+        };
+        if href.starts_with('/') {
+            format!("{origin}{href}")
+        } else {
+            format!("{origin}/{href}")
+        }
+    }
+}
+
+/// Custom DAV methods, built the way HTTP extension methods are built.
+fn dav_method(name: &[u8]) -> reqwest::Method {
+    reqwest::Method::from_bytes(name).expect("a static DAV method name is valid")
+}
+
+impl Transport for WebDavTransport {
+    fn name(&self) -> &'static str {
+        "webdav"
+    }
+
+    fn push(&self, ops: &[OpLogEntry]) -> Result<usize, SyncError> {
+        if ops.is_empty() {
+            return Ok(0);
+        }
+        let client = self.client()?;
+        self.ensure_collection(&client)?;
+        let url = format!("{}{}", self.ops_url(), batch_file_name(ops));
+        // The group already has this batch — the same skip the folder
+        // transport makes when the file is on disk.
+        let head = self
+            .authed(client.head(&url))
+            .send()
+            .map_err(|e| SyncError::Http(format!("HEAD {url}: {e}")))?;
+        if head.status().is_success() {
+            return Ok(ops.len());
+        }
+        let body = ops_as_jsonl(ops)?;
+        let resp = self
+            .authed(client.put(&url).header("Content-Type", "application/x-ndjson").body(body))
+            .send()
+            .map_err(|e| SyncError::Http(format!("PUT {url}: {e}")))?;
+        let status = resp.status();
+        if status.is_success() {
+            Ok(ops.len())
+        } else {
+            Err(SyncError::Http(format!(
+                "PUT {url}: HTTP {}",
+                status.as_u16()
+            )))
+        }
+    }
+
+    fn pull(&self) -> Result<Vec<OpLogEntry>, SyncError> {
+        let client = self.client()?;
+        let url = self.ops_url();
+        let body = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\
+                    <propfind xmlns=\"DAV:\"><prop><resourcetype/></prop></propfind>";
+        let resp = self
+            .authed(
+                client
+                    .request(dav_method(b"PROPFIND"), &url)
+                    .header("Depth", "1")
+                    .header("Content-Type", "application/xml")
+                    .body(body),
+            )
+            .send()
+            .map_err(|e| SyncError::Http(format!("PROPFIND {url}: {e}")))?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            // The group has no ops collection yet: an empty group, which
+            // the trait promises is not an error.
+            return Ok(Vec::new());
+        }
+        if !status.is_success() {
+            return Err(SyncError::Http(format!(
+                "PROPFIND {url}: HTTP {}",
+                status.as_u16()
+            )));
+        }
+        let listing = resp
+            .text()
+            .map_err(|e| SyncError::Http(format!("PROPFIND {url} body: {e}")))?;
+        let mut ops = Vec::new();
+        for href in hrefs_from_propfind(&listing) {
+            if !href.ends_with(".jsonl") {
+                continue;
+            }
+            let file_url = self.resolve_href(&href);
+            let resp = self
+                .authed(client.get(&file_url))
+                .send()
+                .map_err(|e| SyncError::Http(format!("GET {file_url}: {e}")))?;
+            if resp.status().as_u16() == 404 {
+                continue; // Raced a peer's cleanup; not ours to mourn.
+            }
+            if !resp.status().is_success() {
+                return Err(SyncError::Http(format!(
+                    "GET {file_url}: HTTP {}",
+                    resp.status().as_u16()
+                )));
+            }
+            let text = resp
+                .text()
+                .map_err(|e| SyncError::Http(format!("GET {file_url} body: {e}")))?;
+            ops.extend(parse_ops_jsonl(&text, &href)?);
+        }
+        ops.sort_by(|a, b| a.hlc.cmp(&b.hlc));
+        Ok(ops)
+    }
+}
+
+/// The hrefs of a PROPFIND response, in document order.
+///
+/// Servers vary the prefix (`d:href`, `D:href`, a default namespace), so
+/// this scans for the element name instead of matching one spelling. The
+/// response is a listing we produced the request for, not HTML from the
+/// open web: a scan is enough, and keeps this crate free of an XML parser.
+fn hrefs_from_propfind(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(at) = rest.find("href") {
+        let after = &rest[at + "href".len()..];
+        let Some(gt) = after.find('>') else { break };
+        let value = &after[gt + 1..];
+        let Some(lt) = value.find('<') else { break };
+        let href = value[..lt].trim();
+        if !href.is_empty() {
+            out.push(href.to_owned());
+        }
+        rest = &value[lt..];
+    }
+    out
+}
+
+/// Parse one batch file's worth of JSONL ops. `label` names the file in
+/// errors, the way a path would.
+fn parse_ops_jsonl(text: &str, label: &str) -> Result<Vec<OpLogEntry>, SyncError> {
+    let mut ops = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let op: OpLogEntry = serde_json::from_str(line).map_err(|e| SyncError::BadFile {
+            path: label.to_owned(),
+            msg: format!("line {}: {e}", n + 1),
+        })?;
+        ops.push(op);
+    }
+    Ok(ops)
+}
+
 /// Run a git command in `repo` and return its output.
 fn git(repo: &Path, args: &[&str]) -> Result<String, SyncError> {
     let output = Command::new("git")
@@ -265,17 +510,7 @@ fn read_op_files(dir: &Path) -> Result<Vec<OpLogEntry>, SyncError> {
             continue;
         }
         let text = std::fs::read_to_string(&path)?;
-        for (n, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let op: OpLogEntry = serde_json::from_str(line).map_err(|e| SyncError::BadFile {
-                path: path.display().to_string(),
-                msg: format!("line {}: {e}", n + 1),
-            })?;
-            ops.push(op);
-        }
+        ops.extend(parse_ops_jsonl(&text, &path.display().to_string())?);
     }
     ops.sort_by(|a, b| a.hlc.cmp(&b.hlc));
     Ok(ops)
@@ -386,5 +621,144 @@ mod tests {
         assert!(missing.is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// In-memory DAV-ish server for tests: MKCOL/PUT/HEAD/GET/PROPFIND over
+    /// a map, on an ephemeral localhost port. A directory is a key ending
+    /// in `/` with an empty body.
+    type DavStore = std::sync::Arc<
+        std::sync::RwLock<std::collections::HashMap<String, String>>,
+    >;
+
+    async fn dav(
+        axum::extract::State(store): axum::extract::State<DavStore>,
+        req: axum::extract::Request,
+    ) -> axum::response::Response {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+
+        let (parts, body) = req.into_parts();
+        let path = parts.uri.path().to_owned();
+        let method = parts.method.as_str().to_owned();
+        let text = axum::body::to_bytes(body, 1 << 20)
+            .await
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        let mut files = store.write().unwrap();
+        match method.as_str() {
+            "MKCOL" => {
+                if files.contains_key(&path) {
+                    (StatusCode::METHOD_NOT_ALLOWED, String::new()).into_response()
+                } else {
+                    files.insert(path, String::new());
+                    (StatusCode::CREATED, String::new()).into_response()
+                }
+            }
+            "PUT" => {
+                files.insert(path, text);
+                (StatusCode::CREATED, String::new()).into_response()
+            }
+            "HEAD" => {
+                let status = if files.contains_key(&path) {
+                    StatusCode::OK
+                } else {
+                    StatusCode::NOT_FOUND
+                };
+                (status, String::new()).into_response()
+            }
+            "GET" => match files.get(&path) {
+                Some(body) => (StatusCode::OK, body.clone()).into_response(),
+                None => (StatusCode::NOT_FOUND, String::new()).into_response(),
+            },
+            "PROPFIND" => {
+                if !files.contains_key(&path) {
+                    return (StatusCode::NOT_FOUND, String::new()).into_response();
+                }
+                let mut xml = String::from(
+                    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+                     <D:multistatus xmlns:D=\"DAV:\">",
+                );
+                xml.push_str(&format!(
+                    "<D:response><D:href>{path}</D:href></D:response>"
+                ));
+                for key in files.keys() {
+                    if key.starts_with(&path) && key != &path {
+                        xml.push_str(&format!(
+                            "<D:response><D:href>{key}</D:href></D:response>"
+                        ));
+                    }
+                }
+                xml.push_str("</D:multistatus>");
+                (StatusCode::MULTI_STATUS, xml).into_response()
+            }
+            _ => (StatusCode::METHOD_NOT_ALLOWED, String::new()).into_response(),
+        }
+    }
+
+    struct MockDav {
+        base_url: String,
+        store: DavStore,
+        server: tokio::task::JoinHandle<()>,
+        _runtime: tokio::runtime::Runtime,
+    }
+
+    impl Drop for MockDav {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    impl MockDav {
+        fn start() -> Self {
+            let store: DavStore = Default::default();
+            let app = axum::Router::new()
+                .fallback(axum::routing::any(dav))
+                .with_state(store.clone());
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let (base_url, server) = runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move {
+                    axum::serve(listener, app).await.unwrap();
+                });
+                (format!("http://{addr}/group"), server)
+            });
+            Self {
+                base_url,
+                store,
+                server,
+                _runtime: runtime,
+            }
+        }
+    }
+
+    /// WebDAV round-trip: an empty group pulls nothing, a pushed batch
+    /// comes back oldest-first, and re-pushing it writes no second file.
+    #[test]
+    fn webdav_transport_round_trip() {
+        let dav = MockDav::start();
+        let a = WebDavTransport::new(dav.base_url.clone(), "", "");
+        assert!(a.pull().unwrap().is_empty());
+
+        let ops = vec![op("a", "One"), op("b", "Two")];
+        assert_eq!(a.push(&ops).unwrap(), 2);
+
+        let b = WebDavTransport::new(dav.base_url.clone(), "", "");
+        let pulled = b.pull().unwrap();
+        assert_eq!(pulled.len(), 2);
+        assert_eq!(pulled[0].entity_id, "a");
+        assert!(ops_missing_from(&pulled, &ops).is_empty());
+
+        assert_eq!(a.push(&ops).unwrap(), 2);
+        let files = dav
+            .store
+            .read()
+            .unwrap()
+            .keys()
+            .filter(|k| k.ends_with(".jsonl"))
+            .count();
+        assert_eq!(files, 1);
     }
 }
