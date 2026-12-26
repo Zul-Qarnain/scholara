@@ -40,9 +40,9 @@ pub fn zoom_action(key: &str, control: bool, platform: bool) -> Option<PdfZoom> 
         return None;
     }
     match key {
-        "+" | "=" => Some(PdfZoom::In),
-        "-" | "_" => Some(PdfZoom::Out),
-        "0" => Some(PdfZoom::Reset),
+        "+" | "=" | "KP_Add" => Some(PdfZoom::In),
+        "-" | "_" | "KP_Subtract" => Some(PdfZoom::Out),
+        "0" | ")" | "KP_0" => Some(PdfZoom::Reset),
         _ => None,
     }
 }
@@ -59,6 +59,10 @@ pub struct PdfPane {
     /// PNG of the current page on disk, ready for `img()`.
     image_path: Option<PathBuf>,
     image_size: (u32, u32),
+    /// The zoom the current raster was rendered at. Highlight overlays
+    /// are scaled by this, not the requested zoom: during a re-render
+    /// the old image is still on screen at the old scale.
+    rendered_scale: f32,
     /// Extracted text of the current page.
     page_text: String,
     /// The current page's text lines with their PDF-point bounding
@@ -94,6 +98,7 @@ impl PdfPane {
             zoom: 2,
             image_path: None,
             image_size: (0, 0),
+            rendered_scale: 1.0,
             page_text: String::new(),
             lines: Vec::new(),
             item_id,
@@ -195,17 +200,18 @@ impl PdfPane {
                         }
                         Err(_) => (String::new(), Vec::new()),
                     };
-                    Ok((doc, cache, file, size, text, lines))
+                    Ok((doc, cache, file, size, text, lines, scale))
                 })
                 .await;
 
             let _ = this.update(cx, |this: &mut PdfPane, cx| {
                 match result {
-                    Ok((doc, cache, file, size, text, lines)) => {
+                    Ok((doc, cache, file, size, text, lines, rendered_scale)) => {
                         this.doc = Some(doc);
                         this.cache = cache;
                         this.image_path = Some(file);
                         this.image_size = size;
+                        this.rendered_scale = rendered_scale;
                         this.page_text = text;
                         this.lines = lines;
                         this.error = None;
@@ -215,6 +221,9 @@ impl PdfPane {
                     Err((doc, cache, e)) => {
                         this.doc = Some(doc);
                         this.cache = cache;
+                        // No stale lines may be saved against this page.
+                        this.lines.clear();
+                        this.page_text.clear();
                         this.error = Some(e.to_string());
                         cx.notify();
                     }
@@ -252,6 +261,10 @@ impl PdfPane {
             return;
         }
         self.page = page;
+        // The previous page's lines must not be savable against the new
+        // page while its re-render is in flight.
+        self.lines.clear();
+        self.page_text.clear();
         self.render_page(cx);
     }
 
@@ -309,11 +322,28 @@ impl PdfPane {
                 .await;
             let _ = this.update(cx, |this: &mut PdfPane, cx| {
                 if let Ok(anns) = result {
-                    this.annotations = anns;
+                    // Merge, don't replace: a highlight saved while this
+                    // load was in flight must survive it.
+                    let loaded: std::collections::HashSet<&str> =
+                        anns.iter().map(|a| a.id.as_str()).collect();
+                    let mut merged = anns;
+                    merged.extend(
+                        this.annotations
+                            .iter()
+                            .filter(|a| !loaded.contains(a.id.as_str()))
+                            .cloned(),
+                    );
+                    merged.sort_by_key(|a| (a.page.unwrap_or(-1), a.created_at));
+                    this.annotations = merged;
                     cx.notify();
                 }
             });
         });
+        // Detach the previous handle first: dropping a Task cancels it,
+        // and this slot is shared with highlight saves.
+        if let Some(previous) = self.task.take() {
+            previous.detach();
+        }
         self.task = Some(task);
     }
 
@@ -357,6 +387,15 @@ impl PdfPane {
         .unwrap_or_else(|_| "[]".to_string());
 
         let page = self.page;
+        if self
+            .annotations
+            .iter()
+            .any(|a| a.page == Some(page as i32) && a.bbox == bbox && a.text == text)
+        {
+            self.status = "That line is already highlighted".to_string();
+            cx.notify();
+            return;
+        }
         let socket = socket_path();
         let now = now_millis();
         let annotation = Annotation {
@@ -385,14 +424,18 @@ impl PdfPane {
                         this.annotations.push(saved);
                         this.annotations
                             .sort_by_key(|a| (a.page.unwrap_or(-1), a.created_at));
-                        this.status =
-                            format!("Highlight saved ({} total)", this.annotations.len());
+                        this.status = format!("Highlight saved ({} total)", this.annotations.len());
                     }
                     Err(e) => this.status = format!("Could not save the highlight: {e}"),
                 }
                 cx.notify();
             });
         });
+        // Detach the previous handle first: dropping a Task cancels it,
+        // and a rapid second click must not cancel the first save.
+        if let Some(previous) = self.task.take() {
+            previous.detach();
+        }
         self.task = Some(task);
     }
 }
@@ -508,7 +551,7 @@ impl Render for PdfPane {
             // for this page are drawn back onto it at their stored
             // PDF-point boxes, scaled by the zoom the page was
             // rasterized at.
-            let scale = self.zoom_factor();
+            let scale = self.rendered_scale;
             let mut framed = div()
                 .relative()
                 .w(px(self.image_size.0 as f32))
@@ -740,14 +783,22 @@ fn overlay_rect(bbox: &str, scale: f32) -> Option<(f32, f32, f32, f32)> {
 /// overlay. Anything unparseable falls back to the default sky.
 fn highlight_rgba(color: Option<&str>) -> gpui::Rgba {
     let hex = color.unwrap_or(HIGHLIGHT_COLOR).trim_start_matches('#');
-    let byte = |s: &str| u32::from_str_radix(s, 16).ok();
-    if hex.len() == 6
-        && let (Some(r), Some(g), Some(b)) =
-            (byte(&hex[0..2]), byte(&hex[2..4]), byte(&hex[4..6]))
-    {
-        return gpui::rgba((r << 24) | (g << 16) | (b << 8) | 0x59);
+    match parse_hex6(hex) {
+        Some((r, g, b)) => gpui::rgba((r << 24) | (g << 16) | (b << 8) | 0x59),
+        None => gpui::rgba(0x38bd_f859),
     }
-    gpui::rgba(0x38bd_f859)
+}
+
+/// Parse a `#rrggbb` colour body into its bytes. Byte-sliced (with a
+/// UTF-8 check), so a stored non-ASCII colour can never panic a slice
+/// index the way `&hex[0..2]` on `str` could.
+fn parse_hex6(hex: &str) -> Option<(u32, u32, u32)> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 6 {
+        return None;
+    }
+    let byte = |s: &[u8]| u32::from_str_radix(core::str::from_utf8(s).ok()?, 16).ok();
+    Some((byte(&bytes[0..2])?, byte(&bytes[2..4])?, byte(&bytes[4..6])?))
 }
 
 /// Write the rendered page to a PNG file the UI can display.
@@ -861,6 +912,11 @@ mod tests {
         assert_eq!(zoom_action("-", true, false), Some(PdfZoom::Out));
         assert_eq!(zoom_action("_", false, true), Some(PdfZoom::Out));
         assert_eq!(zoom_action("0", true, false), Some(PdfZoom::Reset));
+        // Shift+0 is ")" on US layouts; numpad keys report KP_ names.
+        assert_eq!(zoom_action(")", true, false), Some(PdfZoom::Reset));
+        assert_eq!(zoom_action("KP_Add", true, false), Some(PdfZoom::In));
+        assert_eq!(zoom_action("KP_Subtract", true, false), Some(PdfZoom::Out));
+        assert_eq!(zoom_action("KP_0", false, true), Some(PdfZoom::Reset));
         // Plain keys belong to text fields and the palette.
         assert_eq!(zoom_action("+", false, false), None);
         assert_eq!(zoom_action("-", false, false), None);

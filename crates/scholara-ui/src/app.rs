@@ -694,15 +694,18 @@ impl ScholaraApp {
             return;
         }
         let Some(pane) = &self.pdf else { return };
-        match crate::pdf::zoom_action(
+        let action = crate::pdf::zoom_action(
             &ev.keystroke.key,
             ev.keystroke.modifiers.control,
             ev.keystroke.modifiers.platform,
-        ) {
-            Some(crate::pdf::PdfZoom::In) => pane.update(cx, |pane, cx| pane.zoom_by(1, cx)),
-            Some(crate::pdf::PdfZoom::Out) => pane.update(cx, |pane, cx| pane.zoom_by(-1, cx)),
-            Some(crate::pdf::PdfZoom::Reset) => pane.update(cx, |pane, cx| pane.reset_zoom(cx)),
-            None => {}
+        );
+        let Some(action) = action else { return };
+        // Ours: keep it from reaching anything behind the PDF workspace.
+        cx.stop_propagation();
+        match action {
+            crate::pdf::PdfZoom::In => pane.update(cx, |pane, cx| pane.zoom_by(1, cx)),
+            crate::pdf::PdfZoom::Out => pane.update(cx, |pane, cx| pane.zoom_by(-1, cx)),
+            crate::pdf::PdfZoom::Reset => pane.update(cx, |pane, cx| pane.reset_zoom(cx)),
         }
     }
 
