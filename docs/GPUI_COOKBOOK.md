@@ -55,3 +55,30 @@ them from printing over each other (all verified against `gpui-pre 0.3.14`):
 - **A dialog with a fixed width overflows a narrow window.** Use
   `w_full()` + `max_w(px(560.))`, and `max_h(px(560.))` +
   `overflow_y_scroll()` so a long list cannot print over the frame around it.
+
+## Pattern 4: Lucide icons via `Icon::data`
+
+Sidebar soft-nav glyphs (`▤ ★ ⚙ …`) rendered inconsistently across
+platforms. The clean open-source set is Lucide (ISC; SVGs in
+`crates/scholara-ui/assets/icons/`, licence alongside). Draw them with
+gpui-component 0.11's data path — verified in the pinned source
+(`src/icon.rs`):
+
+```rust
+use gpui::{Styled, px};
+use gpui_component::Icon;
+
+// `Icon::data` copies the bytes; no asset registration
+// (`.with_assets(…)`) and no runtime files are needed.
+Icon::default().data(svg_bytes).size(px(15.))
+```
+
+- Colour is inherited: with no `text_color`, the icon takes the
+  surrounding element's text colour, so hover states recolour it like
+  text. (`Icon` implements `Styled` + `Sizable` in 0.11.)
+- The named `IconName` path instead resolves through the app's
+  `AssetSource`; without registering one, icons render blank (debug
+  builds warn once per path). `Icon::data` sidesteps that entirely.
+- The helper lives in `crates/scholara-ui/src/icons.rs`, one function
+  per icon. `⌘K`-style keyboard hints and `−`/`+` zoom labels stay
+  text on purpose.
