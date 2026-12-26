@@ -45,6 +45,10 @@ All notable changes to Scholara are documented here, following
   `scholara sync <collection-url> --transport webdav` from the CLI; the
   daemon refuses non-https remotes (loopback excepted) and never fetches
   a batch from another origin than the group's own server.
+- Lucide icons in the desktop app: the sidebar scopes, settings gear,
+  collection actions, star toggle and PDF toolbar now draw the Lucide
+  set (ISC, embedded as SVG bytes) instead of Unicode glyphs that
+  rendered in whatever font happened to cover them.
 - `scholara group init` and `scholara group status`: set a group up (the
   local copy, the remote, and a README that tells the next member how to
   join) and ask what the group holds.
