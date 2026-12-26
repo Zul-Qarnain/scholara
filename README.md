@@ -41,7 +41,7 @@
 | **PDF reader** | ✅ Working | PDFium tiles, 32 MB LRU cache, zoom, page jump, highlight |
 | **Command palette** | ✅ Working | `Cmd+K` / `Ctrl+K` — papers and commands, live filtering |
 | **Library database** | ✅ Working | SQLite + WAL + FTS5, keyset pagination, 8 MB cache cap, mmap |
-| **Tests** | ✅ Working | 102 headless tests on three operating systems, plus 10 for the desktop crate |
+| **Tests** | ✅ Working | 105 headless tests on three operating systems, plus 12 for the desktop crate |
 | **Search** | ✅ Working | Title, DOI, abstract, authors and tags in one query |
 | **Collections** | ✅ Working | Create, rename and delete from the sidebar; the papers stay put |
 | **Duplicate detection** | ✅ Working | Groups records by DOI, then by title, the way Zotero does |

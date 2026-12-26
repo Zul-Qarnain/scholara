@@ -6,6 +6,8 @@ All notable changes to Scholara are documented here, following
 
 ## [Unreleased]
 
+## [0.1.0-alpha.2] — 2026-12-26
+
 ### Added
 - `scholara-ui`: the GPUI desktop edition (Spec 04) — a native three-pane
   window (library sidebar, paper list, inspector), the command palette
@@ -36,6 +38,13 @@ All notable changes to Scholara are documented here, following
   group gets the history and the review for free. The **Sync** dialog picks
   the transport; `scholara sync <path> --transport folder|git` does the same
   from the command line.
+- Group libraries over WebDAV: the operation log can also travel to a
+  WebDAV collection (Nextcloud, Apache `mod_dav`, a hosted DAV folder) —
+  the same `ops/` batch files, moved by MKCOL/PUT/PROPFIND with basic
+  auth from `SCHOLARA_WEBDAV_USERNAME`/`SCHOLARA_WEBDAV_PASSWORD`.
+  `scholara sync <collection-url> --transport webdav` from the CLI; the
+  daemon refuses non-https remotes (loopback excepted) and never fetches
+  a batch from another origin than the group's own server.
 - `scholara group init` and `scholara group status`: set a group up (the
   local copy, the remote, and a README that tells the next member how to
   join) and ask what the group holds.
@@ -46,6 +55,11 @@ All notable changes to Scholara are documented here, following
 - The Zotero importer runs in the daemon, which is the only writer of
   `library.sqlite`, and takes one of the two heavy-work permits while it
   runs.
+- The inspector's citation comes from the real BibLaTeX exporter now
+  (`scholara-bib`): correct entry type per item kind (a book is `@book`, a
+  preprint is `@misc`, never `@article`), stable author+year cite keys,
+  `and`-joined authors, and the DOI carried through. The button is
+  labelled "Copy BibLaTeX" — copying is what it always did.
 - `ImportReport` lives in `scholara-models`, so the app can render the
   outcome without depending on the importer and its HTTP stack.
 
