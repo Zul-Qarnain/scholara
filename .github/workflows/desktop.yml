@@ -196,6 +196,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          # This job has no checkout, so there is no .git for gh to infer
+          # the repository from: name it, or every gh call fails with
+          # "not a git repository".
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           IMAGE="$(realpath "$(ls dist/Scholara-*.AppImage)")"

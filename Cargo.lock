@@ -6479,10 +6479,13 @@ dependencies = [
 name = "scholara-sync"
 version = "0.1.0-alpha.2"
 dependencies = [
+ "axum",
+ "reqwest",
  "scholara-db",
  "scholara-models",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -6495,6 +6498,7 @@ dependencies = [
  "gpui-pre-platform",
  "image",
  "mimalloc",
+ "scholara-bib",
  "scholara-db",
  "scholara-ipc",
  "scholara-models",
