@@ -24,6 +24,7 @@ use gpui::{
     Context, Div, Entity, Focusable, FontWeight, ImageSource, KeyBinding, Render, RenderImage,
     SharedString, Subscription, Task, Window, div, img, px,
 };
+use gpui_component::Icon;
 use gpui_component::IndexPath;
 use gpui_component::clipboard::Clipboard;
 use gpui_component::command::{Command, CommandGroup, CommandItem, CommandState};
@@ -2837,7 +2838,7 @@ impl ScholaraApp {
         let active_collection = self.filter.collection_id.clone();
         let active_tag = self.filter.tag.clone();
 
-        let scope_row = |id: &str, label: &str, icon: gpui_component::Icon, count: i64, scope: Scope| {
+        let scope_row = |id: &str, label: &str, icon: Icon, count: i64, scope: Scope| {
             let entity = entity.clone();
             let active = self.scope == scope;
             div()

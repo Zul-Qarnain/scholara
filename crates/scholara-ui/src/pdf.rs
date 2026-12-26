@@ -315,16 +315,18 @@ impl Render for PdfPane {
                         self.page_count.max(1)
                     )),
             )
-            .child(
-                self.tool_button_el(crate::icons::chevron_left(14.), "prev-page", entity.clone(), |pane, cx| {
-                    pane.prev_page(cx)
-                }),
-            )
-            .child(
-                self.tool_button_el(crate::icons::chevron_right(14.), "next-page", entity.clone(), |pane, cx| {
-                    pane.next_page(cx)
-                }),
-            )
+            .child(self.tool_button_el(
+                crate::icons::chevron_left(14.),
+                "prev-page",
+                entity.clone(),
+                |pane, cx| pane.prev_page(cx),
+            ))
+            .child(self.tool_button_el(
+                crate::icons::chevron_right(14.),
+                "next-page",
+                entity.clone(),
+                |pane, cx| pane.next_page(cx),
+            ))
             .child(
                 self.tool_button("−", "zoom-out", entity.clone(), |pane, cx| {
                     pane.zoom_by(-1, cx)
@@ -351,17 +353,19 @@ impl Render for PdfPane {
                     .truncate()
                     .child(self.status.clone()),
             )
-            .child(self.tool_button_el(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .child(crate::icons::highlighter(13.))
-                    .child("Highlight"),
-                "save-highlight",
-                entity.clone(),
-                |pane, cx| pane.save_highlight(cx),
-            ));
+            .child(
+                self.tool_button_el(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(crate::icons::highlighter(13.))
+                        .child("Highlight"),
+                    "save-highlight",
+                    entity.clone(),
+                    |pane, cx| pane.save_highlight(cx),
+                ),
+            );
 
         let mut body = div()
             .id("pdf-page-scroll")
