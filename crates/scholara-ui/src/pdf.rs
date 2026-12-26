@@ -741,11 +741,11 @@ fn overlay_rect(bbox: &str, scale: f32) -> Option<(f32, f32, f32, f32)> {
 fn highlight_rgba(color: Option<&str>) -> gpui::Rgba {
     let hex = color.unwrap_or(HIGHLIGHT_COLOR).trim_start_matches('#');
     let byte = |s: &str| u32::from_str_radix(s, 16).ok();
-    if hex.len() == 6 {
-        if let (Some(r), Some(g), Some(b)) = (byte(&hex[0..2]), byte(&hex[2..4]), byte(&hex[4..6]))
-        {
-            return gpui::rgba((r << 24) | (g << 16) | (b << 8) | 0x59);
-        }
+    if hex.len() == 6
+        && let (Some(r), Some(g), Some(b)) =
+            (byte(&hex[0..2]), byte(&hex[2..4]), byte(&hex[4..6]))
+    {
+        return gpui::rgba((r << 24) | (g << 16) | (b << 8) | 0x59);
     }
     gpui::rgba(0x38bd_f859)
 }
