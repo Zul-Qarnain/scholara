@@ -316,12 +316,12 @@ impl Render for PdfPane {
                     )),
             )
             .child(
-                self.tool_button("◀", "prev-page", entity.clone(), |pane, cx| {
+                self.tool_button_el(crate::icons::chevron_left(14.), "prev-page", entity.clone(), |pane, cx| {
                     pane.prev_page(cx)
                 }),
             )
             .child(
-                self.tool_button("▶", "next-page", entity.clone(), |pane, cx| {
+                self.tool_button_el(crate::icons::chevron_right(14.), "next-page", entity.clone(), |pane, cx| {
                     pane.next_page(cx)
                 }),
             )
@@ -351,8 +351,13 @@ impl Render for PdfPane {
                     .truncate()
                     .child(self.status.clone()),
             )
-            .child(self.tool_button(
-                "★ Highlight",
+            .child(self.tool_button_el(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(crate::icons::highlighter(13.))
+                    .child("Highlight"),
                 "save-highlight",
                 entity.clone(),
                 |pane, cx| pane.save_highlight(cx),
@@ -430,6 +435,16 @@ impl PdfPane {
         entity: Entity<PdfPane>,
         action: impl Fn(&mut PdfPane, &mut Context<PdfPane>) + 'static,
     ) -> impl IntoElement {
+        self.tool_button_el(label.to_string(), id, entity, action)
+    }
+
+    fn tool_button_el(
+        &self,
+        content: impl IntoElement + 'static,
+        id: &str,
+        entity: Entity<PdfPane>,
+        action: impl Fn(&mut PdfPane, &mut Context<PdfPane>) + 'static,
+    ) -> impl IntoElement {
         div()
             .id(id.to_string())
             .h(px(24.))
@@ -442,7 +457,7 @@ impl PdfPane {
             .text_size(px(11.))
             .text_color(palette::text())
             .cursor_pointer()
-            .child(label.to_string())
+            .child(content)
             .on_click(move |_, _window, cx| {
                 entity.update(cx, |pane, cx| action(pane, cx));
             })

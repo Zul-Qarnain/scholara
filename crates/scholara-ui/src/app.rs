@@ -1438,7 +1438,7 @@ impl ScholaraApp {
                                     .text_color(palette::text_muted())
                                     .text_size(px(14.))
                                     .cursor_pointer()
-                                    .child("⚙")
+                                    .child(crate::icons::settings(16.))
                                     .on_click(move |_, _window, cx| {
                                         entity.clone().update(cx, |this, cx| {
                                             this.modal = Some(Modal::Settings);
@@ -2837,7 +2837,7 @@ impl ScholaraApp {
         let active_collection = self.filter.collection_id.clone();
         let active_tag = self.filter.tag.clone();
 
-        let scope_row = |id: &str, label: &str, icon: &str, count: i64, scope: Scope| {
+        let scope_row = |id: &str, label: &str, icon: gpui_component::Icon, count: i64, scope: Scope| {
             let entity = entity.clone();
             let active = self.scope == scope;
             div()
@@ -2862,7 +2862,7 @@ impl ScholaraApp {
                     div()
                         .w(px(16.))
                         .text_color(palette::text_muted())
-                        .child(icon.to_string()),
+                        .child(icon),
                 )
                 .child(
                     div()
@@ -2930,7 +2930,7 @@ impl ScholaraApp {
                     div()
                         .w(px(16.))
                         .text_color(palette::text_muted())
-                        .child("▸".to_string()),
+                        .child(crate::icons::chevron_right(14.)),
                 )
                 .child(
                     div()
@@ -2959,7 +2959,7 @@ impl ScholaraApp {
                         .text_color(palette::text_faint())
                         .cursor_pointer()
                         .hover(|style| style.text_color(palette::accent()))
-                        .child("✎")
+                        .child(crate::icons::pencil(12.))
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             rename_entity.update(cx, |this, cx| {
@@ -2980,7 +2980,7 @@ impl ScholaraApp {
                         .text_color(palette::text_faint())
                         .cursor_pointer()
                         .hover(|style| style.text_color(palette::accent()))
-                        .child("✕")
+                        .child(crate::icons::x(12.))
                         .on_click(move |_, _window, cx| {
                             cx.stop_propagation();
                             delete_entity.update(cx, |this, cx| {
@@ -3090,21 +3090,21 @@ impl ScholaraApp {
             .child(scope_row(
                 "scope-all",
                 "All Papers",
-                "▤",
+                crate::icons::library(15.),
                 counts.all,
                 Scope::All,
             ))
             .child(scope_row(
                 "scope-fav",
                 "Favorites",
-                "★",
+                crate::icons::star(15.),
                 counts.favorites,
                 Scope::Favorites,
             ))
             .child(scope_row(
                 "scope-unfiled",
                 "Unfiled",
-                "▭",
+                crate::icons::inbox(15.),
                 counts.unfiled,
                 Scope::Unfiled,
             ))
@@ -3129,7 +3129,7 @@ impl ScholaraApp {
                         div()
                             .w(px(16.))
                             .text_color(palette::text_muted())
-                            .child("⧉".to_string()),
+                            .child(crate::icons::copy(15.)),
                     )
                     .child(
                         div()
@@ -3750,7 +3750,9 @@ impl ScholaraApp {
                     } else {
                         palette::text_muted()
                     })
-                    .child(if favorite { "★ Starred" } else { "☆ Star" })
+                    .gap(px(5.))
+                    .child(crate::icons::star(12.))
+                    .child(if favorite { "Starred" } else { "Star" })
                     .on_click(move |_, _window, cx| {
                         star_entity.update(cx, |this, cx| this.toggle_favorite(cx));
                     }),

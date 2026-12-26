@@ -9,6 +9,7 @@
 //! and mutations travel over `scholara-ipc`.
 
 pub mod app;
+pub mod icons;
 pub mod library;
 pub mod logo;
 pub mod palette;
