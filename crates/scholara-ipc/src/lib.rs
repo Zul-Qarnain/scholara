@@ -615,9 +615,9 @@ async fn sync_run_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         // An unknown transport must fail loudly: silently writing a local
         // file (version skew between CLI and daemon) reports success while
         // nothing reaches the group.
-        _ => Err(scholara_core::CoreError::Io(std::io::Error::other(format!(
-            "unknown transport {kind} (want file, folder, git or webdav)"
-        )))),
+        _ => Err(scholara_core::CoreError::Io(std::io::Error::other(
+            format!("unknown transport {kind} (want file, folder, git or webdav)"),
+        ))),
     })
     .await;
     Ok(match res {

@@ -510,10 +510,7 @@ impl Transport for WebDavTransport {
             .text()
             .map_err(|e| SyncError::Http(format!("PROPFIND {url} body: {e}")))?;
         let base_origin = origin_of(&self.base_url);
-        let ops_prefix = format!(
-            "{}/ops/",
-            path_of_url(&self.base_url).trim_end_matches('/')
-        );
+        let ops_prefix = format!("{}/ops/", path_of_url(&self.base_url).trim_end_matches('/'));
         let mut ops = Vec::new();
         for href in hrefs_from_propfind(&listing) {
             if !href.ends_with(".jsonl") {
