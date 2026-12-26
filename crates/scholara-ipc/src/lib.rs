@@ -590,17 +590,13 @@ async fn sync_run_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         .get("username")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            std::env::var("SCHOLARA_WEBDAV_USERNAME").unwrap_or_default()
-        });
+        .unwrap_or_else(|| std::env::var("SCHOLARA_WEBDAV_USERNAME").unwrap_or_default());
     let password = req
         .params
         .get("password")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            std::env::var("SCHOLARA_WEBDAV_PASSWORD").unwrap_or_default()
-        });
+        .unwrap_or_else(|| std::env::var("SCHOLARA_WEBDAV_PASSWORD").unwrap_or_default());
     let eng = Arc::clone(engine);
     let kind = transport.clone();
     // The op log is read and written on the blocking pool.

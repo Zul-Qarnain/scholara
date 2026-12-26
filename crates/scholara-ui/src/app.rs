@@ -4249,8 +4249,7 @@ mod citation_tests {
     #[test]
     fn book_exports_as_book_with_and_joined_authors_and_doi() {
         let mut item =
-            scholara_models::Item::new(ItemType::Book, "Structure and Interpretation", 1)
-                .unwrap();
+            scholara_models::Item::new(ItemType::Book, "Structure and Interpretation", 1).unwrap();
         item.year = Some(1996);
         item.doi = Some("10.1000/sicp".into());
         item.creators.push(creator("Abelson", "Harold"));
@@ -4266,8 +4265,7 @@ mod citation_tests {
     #[test]
     fn preprint_never_exports_as_article() {
         let mut item =
-            scholara_models::Item::new(ItemType::Preprint, "Attention Is All You Need", 1)
-                .unwrap();
+            scholara_models::Item::new(ItemType::Preprint, "Attention Is All You Need", 1).unwrap();
         item.year = Some(2017);
         item.creators.push(creator("Vaswani", "Ashish"));
 

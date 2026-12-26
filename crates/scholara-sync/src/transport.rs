@@ -275,10 +275,7 @@ impl WebDavTransport {
     ///
     /// 201 = created, 200/405 = already there (Apache answers 405 to MKCOL
     /// on an existing collection). Anything else is a real failure.
-    fn ensure_collection(
-        &self,
-        client: &reqwest::blocking::Client,
-    ) -> Result<(), SyncError> {
+    fn ensure_collection(&self, client: &reqwest::blocking::Client) -> Result<(), SyncError> {
         let url = self.ops_url();
         let resp = self
             .authed(client.request(dav_method(b"MKCOL"), &url))
@@ -344,7 +341,12 @@ impl Transport for WebDavTransport {
         }
         let body = ops_as_jsonl(ops)?;
         let resp = self
-            .authed(client.put(&url).header("Content-Type", "application/x-ndjson").body(body))
+            .authed(
+                client
+                    .put(&url)
+                    .header("Content-Type", "application/x-ndjson")
+                    .body(body),
+            )
             .send()
             .map_err(|e| SyncError::Http(format!("PUT {url}: {e}")))?;
         let status = resp.status();
@@ -626,9 +628,7 @@ mod tests {
     /// In-memory DAV-ish server for tests: MKCOL/PUT/HEAD/GET/PROPFIND over
     /// a map, on an ephemeral localhost port. A directory is a key ending
     /// in `/` with an empty body.
-    type DavStore = std::sync::Arc<
-        std::sync::RwLock<std::collections::HashMap<String, String>>,
-    >;
+    type DavStore = std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, String>>>;
 
     async fn dav(
         axum::extract::State(store): axum::extract::State<DavStore>,
@@ -678,14 +678,10 @@ mod tests {
                     "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
                      <D:multistatus xmlns:D=\"DAV:\">",
                 );
-                xml.push_str(&format!(
-                    "<D:response><D:href>{path}</D:href></D:response>"
-                ));
+                xml.push_str(&format!("<D:response><D:href>{path}</D:href></D:response>"));
                 for key in files.keys() {
                     if key.starts_with(&path) && key != &path {
-                        xml.push_str(&format!(
-                            "<D:response><D:href>{key}</D:href></D:response>"
-                        ));
+                        xml.push_str(&format!("<D:response><D:href>{key}</D:href></D:response>"));
                     }
                 }
                 xml.push_str("</D:multistatus>");
@@ -716,9 +712,7 @@ mod tests {
                 .with_state(store.clone());
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let (base_url, server) = runtime.block_on(async {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .unwrap();
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap();
                 let server = tokio::spawn(async move {
                     axum::serve(listener, app).await.unwrap();
