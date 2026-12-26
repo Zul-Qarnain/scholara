@@ -324,15 +324,16 @@ impl PdfPane {
                 if let Ok(anns) = result {
                     // Merge, don't replace: a highlight saved while this
                     // load was in flight must survive it.
-                    let loaded: std::collections::HashSet<&str> =
-                        anns.iter().map(|a| a.id.as_str()).collect();
+                    let loaded: std::collections::HashSet<String> =
+                        anns.iter().map(|a| a.id.clone()).collect();
+                    let extras: Vec<Annotation> = this
+                        .annotations
+                        .iter()
+                        .filter(|a| !loaded.contains(&a.id))
+                        .cloned()
+                        .collect();
                     let mut merged = anns;
-                    merged.extend(
-                        this.annotations
-                            .iter()
-                            .filter(|a| !loaded.contains(a.id.as_str()))
-                            .cloned(),
-                    );
+                    merged.extend(extras);
                     merged.sort_by_key(|a| (a.page.unwrap_or(-1), a.created_at));
                     this.annotations = merged;
                     cx.notify();
