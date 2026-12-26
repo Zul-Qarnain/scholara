@@ -16,6 +16,7 @@ serde_json = { workspace = true }
 schemars = { workspace = true }
 thiserror = { workspace = true }
 mimalloc = { workspace = true }
+ulid = { workspace = true }
 
 [[bin]]
 name = "scholara-mcp"

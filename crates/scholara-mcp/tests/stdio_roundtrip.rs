@@ -181,5 +181,51 @@ async fn stdio_initialize_list_call() {
     assert_eq!(compared_v["verdict"], "same_title", "got: {compared_text}");
     assert_eq!(compared_v["comparison"]["same_title"], true);
 
+    // The chunk tool is live: a paper with no stored chunks answers an
+    // empty list (an unknown id would be an error instead).
+    let chunks = p
+        .request(
+            9,
+            "tools/call",
+            serde_json::json!({"name": "get_paper_chunks", "arguments": {"id": added_id}}),
+        )
+        .await;
+    let chunks_text = chunks["result"]["content"][0]["text"].as_str().unwrap();
+    let chunks_v: serde_json::Value = serde_json::from_str(chunks_text).unwrap();
+    assert_eq!(chunks_v["chunks"].as_array().unwrap().len(), 0);
+
+    let missing = p
+        .request(
+            10,
+            "tools/call",
+            serde_json::json!({"name": "get_paper_chunks", "arguments": {"id": "no-such-item"}}),
+        )
+        .await;
+    assert!(
+        !missing["error"].is_null(),
+        "unknown item must error, got: {missing}"
+    );
+
+    // Annotations save through the same backend and come back confirmed.
+    let ann = p
+        .request(
+            11,
+            "tools/call",
+            serde_json::json!({
+                "name": "create_annotation",
+                "arguments": {
+                    "item_id": added_id,
+                    "text": "an important span",
+                    "note": "check this claim",
+                    "page": 2,
+                },
+            }),
+        )
+        .await;
+    let ann_text = ann["result"]["content"][0]["text"].as_str().unwrap();
+    let ann_v: serde_json::Value = serde_json::from_str(ann_text).unwrap();
+    assert_eq!(ann_v["saved"], true, "got: {ann_text}");
+    assert!(!ann_v["id"].as_str().unwrap().is_empty());
+
     p.child.kill().await.ok();
 }

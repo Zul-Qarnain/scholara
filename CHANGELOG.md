@@ -45,6 +45,12 @@ All notable changes to Scholara are documented here, following
   `scholara sync <collection-url> --transport webdav` from the CLI; the
   daemon refuses non-https remotes (loopback excepted) and never fetches
   a batch from another origin than the group's own server.
+- Browser connector extension (Spec 05): a Manifest V3 one-click save
+  popup (`crates/scholara-connector/extension`) that posts the active
+  page to the local connector's `/v1/save` — arXiv pages as preprints
+  with their year, doi.org links as journal articles.
+- MCP `get_paper_chunks` and `create_annotation` are live: all eight MCP
+  tools now work, over the same backend contract as the connector.
 - Lucide icons in the desktop app: the sidebar scopes, settings gear,
   collection actions, star toggle and PDF toolbar now draw the Lucide
   set (ISC, embedded as SVG bytes) instead of Unicode glyphs that

@@ -336,6 +336,16 @@ pub struct Annotation {
     pub updated_at: i64,
 }
 
+/// One stored text chunk of a paper (chunker output over its full text).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemChunk {
+    pub chunk_id: i64,
+    pub idx: i64,
+    pub text: String,
+    /// Bounding boxes as JSON (`[]` when the chunker had none).
+    pub bbox: String,
+}
+
 /// Live counts for the left sidebar of the library tree.
 ///
 /// Computed in one round trip so the sidebar never shows counts from

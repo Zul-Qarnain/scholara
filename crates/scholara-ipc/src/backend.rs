@@ -15,7 +15,9 @@
 
 use crate::{Client, IpcError};
 use scholara_core::{AppEngine, CoreError};
-use scholara_models::{DomainEvent, Item, ItemFilter, ItemSummary, OpLogEntry, Page};
+use scholara_models::{
+    Annotation, DomainEvent, Item, ItemChunk, ItemFilter, ItemSummary, OpLogEntry, Page,
+};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -62,6 +64,13 @@ pub trait LibraryBackend: Send + Sync + 'static {
         id: String,
         now_millis: i64,
     ) -> BoxFuture<'a, Result<OpLogEntry, BackendError>>;
+    /// The stored text chunks of one item, oldest first.
+    fn item_chunks<'a>(&'a self, id: String) -> BoxFuture<'a, Result<Vec<ItemChunk>, BackendError>>;
+    /// Save a highlight/annotation on an item.
+    fn upsert_annotation<'a>(
+        &'a self,
+        annotation: Annotation,
+    ) -> BoxFuture<'a, Result<(), BackendError>>;
     /// Subscribe to live domain events.
     fn subscribe<'a>(&'a self) -> BoxFuture<'a, Result<EventStream, BackendError>>;
 }
@@ -128,6 +137,32 @@ impl LibraryBackend for LocalBackend {
                 .await
                 .map_err(CoreError::Task)??;
             Ok(entry)
+        })
+    }
+
+    fn item_chunks<'a>(
+        &'a self,
+        id: String,
+    ) -> BoxFuture<'a, Result<Vec<ItemChunk>, BackendError>> {
+        let engine = self.engine.clone();
+        Box::pin(async move {
+            let chunks = tokio::task::spawn_blocking(move || engine.item_chunks(&id))
+                .await
+                .map_err(CoreError::Task)??;
+            Ok(chunks)
+        })
+    }
+
+    fn upsert_annotation<'a>(
+        &'a self,
+        annotation: Annotation,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        let engine = self.engine.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || engine.upsert_annotation(&annotation))
+                .await
+                .map_err(CoreError::Task)??;
+            Ok(())
         })
     }
 
@@ -227,6 +262,33 @@ impl LibraryBackend for IpcBackend {
                 )
                 .await?;
             Ok(serde_json::from_value(v)?)
+        })
+    }
+
+    fn item_chunks<'a>(
+        &'a self,
+        id: String,
+    ) -> BoxFuture<'a, Result<Vec<ItemChunk>, BackendError>> {
+        Box::pin(async move {
+            let v = self
+                .call("library.item_chunks", serde_json::json!({ "id": id }))
+                .await?;
+            Ok(serde_json::from_value(v["chunks"].clone())?)
+        })
+    }
+
+    fn upsert_annotation<'a>(
+        &'a self,
+        annotation: Annotation,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        Box::pin(async move {
+            let now_millis = annotation.updated_at.max(annotation.created_at);
+            self.call(
+                "library.annotation.upsert",
+                serde_json::json!({ "annotation": annotation, "now_millis": now_millis }),
+            )
+            .await?;
+            Ok(())
         })
     }
 

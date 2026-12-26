@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Save to Scholara</title>
+    <style>
+      body { font-family: system-ui, sans-serif; width: 320px; margin: 12px; }
+      label { display: block; font-size: 12px; margin: 8px 0 2px; color: #444; }
+      input { width: 100%; box-sizing: border-box; padding: 6px; }
+      button { margin-top: 12px; width: 100%; padding: 8px; cursor: pointer; }
+      #status { margin-top: 10px; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+      #status.err { color: #b00020; }
+      #status.ok { color: #137333; }
+    </style>
+  </head>
+  <body>
+    <label for="title">Title</label>
+    <input id="title" type="text" />
+    <label for="url">URL</label>
+    <input id="url" type="text" readonly />
+    <label for="server">Connector server</label>
+    <input id="server" type="text" />
+    <label for="token">Bearer token (printed by scholara-connector at startup)</label>
+    <input id="token" type="password" autocomplete="off" />
+    <button id="save" type="button">Save to Scholara</button>
+    <div id="status"></div>
+    <script src="popup.js"></script>
+  </body>
+</html>

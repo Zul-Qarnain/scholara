@@ -1,10 +1,9 @@
 //! Scholara MCP server: 8 tools over `AppEngine` (Spec 03).
 //!
 //! Written against `rmcp` 0.1.5 (manual `ServerHandler`; that version has
-//! no `tool_router` macros). v0: `search_library`, `get_item`, `add_paper`,
-//! `get_citation_graph`, `export_bibliography` and `compare_papers` are
-//! live. The chunk and annotation tools return explicit unimplemented errors
-//! naming the crate that will own them — never fabricated data.
+//! no `tool_router` macros). All eight tools are live: `search_library`,
+//! `get_item`, `add_paper`, `get_citation_graph`, `get_paper_chunks`,
+//! `create_annotation`, `export_bibliography` and `compare_papers`.
 
 use rmcp::{
     Error as McpError, ServerHandler, ServiceExt,
@@ -206,6 +205,41 @@ impl ScholaraMcp {
             "verdict": verdict,
         })))
     }
+
+    async fn get_paper_chunks(&self, args: GetArgs) -> Result<CallToolResult, McpError> {
+        // An unknown paper is the same error as `get_item`, not an empty
+        // list that could be mistaken for "no chunks stored".
+        self.fetch_item(&args.id).await?;
+        let chunks = self
+            .backend
+            .item_chunks(args.id.clone())
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Ok(text(json!({"id": args.id, "chunks": chunks})))
+    }
+
+    async fn create_annotation(&self, args: AnnotateArgs) -> Result<CallToolResult, McpError> {
+        self.fetch_item(&args.item_id).await?;
+        let now = now_ms();
+        let annotation = scholara_models::Annotation {
+            id: ulid::Ulid::new().to_string(),
+            item_id: args.item_id.clone(),
+            chunk_id: args.chunk_id,
+            page: args.page,
+            bbox: args.bbox.unwrap_or_else(|| "[]".to_owned()),
+            text: args.text.unwrap_or_default(),
+            note: args.note.unwrap_or_default(),
+            color: args.color,
+            created_at: now,
+            updated_at: now,
+        };
+        let id = annotation.id.clone();
+        self.backend
+            .upsert_annotation(annotation)
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Ok(text(json!({"id": id, "item_id": args.item_id, "saved": true})))
+    }
 }
 
 /// The part of a paper the comparison is about.
@@ -261,10 +295,6 @@ fn creator_keys(creators: &[scholara_models::Creator]) -> Vec<String> {
         .collect()
 }
 
-fn internal(msg: impl Into<std::borrow::Cow<'static, str>>) -> McpError {
-    McpError::internal_error(msg, None)
-}
-
 fn text(value: Value) -> CallToolResult {
     CallToolResult::success(vec![Content::text(
         serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into()),
@@ -309,6 +339,24 @@ struct GraphArgs {
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
 struct ExportArgs {
     ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+struct AnnotateArgs {
+    /// The paper being annotated.
+    item_id: String,
+    /// The highlighted text, when annotating a span of the paper.
+    text: Option<String>,
+    /// A free comment attached to the highlight.
+    note: Option<String>,
+    /// 0-based PDF page, when the annotation is grounded in a page.
+    page: Option<i32>,
+    /// The chunk this annotation is grounded in, when known.
+    chunk_id: Option<i64>,
+    /// Bounding box as JSON, e.g. `[[x0,y0,x1,y1]]` in PDF points.
+    bbox: Option<String>,
+    /// Highlight colour, when the caller chooses one.
+    color: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
@@ -367,9 +415,12 @@ impl ServerHandler for ScholaraMcp {
                 ),
                 tool_def::<GetArgs>(
                     "get_paper_chunks",
-                    "Retrieve RAG chunks for a paper (v0: unimplemented)",
+                    "Retrieve the stored RAG text chunks of a paper, oldest first",
                 ),
-                tool_def::<Value>("create_annotation", "Annotate an item (v0: unimplemented)"),
+                tool_def::<AnnotateArgs>(
+                    "create_annotation",
+                    "Save a highlight/annotation on a paper",
+                ),
                 tool_def::<ExportArgs>("export_bibliography", "Export items as BibLaTeX"),
                 tool_def::<CompareArgs>(
                     "compare_papers",
@@ -390,12 +441,8 @@ impl ServerHandler for ScholaraMcp {
             "get_item" => self.get_item(parse(request.arguments)?).await,
             "add_paper" => self.add_paper(parse(request.arguments)?).await,
             "get_citation_graph" => self.get_citation_graph(parse(request.arguments)?).await,
-            "get_paper_chunks" => Err(internal(
-                "unimplemented in v0: chunk store lands with scholara-pdf (spec 02)",
-            )),
-            "create_annotation" => Err(internal(
-                "unimplemented in v0: annotation store (spec 01 follow-up)",
-            )),
+            "get_paper_chunks" => self.get_paper_chunks(parse(request.arguments)?).await,
+            "create_annotation" => self.create_annotation(parse(request.arguments)?).await,
             "export_bibliography" => self.export_bibliography(parse(request.arguments)?).await,
             "compare_papers" => self.compare_papers(parse(request.arguments)?).await,
             other => Err(McpError::invalid_params(
