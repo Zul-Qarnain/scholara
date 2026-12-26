@@ -585,16 +585,21 @@ async fn sync_run_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
     }
     // WebDAV credentials: explicit params win, the daemon's environment is
     // the fallback (the app auto-spawns the daemon, so its env is the app's).
+    // An empty param counts as unset — the CLI always sends both keys, with
+    // empty strings when its own env has none, and that must not shadow the
+    // daemon's environment.
     let username = req
         .params
         .get("username")
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| std::env::var("SCHOLARA_WEBDAV_USERNAME").unwrap_or_default());
     let password = req
         .params
         .get("password")
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| std::env::var("SCHOLARA_WEBDAV_PASSWORD").unwrap_or_default());
     let eng = Arc::clone(engine);
@@ -606,7 +611,13 @@ async fn sync_run_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         "webdav" => eng.sync_transport(&scholara_sync::WebDavTransport::new(
             remote, username, password,
         )),
-        _ => eng.sync_ops(&path),
+        "file" => eng.sync_ops(&path),
+        // An unknown transport must fail loudly: silently writing a local
+        // file (version skew between CLI and daemon) reports success while
+        // nothing reaches the group.
+        _ => Err(scholara_core::CoreError::Io(std::io::Error::other(format!(
+            "unknown transport {kind} (want file, folder, git or webdav)"
+        )))),
     })
     .await;
     Ok(match res {

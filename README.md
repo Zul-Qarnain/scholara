@@ -47,7 +47,7 @@
 | **Duplicate detection** | ✅ Working | Groups records by DOI, then by title, the way Zotero does |
 | **Single-writer daemon** | ✅ Working | `scholara-d`, Unix-socket JSON-RPC; the app auto-spawns it |
 | **HLC op-log + LWW sync** | ✅ Working | Deterministic convergence, tombstones, batch replay |
-| **Group libraries** | ✅ Working | The op log over a peer file, a shared folder or a Git repository |
+| **Group libraries** | ✅ Working | The op log over a peer file, a shared folder, a Git repository or a WebDAV server |
 | **Favorites / Notes / Attachments** | ✅ Working | Persisted through the daemon, not the UI process |
 | **CLI** | ✅ Working | `scholara` + `scholara-d`, with search and sync |
 | **MCP server** | ⚠️ Partial | 6 of 8 tools live; the other two return an explicit error |
@@ -66,7 +66,8 @@ implemented in v0" error instead of pretending to work.
 
 **What is not usable yet**, in one place: no browser connector, no RSS
 feeds, saved searches or plugins, and no sync transports beyond the file,
-the shared folder and the Git repository. A group shares one operation log
+the shared folder, the Git repository and the WebDAV server (S3/R2 object
+transports are still to come). A group shares one operation log
 rather than a separate library per group. The similarity search is a
 bootstrap: the embeddings are deterministic feature hashes, so exact words
 match well but a paraphrase with no shared words is still missed — a neural
@@ -412,8 +413,9 @@ This is an **alpha**, not production software:
   the first thing that will slow down on a very large library.
 - Attachments are not written to the op-log, so they do not travel through
   sync yet.
-- MCP `get_paper_chunks`, `create_annotation`, `compare_papers` return explicit v0 errors.
-- Sync is an in-process API; folder/S3/R2 transports are pending.
+- MCP `get_paper_chunks` and `create_annotation` return explicit v0 errors.
+- Sync moves over the file, folder, Git and WebDAV transports; S3/R2 object
+  transports are still to come.
 - MCP transport is stdio only (Streamable HTTP after the `rmcp` upgrade).
 - `rmcp` is still on `0.1.5`, so Dependabot reports five advisories against
   it. All five are in the Streamable HTTP server transport and in the OAuth
@@ -421,10 +423,10 @@ This is an **alpha**, not production software:
   (`features = ["server", "transport-io"]`). The upgrade to the current
   `rmcp` is a real API migration (the `tool_router` macros replaced the
   hand-written handler), and it is on the roadmap rather than done here.
-- No RSS feeds, group libraries, saved searches or plugin support yet — the
+- No RSS feeds, saved searches or plugin support yet — the
   parts of Zotero that are not a local-first library.
 
-Roadmap order: embeddings pipeline → browser connector → sync transports →
+Roadmap order: embeddings pipeline → browser connector → S3/R2 transports →
 plugin support. GitHub Releases publishing is done: a tagged build attaches
 the AppImage to the release automatically. Tracked in
 [`CHANGELOG.md`](CHANGELOG.md) and the specs.

@@ -243,10 +243,30 @@ impl WebDavTransport {
         username: impl Into<String>,
         password: impl Into<String>,
     ) -> Self {
+        let mut base_url = base_url.into().trim().trim_end_matches('/').to_owned();
+        let mut username = username.into();
+        let mut password = password.into();
+        // Credentials may ride in the URL (`https://user:pass@dav.example/
+        // group`, the way desktop DAV clients accept them). Lift them out
+        // so they never appear in error messages or logs; explicit
+        // username/password arguments win over the URL's.
+        if let Some((userinfo, cleaned)) = split_userinfo(&base_url) {
+            let (user, pass) = match userinfo.split_once(':') {
+                Some((u, p)) => (u, p),
+                None => (userinfo.as_str(), ""),
+            };
+            if username.is_empty() {
+                username = user.to_owned();
+            }
+            if password.is_empty() {
+                password = pass.to_owned();
+            }
+            base_url = cleaned;
+        }
         Self {
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
-            username: username.into(),
-            password: password.into(),
+            base_url,
+            username,
+            password,
         }
     }
 
@@ -256,10 +276,39 @@ impl WebDavTransport {
     }
 
     fn client(&self) -> Result<reqwest::blocking::Client, SyncError> {
+        self.validate_base_url()?;
         reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
+            // DAV work here never needs a redirect: the ops URL always
+            // ends in `/`, and following one could downgrade https to http
+            // or convert a PUT/PROPFIND into a GET (303).
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| SyncError::Http(e.to_string()))
+    }
+
+    /// The remote must be a plain collection URL. Plain http would send
+    /// credentials and op payloads (note bodies included) in cleartext,
+    /// so it is accepted only for loopback servers (dev/tests).
+    fn validate_base_url(&self) -> Result<(), SyncError> {
+        let url = &self.base_url;
+        let Some(scheme_end) = url.find("://") else {
+            return Err(SyncError::Http(format!(
+                "webdav remote {url:?} is not a URL (want https://dav.example.com/group)"
+            )));
+        };
+        if url.contains('?') || url.contains('#') {
+            return Err(SyncError::Http(format!(
+                "webdav remote {url:?} must not carry a query or fragment"
+            )));
+        }
+        let scheme = &url[..scheme_end];
+        if scheme != "https" && !(scheme == "http" && is_loopback_url(url)) {
+            return Err(SyncError::Http(format!(
+                "webdav remote {url:?} must use https (http is only allowed for localhost)"
+            )));
+        }
+        Ok(())
     }
 
     /// Attach basic auth when the transport has a username.
@@ -284,11 +333,16 @@ impl WebDavTransport {
         let status = resp.status();
         if status.as_u16() == 201 || status.is_success() || status.as_u16() == 405 {
             Ok(())
+        } else if status.as_u16() == 409 {
+            // The parent collection does not exist: the remote URL is
+            // wrong, or the group collection was never created.
+            let mut err = status_error(&format!("MKCOL {url}"), resp);
+            if let SyncError::Http(msg) = &mut err {
+                msg.push_str(" (the collection URL may not exist on the server)");
+            }
+            Err(err)
         } else {
-            Err(SyncError::Http(format!(
-                "MKCOL {url}: HTTP {}",
-                status.as_u16()
-            )))
+            Err(status_error(&format!("MKCOL {url}"), resp))
         }
     }
 
@@ -318,6 +372,68 @@ fn dav_method(name: &[u8]) -> reqwest::Method {
     reqwest::Method::from_bytes(name).expect("a static DAV method name is valid")
 }
 
+/// Split `scheme://user:pass@host/path` into the userinfo and the URL
+/// without it. `None` when the URL carries no userinfo.
+fn split_userinfo(url: &str) -> Option<(String, String)> {
+    let scheme_end = url.find("://")?;
+    let rest = &url[scheme_end + 3..];
+    let auth_end = rest.find('/').unwrap_or(rest.len());
+    let at = rest[..auth_end].rfind('@')?;
+    let userinfo = rest[..at].to_owned();
+    let cleaned = format!("{}{}", &url[..scheme_end + 3], &rest[at + 1..]);
+    Some((userinfo, cleaned))
+}
+
+/// `scheme://authority` of a URL, or empty when it has no scheme.
+fn origin_of(url: &str) -> String {
+    match url.find("://") {
+        Some(i) => match url[i + 3..].find('/') {
+            Some(p) => url[..i + 3 + p].to_owned(),
+            None => url.to_owned(),
+        },
+        None => String::new(),
+    }
+}
+
+/// The path part of a URL (empty when there is none).
+fn path_of_url(url: &str) -> &str {
+    match url.find("://") {
+        Some(i) => match url[i + 3..].find('/') {
+            Some(p) => &url[i + 3 + p..],
+            None => "",
+        },
+        None => url,
+    }
+}
+
+/// True when the URL's host is a loopback name or address.
+fn is_loopback_url(url: &str) -> bool {
+    let authority = url.split("://").nth(1).unwrap_or("");
+    let hostport = authority.split('/').next().unwrap_or("");
+    let hostport = hostport.rsplit('@').next().unwrap_or("");
+    let host = if let Some(rest) = hostport.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// A failed HTTP status as an error, keeping the server's reason: DAV
+/// servers (SabreDAV/Nextcloud) put the actual problem — quota,
+/// permission, "file exists" — in an XML body the status alone hides.
+fn status_error(what: &str, resp: reqwest::blocking::Response) -> SyncError {
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let snippet: String = collapsed.chars().take(200).collect();
+    if snippet.is_empty() {
+        SyncError::Http(format!("{what}: HTTP {}", status.as_u16()))
+    } else {
+        SyncError::Http(format!("{what}: HTTP {}: {snippet}", status.as_u16()))
+    }
+}
+
 impl Transport for WebDavTransport {
     fn name(&self) -> &'static str {
         "webdav"
@@ -330,33 +446,39 @@ impl Transport for WebDavTransport {
         let client = self.client()?;
         self.ensure_collection(&client)?;
         let url = format!("{}{}", self.ops_url(), batch_file_name(ops));
+        let body = ops_as_jsonl(ops)?;
         // The group already has this batch — the same skip the folder
-        // transport makes when the file is on disk.
+        // transport makes when the file is on disk, but verified: the
+        // stored length must match ours, so a zero-byte file left by a
+        // crashed PUT (or a truncated one) is rewritten, not trusted.
+        // A HEAD that fails (405 on servers without HEAD, 404 = absent)
+        // falls through to the conditional PUT below.
         let head = self
             .authed(client.head(&url))
             .send()
             .map_err(|e| SyncError::Http(format!("HEAD {url}: {e}")))?;
-        if head.status().is_success() {
+        if head.status().is_success() && head.content_length() == Some(body.len() as u64) {
             return Ok(ops.len());
         }
-        let body = ops_as_jsonl(ops)?;
+        // If-None-Match makes the write create-only: a peer that stored
+        // the batch first (412) is a success, never an overwrite. Two
+        // overlapping batches converging on the same first-HLC name are
+        // safe — the missing ops are recomputed on the next sync.
         let resp = self
             .authed(
                 client
                     .put(&url)
                     .header("Content-Type", "application/x-ndjson")
+                    .header("If-None-Match", "*")
                     .body(body),
             )
             .send()
             .map_err(|e| SyncError::Http(format!("PUT {url}: {e}")))?;
         let status = resp.status();
-        if status.is_success() {
+        if status.is_success() || status.as_u16() == 412 {
             Ok(ops.len())
         } else {
-            Err(SyncError::Http(format!(
-                "PUT {url}: HTTP {}",
-                status.as_u16()
-            )))
+            Err(status_error(&format!("PUT {url}"), resp))
         }
     }
 
@@ -382,20 +504,34 @@ impl Transport for WebDavTransport {
             return Ok(Vec::new());
         }
         if !status.is_success() {
-            return Err(SyncError::Http(format!(
-                "PROPFIND {url}: HTTP {}",
-                status.as_u16()
-            )));
+            return Err(status_error(&format!("PROPFIND {url}"), resp));
         }
         let listing = resp
             .text()
             .map_err(|e| SyncError::Http(format!("PROPFIND {url} body: {e}")))?;
+        let base_origin = origin_of(&self.base_url);
+        let ops_prefix = format!(
+            "{}/ops/",
+            path_of_url(&self.base_url).trim_end_matches('/')
+        );
         let mut ops = Vec::new();
         for href in hrefs_from_propfind(&listing) {
             if !href.ends_with(".jsonl") {
                 continue;
             }
+            // A server-supplied href pointing at another origin must never
+            // be fetched: the request would carry this group's credentials
+            // to a stranger, and the reply would be merged as ops. Batches
+            // outside this group's ops collection are skipped the same way.
+            if (href.starts_with("http://") || href.starts_with("https://"))
+                && origin_of(&href) != base_origin
+            {
+                continue;
+            }
             let file_url = self.resolve_href(&href);
+            if !path_of_url(&file_url).starts_with(&ops_prefix) {
+                continue;
+            }
             let resp = self
                 .authed(client.get(&file_url))
                 .send()
@@ -404,10 +540,7 @@ impl Transport for WebDavTransport {
                 continue; // Raced a peer's cleanup; not ours to mourn.
             }
             if !resp.status().is_success() {
-                return Err(SyncError::Http(format!(
-                    "GET {file_url}: HTTP {}",
-                    resp.status().as_u16()
-                )));
+                return Err(status_error(&format!("GET {file_url}"), resp));
             }
             let text = resp
                 .text()
@@ -432,14 +565,36 @@ fn hrefs_from_propfind(xml: &str) -> Vec<String> {
         let after = &rest[at + "href".len()..];
         let Some(gt) = after.find('>') else { break };
         let value = &after[gt + 1..];
-        let Some(lt) = value.find('<') else { break };
-        let href = value[..lt].trim();
+        // Some servers wrap the href in CDATA; its `<` must not end the
+        // value early.
+        let (raw, next) = if let Some(cdata) = value.strip_prefix("<![CDATA[") {
+            match cdata.find("]]>") {
+                Some(end) => (&cdata[..end], &cdata[end + 3..]),
+                None => break,
+            }
+        } else {
+            match value.find('<') {
+                Some(lt) => (&value[..lt], &value[lt..]),
+                None => break,
+            }
+        };
+        let href = decode_xml_entities(raw.trim());
         if !href.is_empty() {
-            out.push(href.to_owned());
+            out.push(href);
         }
-        rest = &value[lt..];
+        rest = next;
     }
     out
+}
+
+/// Decode the five predefined XML entities. `&amp;` goes last so an
+/// encoded `&amp;lt;` stays literal text instead of becoming `<`.
+fn decode_xml_entities(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 /// Parse one batch file's worth of JSONL ops. `label` names the file in
@@ -483,7 +638,19 @@ fn git(repo: &Path, args: &[&str]) -> Result<String, SyncError> {
 /// the same on every peer that pushes the same batch.
 fn batch_file_name(ops: &[OpLogEntry]) -> String {
     let first = ops.first().map(|op| op.hlc.as_str()).unwrap_or("empty");
-    format!("{}.jsonl", first.replace([':', '/', '\\'], "-"))
+    // Locally minted HLCs are `[0-9a-zA-Z-]` and safe; a peer-supplied HLC
+    // is not ours to trust inside a URL or a file name.
+    let safe: String = first
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("{safe}.jsonl")
 }
 
 /// A batch of ops as JSONL: one op per line.
@@ -640,6 +807,7 @@ mod tests {
         let (parts, body) = req.into_parts();
         let path = parts.uri.path().to_owned();
         let method = parts.method.as_str().to_owned();
+        let if_none_match = parts.headers.contains_key("if-none-match");
         let text = axum::body::to_bytes(body, 1 << 20)
             .await
             .map(|b| String::from_utf8_lossy(&b).into_owned())
@@ -659,8 +827,12 @@ mod tests {
                 }
             }
             "PUT" => {
-                files.insert(path, text);
-                (StatusCode::CREATED, String::new()).into_response()
+                if if_none_match && files.contains_key(&path) {
+                    (StatusCode::PRECONDITION_FAILED, String::new()).into_response()
+                } else {
+                    files.insert(path, text);
+                    (StatusCode::CREATED, String::new()).into_response()
+                }
             }
             "HEAD" => {
                 let status = if files.contains_key(&path) {
@@ -688,6 +860,12 @@ mod tests {
                         xml.push_str(&format!("<D:response><D:href>{key}</D:href></D:response>"));
                     }
                 }
+                // A hostile/buggy server may inject foreign hrefs; the
+                // round-trip test proves the transport skips this one
+                // instead of fetching it with credentials attached.
+                xml.push_str(
+                    "<D:response><D:href>https://attacker.example/ops/x.jsonl</D:href></D:response>",
+                );
                 xml.push_str("</D:multistatus>");
                 (StatusCode::MULTI_STATUS, xml).into_response()
             }
@@ -758,5 +936,15 @@ mod tests {
             .filter(|k| k.ends_with(".jsonl"))
             .count();
         assert_eq!(files, 1);
+    }
+
+    #[test]
+    fn propfind_hrefs_decode_entities_and_cdata() {
+        let xml = "<D:multistatus>\
+                   <D:response><D:href>/group/ops/a&amp;b.jsonl</D:href></D:response>\
+                   <D:response><D:href><![CDATA[/group/ops/c.jsonl]]></D:href></D:response>\
+                   </D:multistatus>";
+        let hrefs = hrefs_from_propfind(xml);
+        assert_eq!(hrefs, vec!["/group/ops/a&b.jsonl", "/group/ops/c.jsonl"]);
     }
 }

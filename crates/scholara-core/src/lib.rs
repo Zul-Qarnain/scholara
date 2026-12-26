@@ -117,7 +117,7 @@ fn map_sync_err(e: SyncError) -> CoreError {
         // A transport that cannot do its work — no git, no access to the
         // shared folder — is an IO-class problem for the caller.
         SyncError::Git(msg) => CoreError::Io(std::io::Error::other(msg)),
-        SyncError::Http(msg) => CoreError::Io(std::io::Error::other(format!("http: {msg}"))),
+        SyncError::Http(msg) => CoreError::Io(std::io::Error::other(msg)),
     }
 }
 
@@ -375,19 +375,23 @@ impl AppEngine {
     /// and the library does the merging, so every transport behaves the
     /// same way.
     pub fn sync_transport(&self, transport: &dyn Transport) -> Result<SyncOutcome, CoreError> {
-        let mut guard = self.db.lock().expect("db mutex poisoned");
-        let mut outcome = SyncOutcome::default();
-
+        // Network IO happens OUTSIDE the db lock: pull first, then apply
+        // and snapshot the missing ops under the lock, then push unlocked.
+        // A slow server must not stall every other writer meanwhile; ops
+        // written locally in between are picked up by the next sync.
         let remote_ops = transport.pull().map_err(map_sync_err)?;
-        let local_ops = scholara_sync::all_ops(&guard).map_err(map_sync_err)?;
-
-        if !remote_ops.is_empty() {
-            let report = scholara_sync::push_ops(&mut guard, &remote_ops).map_err(map_sync_err)?;
-            outcome.applied = report.applied;
-            outcome.skipped = report.skipped;
-        }
-
-        let missing = scholara_sync::transport::ops_missing_from(&remote_ops, &local_ops);
+        let mut outcome = SyncOutcome::default();
+        let missing = {
+            let mut guard = self.db.lock().expect("db mutex poisoned");
+            if !remote_ops.is_empty() {
+                let report =
+                    scholara_sync::push_ops(&mut guard, &remote_ops).map_err(map_sync_err)?;
+                outcome.applied = report.applied;
+                outcome.skipped = report.skipped;
+            }
+            let local_ops = scholara_sync::all_ops(&guard).map_err(map_sync_err)?;
+            scholara_sync::transport::ops_missing_from(&remote_ops, &local_ops)
+        };
         outcome.exported = transport.push(&missing).map_err(map_sync_err)?;
         Ok(outcome)
     }
