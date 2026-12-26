@@ -11,12 +11,41 @@ use std::path::{Path, PathBuf};
 use gpui::prelude::*;
 use gpui::{Context, Entity, Render, Task, Window, div, px};
 use scholara_models::Annotation;
-use scholara_pdf::{PdfBackend, PdfError, PdfTileCache, RenderedPage};
+use scholara_pdf::{PdfBackend, PdfError, PdfTileCache, RenderedPage, TextLine};
 
 use crate::palette;
 
 /// Zoom levels the toolbar offers.
 const ZOOM_STEPS: &[f32] = &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
+
+/// The index of 100% in [`ZOOM_STEPS`] (Ctrl/Cmd+0 lands here).
+const ZOOM_RESET: usize = 2;
+
+/// Colour new highlights are saved with (hex; rendered translucent).
+const HIGHLIGHT_COLOR: &str = "#38bdf8";
+
+/// A zoom command from the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PdfZoom {
+    In,
+    Out,
+    Reset,
+}
+
+/// Map a keystroke to a zoom command: Ctrl (or Cmd, via `platform`)
+/// plus `+`/`=` zooms in, `-`/`_` out, `0` resets to 100%. Plain keys
+/// never zoom — they belong to text fields and the palette.
+pub fn zoom_action(key: &str, control: bool, platform: bool) -> Option<PdfZoom> {
+    if !control && !platform {
+        return None;
+    }
+    match key {
+        "+" | "=" => Some(PdfZoom::In),
+        "-" | "_" => Some(PdfZoom::Out),
+        "0" => Some(PdfZoom::Reset),
+        _ => None,
+    }
+}
 
 /// A PDF open in the centre workspace.
 pub struct PdfPane {
@@ -32,10 +61,14 @@ pub struct PdfPane {
     image_size: (u32, u32),
     /// Extracted text of the current page.
     page_text: String,
+    /// The current page's text lines with their PDF-point bounding
+    /// boxes: the clickable rows the highlights are grounded in.
+    lines: Vec<TextLine>,
     /// The item this document belongs to, for the saved highlights.
     item_id: Option<String>,
-    /// How many highlights are stored for this document.
-    highlights: usize,
+    /// Highlights stored for this document (loaded on open, appended
+    /// on save) — drawn as overlays and listed under the page text.
+    annotations: Vec<Annotation>,
     status: String,
     error: Option<String>,
     /// 32 MB LRU of rendered pages.
@@ -62,8 +95,9 @@ impl PdfPane {
             image_path: None,
             image_size: (0, 0),
             page_text: String::new(),
+            lines: Vec::new(),
             item_id,
-            highlights: 0,
+            annotations: Vec::new(),
             status: "Opening document…".to_string(),
             error: None,
             cache: PdfTileCache::new(),
@@ -99,8 +133,10 @@ impl PdfPane {
                         this.page_count = pages;
                         this.status = format!("{pages} page(s)");
                         this.error = None;
-                        // The document is open: rasterize the first page.
+                        // The document is open: rasterize the first page
+                        // and load the highlights already stored for it.
                         this.render_page(cx);
+                        this.load_annotations(cx);
                         cx.notify();
                     }
                     Err(e) => {
@@ -148,19 +184,30 @@ impl PdfPane {
                         Ok(file) => file,
                         Err(e) => return Err((doc, cache, e)),
                     };
-                    let text = doc.extract_text(page).map(|t| t.text).unwrap_or_default();
-                    Ok((doc, cache, file, size, text))
+                    let (text, lines) = match doc.extract_text(page) {
+                        Ok(extracted) => {
+                            let lines = extracted
+                                .lines()
+                                .into_iter()
+                                .filter(|l| !l.text.trim().is_empty())
+                                .collect();
+                            (extracted.text, lines)
+                        }
+                        Err(_) => (String::new(), Vec::new()),
+                    };
+                    Ok((doc, cache, file, size, text, lines))
                 })
                 .await;
 
             let _ = this.update(cx, |this: &mut PdfPane, cx| {
                 match result {
-                    Ok((doc, cache, file, size, text)) => {
+                    Ok((doc, cache, file, size, text, lines)) => {
                         this.doc = Some(doc);
                         this.cache = cache;
                         this.image_path = Some(file);
                         this.image_size = size;
                         this.page_text = text;
+                        this.lines = lines;
                         this.error = None;
                         this.status = status;
                         cx.notify();
@@ -237,22 +284,77 @@ impl PdfPane {
         ZOOM_STEPS[self.zoom]
     }
 
-    /// Save the first paragraph of the current page as a highlight.
+    /// Back to 100% (Ctrl/Cmd+0).
+    pub fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        if self.zoom == ZOOM_RESET {
+            return;
+        }
+        self.zoom = ZOOM_RESET;
+        self.render_page(cx);
+    }
+
+    /// Load this document's stored highlights from the daemon.
     ///
-    /// The annotation is written through the daemon: the desktop app never
-    /// opens `library.sqlite` for writing.
+    /// Fire-and-forget on failure: an older daemon without the list
+    /// method simply leaves the pane with no overlays, and saving a new
+    /// highlight still works (the overlays then show this session's).
+    fn load_annotations(&mut self, cx: &mut Context<Self>) {
+        let (Some(item_id), socket) = (self.item_id.clone(), socket_path()) else {
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { load_annotations(&socket, &item_id).await })
+                .await;
+            let _ = this.update(cx, |this: &mut PdfPane, cx| {
+                if let Ok(anns) = result {
+                    this.annotations = anns;
+                    cx.notify();
+                }
+            });
+        });
+        self.task = Some(task);
+    }
+
+    /// Highlight the first text line of the current page.
+    ///
+    /// The extracted-text rows are clickable for the same thing on any
+    /// line; this toolbar button keeps the one-click path.
     pub fn save_highlight(&mut self, cx: &mut Context<Self>) {
+        self.save_highlight_line(0, cx);
+    }
+
+    /// Highlight the `idx`-th extracted line of the current page.
+    ///
+    /// The annotation carries that line's own text and its bounding box
+    /// in PDF points, and is drawn back onto the page as an overlay.
+    /// Written through the daemon: the desktop app never opens
+    /// `library.sqlite` for writing.
+    fn save_highlight_line(&mut self, idx: usize, cx: &mut Context<Self>) {
         let Some(item_id) = self.item_id.clone() else {
             self.status = "Open the PDF from a paper to save highlights".to_string();
             cx.notify();
             return;
         };
-        let text = highlight_text(&self.page_text);
+        let Some(line) = self.lines.get(idx) else {
+            self.status = "This page has no text to highlight".to_string();
+            cx.notify();
+            return;
+        };
+        let text: String = line.text.trim().chars().take(280).collect();
         if text.is_empty() {
             self.status = "This page has no text to highlight".to_string();
             cx.notify();
             return;
         }
+        let bbox = serde_json::to_string(&vec![[
+            line.bbox.left,
+            line.bbox.top,
+            line.bbox.right,
+            line.bbox.bottom,
+        ]])
+        .unwrap_or_else(|_| "[]".to_string());
 
         let page = self.page;
         let socket = socket_path();
@@ -262,13 +364,14 @@ impl PdfPane {
             item_id: item_id.clone(),
             chunk_id: None,
             page: Some(page as i32),
-            bbox: "[]".to_string(),
+            bbox,
             text: text.clone(),
             note: String::new(),
-            color: Some("#38bdf8".to_string()),
+            color: Some(HIGHLIGHT_COLOR.to_string()),
             created_at: now,
             updated_at: now,
         };
+        let saved = annotation.clone();
 
         let task = cx.spawn(async move |this, cx| {
             let result = cx
@@ -279,8 +382,11 @@ impl PdfPane {
             let _ = this.update(cx, |this: &mut PdfPane, cx| {
                 match result {
                     Ok(()) => {
-                        this.highlights += 1;
-                        this.status = format!("Highlight saved ({} total)", this.highlights);
+                        this.annotations.push(saved);
+                        this.annotations
+                            .sort_by_key(|a| (a.page.unwrap_or(-1), a.created_at));
+                        this.status =
+                            format!("Highlight saved ({} total)", this.annotations.len());
                     }
                     Err(e) => this.status = format!("Could not save the highlight: {e}"),
                 }
@@ -367,14 +473,19 @@ impl Render for PdfPane {
                 ),
             );
 
+        // Both axes scroll: at high zoom the rasterized page is wider
+        // than the pane. Children align to the start (so nothing is
+        // centred into the unreachable overflow) and centre themselves
+        // with auto margins when they are narrower than the pane.
         let mut body = div()
             .id("pdf-page-scroll")
             .flex_1()
             .overflow_y_scroll()
+            .overflow_x_scroll()
             .p(px(16.))
             .flex()
             .flex_col()
-            .items_center()
+            .items_start()
             .gap(px(10.));
 
         if let Some(error) = &self.error {
@@ -393,21 +504,83 @@ impl Render for PdfPane {
         }
 
         if let Some(image) = &self.image_path {
-            body = body.child(
-                div()
-                    .w(px(self.image_size.0 as f32))
-                    .h(px(self.image_size.1 as f32))
-                    .border_1()
-                    .border_color(palette::border())
-                    .child(gpui::img(image.clone())),
-            );
+            // The frame is exactly the rasterized page; saved highlights
+            // for this page are drawn back onto it at their stored
+            // PDF-point boxes, scaled by the zoom the page was
+            // rasterized at.
+            let scale = self.zoom_factor();
+            let mut framed = div()
+                .relative()
+                .w(px(self.image_size.0 as f32))
+                .h(px(self.image_size.1 as f32))
+                .mx_auto()
+                .flex_shrink_0()
+                .border_1()
+                .border_color(palette::border())
+                .child(gpui::img(image.clone()));
+            for ann in &self.annotations {
+                if ann.page != Some(self.page as i32) {
+                    continue;
+                }
+                let Some((x, y, w, h)) = overlay_rect(&ann.bbox, scale) else {
+                    continue;
+                };
+                let color = highlight_rgba(ann.color.as_deref());
+                framed = framed.child(
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(w))
+                        .h(px(h))
+                        .bg(color)
+                        .border_1()
+                        .border_color(color),
+                );
+            }
+            body = body.child(framed);
         }
 
-        if !self.page_text.is_empty() {
+        if !self.lines.is_empty() {
+            // One clickable row per extracted line: clicking a line saves
+            // it as a highlight grounded in that line's own box.
+            let mut text_box = div()
+                .w_full()
+                .max_w(px(760.))
+                .mx_auto()
+                .p(px(10.))
+                .rounded_md()
+                .bg(palette::code_bg())
+                .border_1()
+                .border_color(palette::border())
+                .text_size(px(11.))
+                .text_color(palette::text_muted())
+                .font_family(mono_family(cx))
+                .flex()
+                .flex_col();
+            for (i, line) in self.lines.iter().enumerate() {
+                let line_entity = entity.clone();
+                text_box = text_box.child(
+                    div()
+                        .id(format!("pdf-line-{i}"))
+                        .w_full()
+                        .px(px(4.))
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(palette::button_hover_bg()))
+                        .child(line.text.clone())
+                        .on_click(move |_, _window, cx| {
+                            line_entity.update(cx, |pane, cx| pane.save_highlight_line(i, cx));
+                        }),
+                );
+            }
+            body = body.child(text_box);
+        } else if !self.page_text.is_empty() {
             body = body.child(
                 div()
                     .w_full()
                     .max_w(px(760.))
+                    .mx_auto()
                     .p(px(10.))
                     .rounded_md()
                     .bg(palette::code_bg())
@@ -418,6 +591,61 @@ impl Render for PdfPane {
                     .font_family(mono_family(cx))
                     .child(self.page_text.clone()),
             );
+        }
+
+        if !self.annotations.is_empty() {
+            let mut list = div()
+                .w_full()
+                .max_w(px(760.))
+                .mx_auto()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(palette::text_faint())
+                        .child(format!("HIGHLIGHTS ({})", self.annotations.len())),
+                );
+            for ann in &self.annotations {
+                let page = ann.page.unwrap_or(0).max(0) as u32;
+                let row_entity = entity.clone();
+                let snippet: String = ann.text.chars().take(90).collect();
+                list = list.child(
+                    div()
+                        .id(format!("highlight-{}", ann.id))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded_sm()
+                        .bg(palette::card_bg())
+                        .cursor_pointer()
+                        .hover(|style| style.bg(palette::button_hover_bg()))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.))
+                                .text_color(palette::text_faint())
+                                .child(format!("p. {}", page + 1)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(palette::text_muted())
+                                .child(snippet),
+                        )
+                        .on_click(move |_, _window, cx| {
+                            row_entity.update(cx, |pane, cx| pane.goto_page(page, cx));
+                        }),
+                );
+            }
+            body = body.child(list);
         }
 
         div()
@@ -491,13 +719,35 @@ fn open_document(path: &Path) -> Result<(Box<dyn PdfBackend>, usize), PdfError> 
     }
 }
 
-/// The first paragraph of the page text, used as the highlight body.
-fn highlight_text(page_text: &str) -> String {
-    let trimmed = page_text.trim();
-    match trimmed.split("\n\n").next() {
-        Some(first) => first.trim().chars().take(280).collect(),
-        None => String::new(),
+/// One stored highlight box (`[[left, top, right, bottom]]` in PDF
+/// points) scaled into display pixels at the page's raster zoom.
+/// `None` for an unparseable or empty box (older rows saved `"[]"`).
+fn overlay_rect(bbox: &str, scale: f32) -> Option<(f32, f32, f32, f32)> {
+    let rects: Vec<[f32; 4]> = serde_json::from_str(bbox).ok()?;
+    let [left, top, right, bottom] = *rects.first()?;
+    if scale <= 0.0 || right <= left || bottom <= top {
+        return None;
     }
+    Some((
+        left * scale,
+        top * scale,
+        (right - left) * scale,
+        (bottom - top) * scale,
+    ))
+}
+
+/// A stored `#rrggbb` highlight colour at ~35% opacity, for drawing the
+/// overlay. Anything unparseable falls back to the default sky.
+fn highlight_rgba(color: Option<&str>) -> gpui::Rgba {
+    let hex = color.unwrap_or(HIGHLIGHT_COLOR).trim_start_matches('#');
+    let byte = |s: &str| u32::from_str_radix(s, 16).ok();
+    if hex.len() == 6 {
+        if let (Some(r), Some(g), Some(b)) = (byte(&hex[0..2]), byte(&hex[2..4]), byte(&hex[4..6]))
+        {
+            return gpui::rgba((r << 24) | (g << 16) | (b << 8) | 0x59);
+        }
+    }
+    gpui::rgba(0x38bd_f859)
 }
 
 /// Write the rendered page to a PNG file the UI can display.
@@ -554,6 +804,27 @@ async fn save_annotation(socket: &Path, annotation: Annotation) -> Result<(), St
     })
 }
 
+/// Load an item's stored annotations from the daemon.
+async fn load_annotations(socket: &Path, item_id: &str) -> Result<Vec<Annotation>, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        let mut client = scholara_ipc::Client::connect(socket)
+            .await
+            .map_err(|e| e.to_string())?;
+        let v = client
+            .request(
+                "library.annotations.list",
+                serde_json::json!({ "id": item_id }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::from_value(v["annotations"].clone()).map_err(|e| e.to_string())
+    })
+}
+
 /// The daemon socket, following the CLI convention.
 ///
 /// The desktop binary uses the same path to find (and to start) the daemon.
@@ -576,4 +847,51 @@ pub(crate) fn now_millis() -> i64 {
 /// A fresh ULID for an annotation.
 fn ulid() -> String {
     ulid::Ulid::new().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PdfZoom, highlight_rgba, overlay_rect, zoom_action};
+
+    #[test]
+    fn zoom_keys_need_a_modifier() {
+        assert_eq!(zoom_action("=", true, false), Some(PdfZoom::In));
+        assert_eq!(zoom_action("+", true, false), Some(PdfZoom::In));
+        assert_eq!(zoom_action("+", false, true), Some(PdfZoom::In));
+        assert_eq!(zoom_action("-", true, false), Some(PdfZoom::Out));
+        assert_eq!(zoom_action("_", false, true), Some(PdfZoom::Out));
+        assert_eq!(zoom_action("0", true, false), Some(PdfZoom::Reset));
+        // Plain keys belong to text fields and the palette.
+        assert_eq!(zoom_action("+", false, false), None);
+        assert_eq!(zoom_action("-", false, false), None);
+        assert_eq!(zoom_action("0", false, false), None);
+        assert_eq!(zoom_action("x", true, false), None);
+    }
+
+    #[test]
+    fn overlay_rect_scales_pdf_points_to_display_pixels() {
+        assert_eq!(
+            overlay_rect("[[10,20,110,60]]", 2.0),
+            Some((20.0, 40.0, 200.0, 80.0))
+        );
+        assert_eq!(
+            overlay_rect("[[10,20,110,60]]", 0.5),
+            Some((5.0, 10.0, 50.0, 20.0))
+        );
+        // Legacy rows saved an empty box; inverted/zero boxes draw nothing.
+        assert_eq!(overlay_rect("[]", 1.0), None);
+        assert_eq!(overlay_rect("not json", 1.0), None);
+        assert_eq!(overlay_rect("[[10,20,10,60]]", 1.0), None);
+        assert_eq!(overlay_rect("[[10,20,110,60]]", 0.0), None);
+    }
+
+    #[test]
+    fn highlight_colour_parses_hex_with_alpha() {
+        // #38bdf8 at ~35% opacity: RRGGBBAA packing.
+        assert_eq!(highlight_rgba(Some("#38bdf8")), gpui::rgba(0x38bd_f859));
+        assert_eq!(highlight_rgba(Some("#ff0000")), gpui::rgba(0xff00_0059));
+        // Unparseable and missing colours fall back to the default sky.
+        assert_eq!(highlight_rgba(Some("banana")), gpui::rgba(0x38bd_f859));
+        assert_eq!(highlight_rgba(None), gpui::rgba(0x38bd_f859));
+    }
 }

@@ -684,6 +684,28 @@ impl ScholaraApp {
         self.duplicate_task = Some(task);
     }
 
+    /// Zoom the open PDF from the keyboard (Ctrl/Cmd + `+`/`-`/`0`).
+    ///
+    /// Guarded twice over: only in the PDF workspace, and never while a
+    /// dialog (palette included) is open — plain keys always pass
+    /// through to text fields untouched (see `pdf::zoom_action`).
+    fn pdf_zoom_key(&mut self, ev: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+        if self.modal.is_some() || self.workspace != Workspace::Pdf {
+            return;
+        }
+        let Some(pane) = &self.pdf else { return };
+        match crate::pdf::zoom_action(
+            &ev.keystroke.key,
+            ev.keystroke.modifiers.control,
+            ev.keystroke.modifiers.platform,
+        ) {
+            Some(crate::pdf::PdfZoom::In) => pane.update(cx, |pane, cx| pane.zoom_by(1, cx)),
+            Some(crate::pdf::PdfZoom::Out) => pane.update(cx, |pane, cx| pane.zoom_by(-1, cx)),
+            Some(crate::pdf::PdfZoom::Reset) => pane.update(cx, |pane, cx| pane.reset_zoom(cx)),
+            None => {}
+        }
+    }
+
     /// Open a PDF in the centre workspace.
     fn open_pdf(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if !path.exists() {
@@ -1222,6 +1244,15 @@ impl Render for ScholaraApp {
             // The key context the `cmd-k` / `ctrl-k` binding is bound in.
             .key_context("Scholara")
             .on_action(cx.listener(Self::open_command_palette))
+            // Ctrl/Cmd + `+`/`-`/`0` zoom the open PDF. Bound on the root
+            // so it works wherever keyboard focus sits; the handler itself
+            // ignores every other workspace and any open dialog.
+            .on_key_down({
+                let entity = entity.clone();
+                move |ev, _window, cx| {
+                    entity.update(cx, |this, cx| this.pdf_zoom_key(ev, cx));
+                }
+            })
     }
 }
 

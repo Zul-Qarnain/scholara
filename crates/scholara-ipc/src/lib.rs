@@ -6,7 +6,7 @@
 //! Frame: `u32` little-endian length + UTF-8 JSON (cap 64 MiB). Methods:
 //! `library.list`, `library.upsert`, `library.get_item`, `library.delete`,
 //! `library.collections.upsert`, `library.collections.delete`,
-//! `library.duplicates`, `library.annotation.upsert`, `library.item_chunks`,
+//! `library.duplicates`, `library.annotation.upsert`, `library.annotations.list`, `library.item_chunks`,
 //! `library.favorite.set`, `library.note.upsert`, `library.attachment.add`,
 //! `library.sync.run`, `library.subscribe` (after the ack, the
 //! server streams `{"jsonrpc":"2.0","method":"event","params":{...}}`
@@ -280,6 +280,7 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         | "library.delete"
         | "library.collections.upsert"
         | "library.annotation.upsert"
+        | "library.annotations.list"
         | "library.item_chunks" => library_frame(req, engine).await,
         "library.favorite.set" => favorite_set_frame(req, engine).await,
         "library.collections.delete" => collection_delete_frame(req, engine).await,
@@ -396,6 +397,15 @@ async fn library_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<
             }
             Ok(match engine.upsert_annotation(&ann) {
                 Ok(()) => ok(&req.id, serde_json::json!({"saved": true})),
+                Err(e) => err(&req.id, -32000, e.to_string()),
+            })
+        }
+        "library.annotations.list" => {
+            let Some(id) = req.params.get("id").and_then(Value::as_str) else {
+                return Ok(bad_params(&req.id, "need id"));
+            };
+            Ok(match engine.item_annotations(id) {
+                Ok(anns) => ok(&req.id, serde_json::json!({ "annotations": anns })),
                 Err(e) => err(&req.id, -32000, e.to_string()),
             })
         }
