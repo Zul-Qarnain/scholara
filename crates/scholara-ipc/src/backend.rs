@@ -65,7 +65,8 @@ pub trait LibraryBackend: Send + Sync + 'static {
         now_millis: i64,
     ) -> BoxFuture<'a, Result<OpLogEntry, BackendError>>;
     /// The stored text chunks of one item, oldest first.
-    fn item_chunks<'a>(&'a self, id: String) -> BoxFuture<'a, Result<Vec<ItemChunk>, BackendError>>;
+    fn item_chunks<'a>(&'a self, id: String)
+    -> BoxFuture<'a, Result<Vec<ItemChunk>, BackendError>>;
     /// Save a highlight/annotation on an item.
     fn upsert_annotation<'a>(
         &'a self,

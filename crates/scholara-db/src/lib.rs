@@ -2477,9 +2477,9 @@ mod tests {
         let item = sample("Chunked paper", None);
         t.db.insert_item(&item).unwrap();
         let c1 = t.db.insert_chunk(&item.id, 0, "first chunk", "[]").unwrap();
-        let c2 = t.db
-            .insert_chunk(&item.id, 1, "second chunk", "[[1,2,3,4]]")
-            .unwrap();
+        let c2 =
+            t.db.insert_chunk(&item.id, 1, "second chunk", "[[1,2,3,4]]")
+                .unwrap();
         // Another item's chunks must not leak in.
         let other = sample("Other paper", None);
         t.db.insert_item(&other).unwrap();

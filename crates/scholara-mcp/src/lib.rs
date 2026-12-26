@@ -238,7 +238,9 @@ impl ScholaraMcp {
             .upsert_annotation(annotation)
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(text(json!({"id": id, "item_id": args.item_id, "saved": true})))
+        Ok(text(
+            json!({"id": id, "item_id": args.item_id, "saved": true}),
+        ))
     }
 }
 
