@@ -799,7 +799,11 @@ fn parse_hex6(hex: &str) -> Option<(u32, u32, u32)> {
         return None;
     }
     let byte = |s: &[u8]| u32::from_str_radix(core::str::from_utf8(s).ok()?, 16).ok();
-    Some((byte(&bytes[0..2])?, byte(&bytes[2..4])?, byte(&bytes[4..6])?))
+    Some((
+        byte(&bytes[0..2])?,
+        byte(&bytes[2..4])?,
+        byte(&bytes[4..6])?,
+    ))
 }
 
 /// Write the rendered page to a PNG file the UI can display.
