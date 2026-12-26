@@ -285,6 +285,18 @@ impl AppEngine {
             .list_item_chunks(item_id)?)
     }
 
+    /// Every annotation stored for one item, oldest first.
+    pub fn item_annotations(
+        &self,
+        item_id: &str,
+    ) -> Result<Vec<scholara_models::Annotation>, CoreError> {
+        Ok(self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .list_annotations(item_id)?)
+    }
+
     /// Save a highlight / annotation.
     ///
     /// Only the daemon calls this: the desktop app proxies it over IPC.
