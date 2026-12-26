@@ -12,7 +12,7 @@
 
 use clap::{Parser, Subcommand};
 use scholara_models::{Collection, Item, ItemFilter, OpLogEntry, deep_link};
-// The transports a group can use: a shared folder, a Git repository.
+// The transports a group can use: a shared folder, a Git repository, a WebDAV server.
 use scholara_sync::Transport;
 use std::path::{Path, PathBuf};
 
@@ -89,10 +89,12 @@ enum Cmd {
         /// The op-log file, the shared folder, or the local clone of the
         /// group's repo.
         path: PathBuf,
-        /// Where the operations travel: `file`, `folder` or `git`.
+        /// Where the operations travel: `file`, `folder`, `git` or `webdav`.
         #[arg(long, default_value = "file")]
         transport: String,
-        /// The group's remote — the git transport needs it.
+        /// The group's remote: the git URL, or the webdav collection URL.
+        /// WebDAV credentials come from SCHOLARA_WEBDAV_USERNAME /
+        /// SCHOLARA_WEBDAV_PASSWORD.
         #[arg(long, default_value = "")]
         remote: String,
         /// The group's branch — the git transport.
@@ -169,6 +171,9 @@ impl Writer {
         remote: &str,
         branch: &str,
     ) -> Result<(u64, u64, u64), String> {
+        // WebDAV credentials ride the environment, never the op log.
+        let dav_user = std::env::var("SCHOLARA_WEBDAV_USERNAME").unwrap_or_default();
+        let dav_pass = std::env::var("SCHOLARA_WEBDAV_PASSWORD").unwrap_or_default();
         match self {
             Writer::Daemon(c) => {
                 let v = c
@@ -179,6 +184,8 @@ impl Writer {
                             "transport": transport,
                             "remote": remote,
                             "branch": branch,
+                            "username": dav_user,
+                            "password": dav_pass,
                         }),
                     )
                     .await
@@ -197,6 +204,18 @@ impl Writer {
                     "git" => e
                         .sync_transport(&scholara_sync::GitTransport::new(path, remote, branch))
                         .map_err(|e| e.to_string())?,
+                    "webdav" => {
+                        let t = scholara_sync::WebDavTransport::new(
+                            remote,
+                            dav_user.as_str(),
+                            dav_pass.as_str(),
+                        );
+                        // The blocking reqwest client cannot run on an
+                        // async worker; block_in_place parks this one
+                        // properly (multi-thread runtime, see main).
+                        tokio::task::block_in_place(|| e.sync_transport(&t))
+                            .map_err(|e| e.to_string())?
+                    }
                     _ => e.sync_ops(path).map_err(|e| e.to_string())?,
                 };
                 Ok((
@@ -476,12 +495,16 @@ async fn main() {
             remote,
             branch,
         } => {
-            if !matches!(transport.as_str(), "file" | "folder" | "git") {
-                eprintln!("unknown transport {transport}: use file, folder or git");
+            if !matches!(transport.as_str(), "file" | "folder" | "git" | "webdav") {
+                eprintln!("unknown transport {transport}: use file, folder, git or webdav");
                 std::process::exit(1);
             }
             if transport == "git" && remote.trim().is_empty() {
                 eprintln!("the git transport needs --remote <url>");
+                std::process::exit(1);
+            }
+            if transport == "webdav" && remote.trim().is_empty() {
+                eprintln!("the webdav transport needs --remote <collection-url>");
                 std::process::exit(1);
             }
             let mut writer = open_writer(&ctx).await;
