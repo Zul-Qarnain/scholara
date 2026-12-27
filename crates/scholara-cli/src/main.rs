@@ -11,7 +11,7 @@
 //! conflict with the daemon's writer.
 
 use clap::{Parser, Subcommand};
-use scholara_models::{Collection, Item, ItemFilter, OpLogEntry, deep_link};
+use scholara_models::{Collection, Creator, Item, ItemFilter, OpLogEntry, deep_link};
 // The transports a group can use: a shared folder, a Git repository, a WebDAV server.
 use scholara_sync::Transport;
 use std::path::{Path, PathBuf};
@@ -61,6 +61,11 @@ enum Cmd {
         kind: Option<String>,
         #[arg(long)]
         year: Option<i32>,
+        /// An author as "Family, Given" (repeatable).
+        #[arg(long = "author")]
+        authors: Vec<String>,
+        #[arg(long)]
+        doi: Option<String>,
     },
     /// Soft-delete an item (tombstone + op_log).
     Delete { id: String },
@@ -389,7 +394,13 @@ async fn main() {
             }
         }
         // Mutations: route through the daemon unless --standalone.
-        Cmd::Add { title, kind, year } => {
+        Cmd::Add {
+            title,
+            kind,
+            year,
+            authors,
+            doi,
+        } => {
             let item_type = match kind.as_deref() {
                 None => scholara_models::ItemType::Preprint,
                 Some(s) => match s.parse() {
@@ -405,6 +416,8 @@ async fn main() {
                 std::process::exit(2);
             });
             item.year = year;
+            item.doi = doi;
+            item.creators = authors.iter().map(|a| parse_author(a)).collect();
             let mut writer = open_writer(&ctx).await;
             match writer.upsert_item(&item).await {
                 Ok(entry) => println!(
@@ -723,6 +736,24 @@ async fn open_writer(ctx: &Ctx) -> Writer {
             eprintln!("{e}");
             std::process::exit(1);
         }
+    }
+}
+
+/// Parse an `--author` value: "Family, Given", or "Given Family"
+/// (last word is the family name). A single word is a family name alone.
+fn parse_author(s: &str) -> Creator {
+    let (family, given) = match s.split_once(',') {
+        Some((f, g)) => (f.trim().to_owned(), g.trim().to_owned()),
+        None => match s.trim().rsplit_once(' ') {
+            Some((g, f)) => (f.to_owned(), g.to_owned()),
+            None => (s.trim().to_owned(), String::new()),
+        },
+    };
+    Creator {
+        id: ulid_id(),
+        given_name: given,
+        family_name: family,
+        role: "author".to_string(),
     }
 }
 

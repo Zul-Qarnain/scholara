@@ -32,15 +32,27 @@ LIB="$WORK/library.sqlite"
 # screenshots show the real panes rather than an empty shell.
 say() { printf '\n==> %s\n' "$*"; }
 
+# Real authors/years/DOIs, so the captures (library cards, inspector
+# citation block) show a believable library instead of placeholders.
 say "Seeding the test library"
 "$ROOT/target/release/scholara" --db "$LIB" --standalone add \
-  "Attention Is All You Need" --kind preprint >/dev/null
+  "Attention Is All You Need" --kind preprint --year 2017 \
+  --doi 10.48550/arXiv.1706.03762 \
+  --author "Vaswani, Ashish" --author "Shazeer, Noam" \
+  --author "Parmar, Niki" --author "Uszkoreit, Jakob" >/dev/null
 "$ROOT/target/release/scholara" --db "$LIB" --standalone add \
-  "Attention Is All You Need" --kind preprint >/dev/null
+  "Attention Is All You Need" --kind preprint --year 2017 \
+  --doi 10.48550/arXiv.1706.03762 \
+  --author "Vaswani, Ashish" --author "Shazeer, Noam" \
+  --author "Parmar, Niki" --author "Uszkoreit, Jakob" >/dev/null
 "$ROOT/target/release/scholara" --db "$LIB" --standalone add \
-  "Deep Residual Learning for Image Recognition" --kind preprint >/dev/null
+  "Deep Residual Learning for Image Recognition" --kind preprint --year 2016 \
+  --doi 10.1109/CVPR.2016.90 \
+  --author "He, Kaiming" --author "Zhang, Xiangyu" \
+  --author "Ren, Shaoqing" --author "Sun, Jian" >/dev/null
 "$ROOT/target/release/scholara" --db "$LIB" --standalone add \
-  "The Structure of Scientific Revolutions" --kind book >/dev/null
+  "The Structure of Scientific Revolutions" --kind book --year 1962 \
+  --author "Kuhn, Thomas S." >/dev/null
 "$ROOT/target/release/scholara" --db "$LIB" --standalone collection \
   "Machine Learning" >/dev/null
 
