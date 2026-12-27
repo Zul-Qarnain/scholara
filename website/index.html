@@ -129,6 +129,40 @@
   .foot-in nav{margin-left:auto;display:flex;gap:18px}
   footer a{color:var(--muted)}
 
+  /* three.js hero backdrop + live tour */
+  .hero{position:relative;overflow:hidden;
+       background:radial-gradient(640px 320px at 85% 8%,rgba(56,189,248,.10),transparent 62%)}
+  #bg3d{position:absolute;inset:0;width:100%;height:100%;display:block}
+  .hero>*{position:relative}
+  .tour{display:grid;grid-template-columns:7fr 5fr;gap:36px;align-items:center;margin-top:26px}
+  .tour-stage{position:relative;aspect-ratio:16/10;border:1px solid var(--border);
+       border-radius:12px;overflow:hidden;background:var(--panel)}
+  .tour-slide{position:absolute;inset:0;opacity:0;transition:opacity .6s ease;pointer-events:none}
+  .tour-slide.active{opacity:1}
+  .tour-slide img{width:100%;height:100%;object-fit:cover;display:block}
+  .tour-steps{display:flex;flex-direction:column}
+  .tour-step{position:relative;overflow:hidden;display:flex;gap:14px;align-items:flex-start;
+       width:100%;text-align:left;background:none;border:0;border-left:2px solid var(--border);
+       color:var(--muted);padding:15px 16px;cursor:pointer;font:inherit}
+  .tour-step:hover{background:var(--panel)}
+  .tour-step.active{border-left-color:var(--accent);background:var(--panel);color:var(--text)}
+  .t-time{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;
+       color:var(--faint);padding-top:3px;flex:none}
+  .tour-step.active .t-time{color:var(--accent)}
+  .t-body strong{display:block;font-size:15.5px;margin-bottom:2px}
+  .t-body>span{color:var(--muted);font-size:13.5px}
+  .t-bar{position:absolute;left:0;bottom:0;width:100%;height:2px}
+  .t-bar span{display:block;height:100%;width:0;background:var(--accent)}
+  .tour-step.active .t-bar span{animation:tourbar 4s linear forwards}
+  .tour.paused .t-bar span{animation-play-state:paused}
+  @keyframes tourbar{from{width:0}to{width:100%}}
+  @media (prefers-reduced-motion:reduce){
+    .tour-step.active .t-bar span{animation:none}
+    .tour-slide{transition:none}
+  }
+  @media (max-width:900px){
+    .tour{grid-template-columns:1fr;gap:18px}
+  }
   @media (max-width:900px){
     .chapter{grid-template-columns:1fr;gap:22px;padding:38px 0}
     .chapter.flip .chapter-media{order:0}
@@ -178,6 +212,7 @@
 <main>
   <div class="wrap">
     <div class="hero">
+      <canvas id="bg3d" aria-hidden="true"></canvas>
       <h1>Your research library,<br>entirely on your machine.</h1>
       <p class="lead">Scholara is a fast, local-first reference manager written in Rust — a
         native desktop app with a built-in PDF reader, BibLaTeX citations and group sync.
@@ -210,6 +245,41 @@
         <figcaption>The library window on Linux — sidebar, paper list, inspector.</figcaption>
       </figure>
     </div>
+
+    <section class="block" id="tour">
+      <h2>See it work</h2>
+      <p class="sub">The everyday loop, in four beats — switch steps yourself, or let the tour play.</p>
+      <div class="tour" id="tour">
+        <div class="tour-stage">
+          <div class="tour-slide active"><img src="assets/shot-palette.png" alt="Command palette over the library"></div>
+          <div class="tour-slide"><img src="assets/shot-inspector.png" alt="Inspector with abstract, BibLaTeX citation and notes"></div>
+          <div class="tour-slide"><img src="assets/shot-import.png" alt="Zotero import dialog"></div>
+          <div class="tour-slide"><img src="assets/shot-parchment.png" alt="Scholara in the warm Parchment theme"></div>
+        </div>
+        <div class="tour-steps" role="tablist" aria-label="Workflow tour">
+          <button class="tour-step active" type="button" role="tab" aria-selected="true">
+            <span class="t-time">0:00</span>
+            <span class="t-body"><strong>Find anything</strong><span>Ctrl/Cmd-K: papers by title, author or tag — and every command.</span></span>
+            <span class="t-bar"><span></span></span>
+          </button>
+          <button class="tour-step" type="button" role="tab" aria-selected="false">
+            <span class="t-time">0:04</span>
+            <span class="t-body"><strong>Cite without copying by hand</strong><span>Stable BibLaTeX keys, DOI included, one click from the inspector.</span></span>
+            <span class="t-bar"><span></span></span>
+          </button>
+          <button class="tour-step" type="button" role="tab" aria-selected="false">
+            <span class="t-time">0:08</span>
+            <span class="t-body"><strong>Migrate from Zotero</strong><span>Point at zotero.sqlite + storage; the daemon brings papers, tags and PDFs across.</span></span>
+            <span class="t-bar"><span></span></span>
+          </button>
+          <button class="tour-step" type="button" role="tab" aria-selected="false">
+            <span class="t-time">0:12</span>
+            <span class="t-body"><strong>Make it yours</strong><span>Midnight, Parchment or Ink — remembered per device, never synced into your library.</span></span>
+            <span class="t-bar"><span></span></span>
+          </button>
+        </div>
+      </div>
+    </section>
 
     <div id="organise">
       <section class="chapter">
@@ -687,6 +757,145 @@ chmod +x Scholara-*.AppImage && ./Scholara-*.AppImage</pre>
     })
     .catch(function () { /* keep the baked-in alpha.2 links */ });
 })();
+</script>
+<script>
+(function () {
+  var tour = document.getElementById("tour");
+  if (!tour) return;
+  var steps = Array.prototype.slice.call(tour.querySelectorAll(".tour-step"));
+  var slides = Array.prototype.slice.call(tour.querySelectorAll(".tour-slide"));
+  var reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var idx = 0, timer = null, paused = false;
+
+  function restartBar(i) {
+    var bar = steps[i].querySelector(".t-bar span");
+    if (!bar) return;
+    bar.style.animation = "none";
+    void bar.offsetWidth;
+    bar.style.animation = "";
+  }
+  function show(i) {
+    idx = (i + steps.length) % steps.length;
+    steps.forEach(function (s, j) {
+      s.classList.toggle("active", j === idx);
+      s.setAttribute("aria-selected", j === idx ? "true" : "false");
+    });
+    slides.forEach(function (s, j) { s.classList.toggle("active", j === idx); });
+    restartBar(idx);
+    schedule();
+  }
+  function schedule() {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (reduced || paused) return;
+    timer = setTimeout(function () { show(idx + 1); }, 4000);
+  }
+  steps.forEach(function (btn, i) {
+    btn.addEventListener("click", function () {
+      paused = true;
+      tour.classList.add("paused");
+      show(i);
+    });
+  });
+  tour.addEventListener("pointerenter", function () {
+    paused = true; tour.classList.add("paused"); schedule();
+  });
+  tour.addEventListener("pointerleave", function () {
+    paused = false; tour.classList.remove("paused"); schedule();
+  });
+  tour.addEventListener("focusin", function () {
+    paused = true; tour.classList.add("paused"); schedule();
+  });
+  tour.addEventListener("focusout", function () {
+    paused = false; tour.classList.remove("paused"); schedule();
+  });
+  restartBar(0);
+  schedule();
+})();
+</script>
+<script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}
+</script>
+<script type="module">
+import * as THREE from "three";
+
+// Floating paper cards behind the hero: the library, as objects.
+// Static one-frame render under prefers-reduced-motion; pauses when
+// the hero is off-screen or the tab is hidden; removed entirely if
+// WebGL is unavailable (the CSS gradient underneath still looks fine).
+try {
+  const canvas = document.getElementById("bg3d");
+  const hero = canvas.parentElement;
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setClearColor(0x000000, 0);
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(55, 1, 0.1, 100);
+  camera.position.set(0, 0, 14);
+  // Flat materials + sky edges: predictable in every browser, no
+  // lighting rig to tune blind. Cards read as dark glass tiles.
+  const group = new THREE.Group();
+  const palette = [0x22344e, 0x2a3f5c, 0x1b3a52, 0xf2e4d4, 0x1a2637];
+  const geo = new THREE.BoxGeometry(1.7, 2.3, 0.06);
+  const edges = new THREE.EdgesGeometry(geo);
+  const mats = palette.map((c) => new THREE.MeshBasicMaterial({ color: c }));
+  const edgeMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.45 });
+  const cards = [];
+  let seed = 42;
+  const rand = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+  for (let i = 0; i < 26; i++) {
+    const m = new THREE.Mesh(geo, mats[Math.floor(rand() * mats.length)]);
+    const accent = rand() > 0.8;
+    if (accent) m.material = mats[2];
+    m.position.set(-10.5 + rand() * 21, -4.5 + rand() * 9, -3.5 + rand() * 5.5);
+    m.rotation.set(rand() * 0.7 - 0.35, rand() * 0.9 - 0.45, rand() * 0.5 - 0.25);
+    if (rand() > 0.55) m.add(new THREE.LineSegments(edges, edgeMat));
+    m.userData = { y: m.position.y, phase: rand() * Math.PI * 2, speed: 0.4 + rand() * 0.7 };
+    group.add(m);
+    cards.push(m);
+  }
+  scene.add(group);
+
+  function resize() {
+    const w = hero.clientWidth, h = hero.clientHeight;
+    if (!w || !h) return;
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+  }
+  resize();
+  window.addEventListener("resize", resize);
+
+  let tx = 0, ty = 0;
+  hero.addEventListener("pointermove", (e) => {
+    const r = hero.getBoundingClientRect();
+    tx = ((e.clientX - r.left) / r.width - 0.5) * 0.22;
+    ty = ((e.clientY - r.top) / r.height - 0.5) * 0.14;
+  });
+
+  let running = true;
+  new IntersectionObserver((es) => { running = es[0].isIntersecting && !document.hidden; }, { threshold: 0 }).observe(hero);
+
+  function frame(t) {
+    const s = t * 0.001;
+    group.rotation.y += (tx - group.rotation.y) * 0.04;
+    group.rotation.x += (ty - group.rotation.x) * 0.04;
+    for (const c of cards) {
+      c.position.y = c.userData.y + Math.sin(s * c.userData.speed + c.userData.phase) * 0.22;
+      c.rotation.z += 0.0006;
+    }
+    renderer.render(scene, camera);
+  }
+  if (reduced) {
+    frame(1200);
+  } else {
+    const loop = (t) => { if (running) frame(t); requestAnimationFrame(loop); };
+    requestAnimationFrame(loop);
+  }
+} catch (e) {
+  const c = document.getElementById("bg3d");
+  if (c) c.remove();
+}
 </script>
 </body>
 </html>
