@@ -469,7 +469,8 @@ tar xzf scholara-*.tar.gz
     p = String(p).toLowerCase();
     if (p.indexOf("win") !== -1) return "windows";
     if (p.indexOf("mac") !== -1) return "macos";
-    if (p.indexOf("linux") !== -1 || p.indexOf("android") !== -1) return "linux";
+    if (p.indexOf("android") !== -1) return null;
+    if (p.indexOf("linux") !== -1) return "linux";
     return null;
   }
 
