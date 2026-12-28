@@ -758,28 +758,34 @@ impl ScholaraApp {
                         }
                     }
                     Ok(Some(info)) => {
-                        if !crate::updater::is_newer(&info.tag, env!("CARGO_PKG_VERSION")) {
+                        let newer =
+                            crate::updater::is_newer(&info.tag, env!("CARGO_PKG_VERSION"));
+                        if manual && newer {
+                            // Asking explicitly overrides an old dismissal.
+                            this.save_update_prefs(|u| u.dismissed_version.clear(), cx);
+                        }
+                        if !newer {
                             if manual {
                                 this.status_message = format!(
                                     "You're on the latest stable release (v{})",
                                     env!("CARGO_PKG_VERSION")
                                 );
                             }
-                            return;
-                        }
-                        if manual {
-                            // Asking explicitly overrides an old dismissal.
-                            this.save_update_prefs(|u| u.dismissed_version.clear(), cx);
-                        } else if info.tag == settings::load().updates.dismissed_version {
-                            return;
-                        }
-                        if settings::load().updates.auto_install
+                        } else if !manual
+                            && info.tag == settings::load().updates.dismissed_version
+                        {
+                            // Dismissed before: stay quiet until a different
+                            // version appears.
+                        } else if settings::load().updates.auto_install
                             && crate::updater::current_appimage().is_some()
                         {
+                            // install_update notifies itself; nothing more
+                            // to announce from here.
                             this.install_update(info, cx);
                             return;
+                        } else {
+                            this.update_state = UpdateState::Available(info);
                         }
-                        this.update_state = UpdateState::Available(info);
                     }
                 }
                 cx.notify();
