@@ -8,70 +8,45 @@
 </p>
 
 <p align="center">
-  <strong>Ultra-lightweight, local-first, open-source reference manager in Rust.</strong><br />
-  A clean-room Apache-2.0 alternative to Zotero — a native GPU desktop app, a headless
-  single-writer daemon, and an MCP server for AI clients.
+  <strong>A local-first, open-source reference manager written in Rust.</strong><br />
+  Native desktop app, PDF reader, BibLaTeX export, group sync and an MCP server.
+</p>
+
+<p align="center">
+  <a href="https://github.com/Zul-Qarnain/scholara/releases"><b>Download</b></a> ·
+  <a href="#installation">Install</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#contributing">Contributing</a>
 </p>
 
 <p align="center">
   <a href="https://github.com/Zul-Qarnain/scholara/actions/workflows/ci.yml"><img src="https://github.com/Zul-Qarnain/scholara/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/version-0.1.0--alpha.1-orange.svg" alt="0.1.0-alpha.1" />
-  <img src="https://img.shields.io/badge/desktop-linux_(AppImage)-lightgrey.svg" alt="desktop platforms" />
-  <a href="https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.1"><img src="https://img.shields.io/badge/download-AppImage-blue.svg" alt="Download" /></a>
+  <img src="https://img.shields.io/badge/version-0.1.0--alpha.2-orange.svg" alt="0.1.0-alpha.2" />
 </p>
 
-> **Alpha status (v0.1.0-alpha.1).** The native desktop app is real: a GPUI
-> window over a live SQLite library, with a native PDFium reader, a command
-> palette, favorites, notes, attachments, three themes and a Zotero import. The
-> headless core — database, sync, CLI, daemon, IPC, ingest and MCP server — is
-> covered by **102 tests**, plus 10 more for the desktop crate's theme, logo
-> and settings helpers. The browser connector and two MCP tools are still
-> stubs. See [Limitations](#limitations--roadmap) before adopting.
+![Scholara desktop app](docs/screenshots/scholara-desktop.png)
 
----
+> **Alpha software.** Back up your library before importing into it. See [Limitations](#limitations--roadmap).
 
 ## Features
 
-| Area | Status | Notes |
+- **Library:** collections, tags, favorites, notes, attachments and duplicate detection
+- **Search:** title, authors, DOI, abstract and tags; local similarity ranking with `search --semantic`
+- **Reading:** built-in PDFium reader with zoom, page jump and highlights
+- **Citing:** BibLaTeX export with stable keys; CrossRef, arXiv and OpenAlex metadata
+- **Migration:** Zotero import (items, creators, tags, PDFs)
+- **Group sync:** shared file, folder, Git repository or WebDAV
+- **Automation:** CLI, single-writer daemon, MCP server (8 tools) and a browser extension
+
+| Platform | Desktop app | CLI, daemon, MCP |
 |---|---|---|
-| **Desktop app (GPUI)** | ✅ Working | Native 3-pane window: library sidebar, paper list, inspector (Linux AppImage today) |
-| **Brand mark** | ✅ Working | The real Scholara mark, drawn by GPUI and re-coloured per theme |
-| **Themes** | ✅ Working | Midnight / Parchment / Ink, picked in Settings and remembered on the device |
-| **PDF reader** | ✅ Working | PDFium tiles, 32 MB LRU cache, zoom, page jump, highlight |
-| **Command palette** | ✅ Working | `Cmd+K` / `Ctrl+K` — papers and commands, live filtering |
-| **Library database** | ✅ Working | SQLite + WAL + FTS5, keyset pagination, 8 MB cache cap, mmap |
-| **Tests** | ✅ Working | 105 headless tests on three operating systems, plus 12 for the desktop crate |
-| **Search** | ✅ Working | Title, DOI, abstract, authors and tags in one query |
-| **Collections** | ✅ Working | Create, rename and delete from the sidebar; the papers stay put |
-| **Duplicate detection** | ✅ Working | Groups records by DOI, then by title, the way Zotero does |
-| **Single-writer daemon** | ✅ Working | `scholara-d`, Unix-socket JSON-RPC; the app auto-spawns it |
-| **HLC op-log + LWW sync** | ✅ Working | Deterministic convergence, tombstones, batch replay |
-| **Group libraries** | ✅ Working | The op log over a peer file, a shared folder, a Git repository or a WebDAV server |
-| **Favorites / Notes / Attachments** | ✅ Working | Persisted through the daemon, not the UI process |
-| **CLI** | ✅ Working | `scholara` + `scholara-d`, with search and sync |
-| **MCP server** | ✅ Working | All 8 tools live over stdio |
-| **Metadata resolvers** | ✅ Working | CrossRef, arXiv, OpenAlex (mock-tested) |
-| **BibLaTeX export** | ✅ Working | Stable cite keys |
-| **Zotero import** | ✅ Working | From the desktop app's **Import** button: items, creators, tags and PDFs |
-| **Similarity search** | ✅ Working | `scholara search --semantic`: local, deterministic embeddings, cosine ranking — no model download |
-| **Browser connector** | ✅ Working | MV3 extension (`crates/scholara-connector/extension`) — one-click save to the local connector |
+| Linux x86-64 | AppImage | Yes |
+| Windows x86-64 | Not yet | Yes |
+| macOS (Apple Silicon) | Not yet | Yes |
 
-MCP tools: `search_library` ✅, `get_item` ✅, `add_paper` ✅,
-`get_citation_graph` ✅ (in-process graph only), `export_bibliography` ✅,
-`compare_papers` ✅ (compares two papers by DOI, title, year, creators and
-tags, and says whether they are the same paper), `get_paper_chunks` ✅
-(the stored RAG chunks of a paper, oldest first), `create_annotation` ✅
-(highlights saved through the daemon).
-
-**What is not usable yet**, in one place: no RSS
-feeds, saved searches or plugins, and no sync transports beyond the file,
-the shared folder, the Git repository and the WebDAV server (S3/R2 object
-transports are still to come). A group shares one operation log
-rather than a separate library per group. The similarity search is a
-bootstrap: the embeddings are deterministic feature hashes, so exact words
-match well but a paraphrase with no shared words is still missed — a neural
-encoder is the next step.
+MCP tools: `search_library`, `get_item`, `add_paper`, `get_citation_graph` (in-process graph only), `export_bibliography`, `compare_papers`, `get_paper_chunks`, `create_annotation`.
 
 ---
 
@@ -121,7 +96,7 @@ searches the papers and the commands in one place.
 ┌─────────────┐   MCP/stdio        │  LibraryDb (WAL + FTS5 +     │
 │ AI clients  │─────────────────▶│   HLC op_log, LWW sync)      │
 └─────────────┘                    └──────────────────────────────┘
-        │ Browser connector (🚧)         │ GPUI desktop — reads read-only,
+        │ Browser connector              │ GPUI desktop — reads read-only,
         └────────────────────────────────┘ sends every mutation over IPC
 ```
 
@@ -136,7 +111,7 @@ over `scholara-ipc::Client`. When no daemon is listening on the socket, the
 desktop app starts one itself, so a fresh install works with no setup.
 
 Crate layout (`crates/`): `models`, `db`, `sync`, `core`, `ipc`, `cli`,
-`mcp`, `ingest`, `bib`, `pdf`, `ai` (🚧), `connector` (🚧), `ui`.
+`mcp`, `ingest`, `bib`, `pdf`, `ai`, `connector`, `ui`.
 Full rules in [`AGENTS.md`](AGENTS.md), specs in [`docs/specs/`](docs/specs/).
 
 ---
@@ -145,12 +120,12 @@ Full rules in [`AGENTS.md`](AGENTS.md), specs in [`docs/specs/`](docs/specs/).
 
 ### Linux — AppImage (recommended)
 
-Grab [`Scholara-0.1.0-alpha.1-x86_64.AppImage`](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.1)
+Grab [`Scholara-0.1.0-alpha.2-x86_64.AppImage`](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.2)
 from the [releases page](https://github.com/Zul-Qarnain/scholara/releases):
 
 ```bash
-chmod +x Scholara-0.1.0-alpha.1-x86_64.AppImage
-./Scholara-0.1.0-alpha.1-x86_64.AppImage
+chmod +x Scholara-0.1.0-alpha.2-x86_64.AppImage
+./Scholara-0.1.0-alpha.2-x86_64.AppImage
 ```
 
 It runs on any modern x86-64 Linux — Arch, Ubuntu, Fedora, Debian, openSUSE —
@@ -171,13 +146,13 @@ screenshots and packages the AppImage as an artifact.
 To install it into your menu:
 
 ```bash
-sudo mv Scholara-0.1.0-alpha.1-x86_64.AppImage /opt/scholara.AppImage
+sudo mv Scholara-0.1.0-alpha.2-x86_64.AppImage /opt/scholara.AppImage
 sudo ln -s /opt/scholara.AppImage /usr/local/bin/scholara
 
 # The desktop entry lives inside the image; copy it out to register it.
 mkdir -p ~/.local/share/applications ~/.local/share/icons/hicolor/512x512/apps
 cp /opt/scholara.AppDir/scholara.desktop ~/.local/share/applications/ 2>/dev/null || \
-  (cd /tmp && ./Scholara-0.1.0-alpha.1-x86_64.AppImage --appimage-extract >/dev/null && \
+  (cd /tmp && ./Scholara-0.1.0-alpha.2-x86_64.AppImage --appimage-extract >/dev/null && \
    cp /tmp/squashfs-root/scholara.desktop ~/.local/share/applications/ && \
    cp /tmp/squashfs-root/scholara.png ~/.local/share/icons/hicolor/512x512/apps/scholara.png)
 ```
@@ -425,7 +400,7 @@ This is an **alpha**, not production software:
 - No RSS feeds, saved searches or plugin support yet — the
   parts of Zotero that are not a local-first library.
 
-Roadmap order: embeddings pipeline → browser connector → S3/R2 transports →
+Roadmap order: neural embeddings → S3/R2 transports →
 plugin support. GitHub Releases publishing is done: a tagged build attaches
 the AppImage to the release automatically. Tracked in
 [`CHANGELOG.md`](CHANGELOG.md) and the specs.
