@@ -986,6 +986,7 @@ impl ScholaraApp {
         let (text, primary): (String, gpui::AnyElement) = match &self.update_state {
             UpdateState::Available(info) => {
                 let info = info.clone();
+                let tag = info.tag.clone();
                 let is_appimage = crate::updater::current_appimage().is_some();
                 let primary = self.action_button(
                     "btn-update-install",
@@ -1007,7 +1008,7 @@ impl ScholaraApp {
                         }
                     },
                 );
-                (format!("Scholara {} is available", info.tag), primary.into_any_element())
+                (format!("Scholara {tag} is available"), primary.into_any_element())
             }
             UpdateState::Installed(tag) => {
                 let primary = self.action_button(
