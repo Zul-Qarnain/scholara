@@ -34,6 +34,8 @@ pub struct ReleaseInfo {
     pub asset_name: String,
     pub asset_url: String,
     pub asset_size: u64,
+    /// `sha256:<hex>` digest from the API, empty when GitHub gives none.
+    pub asset_digest: String,
 }
 
 /// What the shell is currently doing about updates.
@@ -123,6 +125,21 @@ pub struct AssetInfo {
     pub name: String,
     pub url: String,
     pub size: u64,
+    pub digest: String,
+}
+
+/// Is this asset name an AppImage? (Case-insensitive: the worst
+/// outcome of a wrong guess here is replacing the running binary
+/// with a tarball, so the check is strict everywhere it matters.)
+pub fn is_appimage_name(name: &str) -> bool {
+    name.to_lowercase().ends_with(".appimage")
+}
+
+/// Tag equality ignoring a leading `v` (dismissal memory must not be
+/// defeated by a tag-format drift between releases).
+pub fn same_version(a: &str, b: &str) -> bool {
+    let strip = |s: &str| s.trim().strip_prefix('v').unwrap_or_else(|| s.trim());
+    strip(a) == strip(b)
 }
 
 /// Pick the asset to offer on this platform.
@@ -132,7 +149,7 @@ pub struct AssetInfo {
 /// the host OS. `os` is a `std::env::consts::OS`-style name.
 pub fn pick_asset<'a>(assets: &'a [AssetInfo], appimage: bool, os: &str) -> Option<&'a AssetInfo> {
     if appimage {
-        if let Some(a) = assets.iter().find(|a| a.name.ends_with(".AppImage")) {
+        if let Some(a) = assets.iter().find(|a| is_appimage_name(&a.name)) {
             return Some(a);
         }
     }
@@ -141,10 +158,11 @@ pub fn pick_asset<'a>(assets: &'a [AssetInfo], appimage: bool, os: &str) -> Opti
         "macos" => "macos",
         _ => "linux",
     };
+    // No fallthrough to an arbitrary first asset: offering a wrong-arch
+    // or wrong-kind file is worse than offering nothing.
     assets
         .iter()
         .find(|a| a.name.to_lowercase().contains(needle))
-        .or_else(|| assets.first())
 }
 
 /// The running AppImage's path, when running as one.
@@ -160,6 +178,8 @@ pub fn current_appimage() -> Option<PathBuf> {
 pub async fn fetch_latest_stable() -> Result<Option<ReleaseInfo>, String> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("Scholara/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
@@ -173,7 +193,15 @@ pub async fn fetch_latest_stable() -> Result<Option<ReleaseInfo>, String> {
         return Ok(None);
     }
     if !resp.status().is_success() {
-        return Err(format!("update check failed: HTTP {}", resp.status()));
+        let status = resp.status();
+        let hint = if status == reqwest::StatusCode::FORBIDDEN
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        {
+            " (GitHub rate limit — try again later)"
+        } else {
+            ""
+        };
+        return Err(format!("update check failed: HTTP {status}{hint}"));
     }
     let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
     let tag = v["tag_name"].as_str().unwrap_or_default().to_owned();
@@ -189,6 +217,7 @@ pub async fn fetch_latest_stable() -> Result<Option<ReleaseInfo>, String> {
                     name: a["name"].as_str().unwrap_or_default().to_owned(),
                     url: a["browser_download_url"].as_str().unwrap_or_default().to_owned(),
                     size: a["size"].as_u64().unwrap_or(0),
+                    digest: a["digest"].as_str().unwrap_or_default().to_owned(),
                 })
                 .collect()
         })
@@ -200,52 +229,117 @@ pub async fn fetch_latest_stable() -> Result<Option<ReleaseInfo>, String> {
         asset_name: picked.map(|a| a.name.clone()).unwrap_or_default(),
         asset_url: picked.map(|a| a.url.clone()).unwrap_or_default(),
         asset_size: picked.map(|a| a.size).unwrap_or(0),
+        asset_digest: picked.map(|a| a.digest.clone()).unwrap_or_default(),
     }))
 }
 
-/// Download an asset's bytes.
-pub async fn download_asset(url: &str) -> Result<Vec<u8>, String> {
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("Scholara/", env!("CARGO_PKG_VERSION")))
+/// Run the async fetch on a small current-thread runtime (GPUI's
+/// background executor is not a Tokio runtime, and reqwest needs one
+/// — the same pattern `save_annotation` in pdf.rs uses).
+pub fn fetch_latest_stable_blocking() -> Result<Option<ReleaseInfo>, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("download failed: HTTP {}", resp.status()));
-    }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    Ok(bytes.to_vec())
+    runtime.block_on(fetch_latest_stable())
 }
 
-/// Replace the running AppImage with `bytes` (already downloaded).
+/// Download an asset, verify it, and replace the running AppImage.
 ///
-/// The new image lands next to the old one first and is renamed over
-/// it, so a crash mid-write leaves the working AppImage untouched.
+/// Streaming to a sibling `.download-<pid>` file (never whole in RAM),
+/// verified against the API's size and `sha256:` digest when present,
+/// fsynced, then renamed over the AppImage — a crash or mismatch at
+/// any point leaves the working binary untouched and no temp behind.
 /// Returns the AppImage path to relaunch.
-pub fn install_appimage(bytes: &[u8]) -> Result<PathBuf, String> {
-    let appimage = current_appimage().ok_or_else(|| "not running as an AppImage".to_string())?;
-    let mut tmp = appimage.clone().into_os_string();
-    tmp.push(".download");
-    let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, bytes).map_err(|e| format!("could not write the download: {e}"))?;
+pub fn download_and_install_blocking(
+    url: &str,
+    expected_size: u64,
+    expected_digest: &str,
+) -> Result<PathBuf, String> {
+    use sha2::Digest;
+    use tokio::io::AsyncWriteExt;
+
+    let appimage =
+        current_appimage().ok_or_else(|| "not running as an AppImage".to_string())?;
+    let mut tmp_os = appimage.clone().into_os_string();
+    tmp_os.push(format!(".download-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
+    let result = (|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        runtime.block_on(async {
+            let client = reqwest::Client::builder()
+                .user_agent(concat!("Scholara/", env!("CARGO_PKG_VERSION")))
+                .timeout(std::time::Duration::from_secs(600))
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .build()
+                .map_err(|e| e.to_string())?;
+            let mut resp = client.get(url).send().await.map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("download failed: HTTP {}", resp.status()));
+            }
+            let mut file = tokio::fs::File::create(&tmp)
+                .await
+                .map_err(|e| format!("could not create the download file: {e}"))?;
+            let mut hasher = sha2::Sha256::new();
+            let mut total: u64 = 0;
+            while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+                hasher.update(&chunk);
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|e| format!("could not write the download: {e}"))?;
+                total += chunk.len() as u64;
+            }
+            file.sync_all()
+                .await
+                .map_err(|e| format!("could not flush the download: {e}"))?;
+            if expected_size > 0 && total != expected_size {
+                return Err(format!(
+                    "download incomplete: got {total} bytes, expected {expected_size}"
+                ));
+            }
+            if let Some(want) = expected_digest.strip_prefix("sha256:") {
+                let got: String = hasher
+                    .finalize()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                if !got.eq_ignore_ascii_case(want.trim()) {
+                    return Err("download digest mismatch — refusing to install".to_string());
+                }
+            }
+            Ok(())
+        })
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
     }
-    std::fs::rename(&tmp, &appimage)
-        .map_err(|e| format!("could not replace the AppImage: {e}"))?;
+    std::fs::rename(&tmp, &appimage).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("could not replace the AppImage: {e}")
+    })?;
     Ok(appimage)
 }
 
-/// Relaunch the (just replaced) AppImage and let the caller quit.
+/// Relaunch the (just replaced) AppImage with our own arguments, in
+/// its own process group so quitting this instance cannot kill it.
 pub fn restart_appimage(path: &std::path::Path) -> Result<(), String> {
-    std::process::Command::new(path)
-        .spawn()
+    let mut cmd = std::process::Command::new(path);
+    cmd.args(std::env::args().skip(1));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("could not relaunch: {e}"))
 }

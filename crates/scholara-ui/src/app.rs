@@ -277,6 +277,10 @@ pub struct ScholaraApp {
     /// Where the stable-release update check currently stands (the
     /// banner under the top bar and the line in Settings both read it).
     update_state: crate::updater::UpdateState,
+    /// The update preferences as last loaded/saved by this process.
+    /// `save_update_prefs` keeps it in step with the file; the render
+    /// path reads this instead of hitting disk per frame.
+    update_prefs: settings::UpdateSettings,
 }
 
 /// What the collection dialog is for.
@@ -423,6 +427,7 @@ impl ScholaraApp {
             import_task: None,
             update_task: None,
             update_state: crate::updater::UpdateState::Idle,
+            update_prefs: settings::load().updates,
         };
 
         // The theme the user picked last time. It is applied before the
@@ -695,7 +700,7 @@ impl ScholaraApp {
     /// Start the background update-check loop: once shortly after
     /// launch, then daily. No-op when checks are disabled in settings.
     fn start_update_checks(&mut self, cx: &mut Context<Self>) {
-        if !settings::load().updates.check {
+        if self.update_task.is_some() || !self.update_prefs.check {
             return;
         }
         let task = cx.spawn(async move |this, cx| {
@@ -730,61 +735,107 @@ impl ScholaraApp {
         ) {
             return;
         }
-        let prefs = settings::load().updates;
-        if !manual && !prefs.check {
+        if let UpdateState::Installed(tag) = &self.update_state {
+            // Already installed and awaiting restart: a check can only
+            // talk the user into downloading the same version again.
+            if manual {
+                self.status_message = format!("Scholara {tag} installed — restart to use it");
+                cx.notify();
+            }
             return;
         }
-        self.update_state = UpdateState::Checking;
+        if !manual && !self.update_prefs.check {
+            return;
+        }
+        // A banner already showing survives a re-check (including a
+        // failed one); only a completed answer replaces it.
+        let prior_available = match &self.update_state {
+            UpdateState::Available(info) => Some(info.clone()),
+            _ => None,
+        };
+        if prior_available.is_none() {
+            self.update_state = UpdateState::Checking;
+        }
         cx.notify();
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(crate::updater::fetch_latest_stable())
+                .spawn(async move { crate::updater::fetch_latest_stable_blocking() })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.update_state = UpdateState::Idle;
-                match result {
-                    Err(e) => {
-                        if manual {
-                            this.status_message = format!("Couldn't check for updates: {e}");
-                        }
-                    }
-                    Ok(None) => {
-                        if manual {
-                            this.status_message = format!(
-                                "No stable release yet — you're on v{}",
-                                env!("CARGO_PKG_VERSION")
-                            );
-                        }
-                    }
-                    Ok(Some(info)) => {
-                        let newer =
-                            crate::updater::is_newer(&info.tag, env!("CARGO_PKG_VERSION"));
-                        if manual && newer {
-                            // Asking explicitly overrides an old dismissal.
-                            this.save_update_prefs(|u| u.dismissed_version.clear(), cx);
-                        }
-                        if !newer {
-                            if manual {
-                                this.status_message = format!(
-                                    "You're on the latest stable release (v{})",
-                                    env!("CARGO_PKG_VERSION")
-                                );
+                let prefs = this.update_prefs.clone();
+                if !manual && !prefs.check {
+                    // Toggled off while this check was in flight: the
+                    // answer lands nowhere.
+                    this.update_state = UpdateState::Idle;
+                } else {
+                    match result {
+                        Err(e) => {
+                            if let Some(info) = &prior_available {
+                                this.update_state = UpdateState::Available(info.clone());
+                            } else {
+                                this.update_state = UpdateState::Idle;
                             }
-                        } else if !manual
-                            && info.tag == settings::load().updates.dismissed_version
-                        {
-                            // Dismissed before: stay quiet until a different
-                            // version appears.
-                        } else if settings::load().updates.auto_install
-                            && crate::updater::current_appimage().is_some()
-                        {
-                            // install_update notifies itself; nothing more
-                            // to announce from here.
-                            this.install_update(info, cx);
-                            return;
-                        } else {
-                            this.update_state = UpdateState::Available(info);
+                            if manual {
+                                this.status_message =
+                                    format!("Couldn't check for updates: {e}");
+                            }
+                        }
+                        Ok(None) => {
+                            if let Some(info) = &prior_available {
+                                this.update_state = UpdateState::Available(info.clone());
+                            } else {
+                                this.update_state = UpdateState::Idle;
+                                if manual {
+                                    this.status_message = format!(
+                                        "No stable release yet — you're on v{}",
+                                        env!("CARGO_PKG_VERSION")
+                                    );
+                                }
+                            }
+                        }
+                        Ok(Some(info)) => {
+                            let newer = crate::updater::is_newer(
+                                &info.tag,
+                                env!("CARGO_PKG_VERSION"),
+                            );
+                            if manual && newer {
+                                // Asking explicitly overrides an old dismissal.
+                                this.save_update_prefs(|u| u.dismissed_version.clear(), cx);
+                            }
+                            if !newer {
+                                if let Some(prior) = &prior_available {
+                                    this.update_state = UpdateState::Available(prior.clone());
+                                } else {
+                                    this.update_state = UpdateState::Idle;
+                                    if manual {
+                                        this.status_message = format!(
+                                            "You're on the latest stable release (v{})",
+                                            env!("CARGO_PKG_VERSION")
+                                        );
+                                    }
+                                }
+                            } else if !manual
+                                && crate::updater::same_version(
+                                    &info.tag,
+                                    &prefs.dismissed_version,
+                                )
+                            {
+                                // Dismissed before: stay quiet until a
+                                // different version appears.
+                                this.update_state = UpdateState::Idle;
+                            } else if !manual
+                                && prefs.auto_install
+                                && crate::updater::current_appimage().is_some()
+                                && crate::updater::is_appimage_name(&info.asset_name)
+                            {
+                                // install_update notifies itself; a manual
+                                // or toggle-on check never reaches here.
+                                this.install_update(info, cx);
+                                return;
+                            } else {
+                                this.update_state = UpdateState::Available(info);
+                            }
                         }
                     }
                 }
@@ -798,16 +849,25 @@ impl ScholaraApp {
     /// On success the state becomes `Installed`: nothing restarts until
     /// the user says so.
     fn install_update(&mut self, info: crate::updater::ReleaseInfo, cx: &mut Context<Self>) {
+        if !crate::updater::is_appimage_name(&info.asset_name) {
+            // Never write a non-AppImage asset over the running binary.
+            self.update_state = crate::updater::UpdateState::Available(info);
+            self.status_message =
+                "That asset can't install itself — use Download instead".to_string();
+            cx.notify();
+            return;
+        }
         self.update_state = crate::updater::UpdateState::Downloading;
         cx.notify();
         let url = info.asset_url.clone();
+        let size = info.asset_size;
+        let digest = info.asset_digest.clone();
         let tag = info.tag.clone();
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let bytes = crate::updater::download_asset(&url).await?;
-                    crate::updater::install_appimage(&bytes)
+                    crate::updater::download_and_install_blocking(&url, size, &digest)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -854,14 +914,17 @@ impl ScholaraApp {
     ) {
         let mut saved = settings::load();
         mutate(&mut saved.updates);
-        if let Err(e) = settings::save(&saved) {
-            self.status_message = format!("Settings could not be saved: {e}");
+        match settings::save(&saved) {
+            Ok(()) => self.update_prefs = saved.updates.clone(),
+            Err(e) => {
+                self.status_message = format!("Settings could not be saved: {e}");
+            }
         }
         cx.notify();
     }
 
     fn toggle_update_check(&mut self, cx: &mut Context<Self>) {
-        let on = !settings::load().updates.check;
+        let on = !self.update_prefs.check;
         self.save_update_prefs(|u| u.check = on, cx);
         self.status_message = if on {
             "Update checks on".to_string()
@@ -869,20 +932,28 @@ impl ScholaraApp {
             "Update checks off".to_string()
         };
         if on {
+            self.start_update_checks(cx);
             self.run_update_check(true, cx);
-        } else if matches!(self.update_state, crate::updater::UpdateState::Available(_)) {
-            self.update_state = crate::updater::UpdateState::Idle;
+        } else {
+            // Dropping the task cancels the loop. A download already in
+            // flight cannot be recalled and will finish; no new check
+            // will offer or install anything.
+            self.update_task = None;
+            if matches!(self.update_state, crate::updater::UpdateState::Available(_)) {
+                self.update_state = crate::updater::UpdateState::Idle;
+            }
         }
         cx.notify();
     }
 
     fn toggle_auto_update(&mut self, cx: &mut Context<Self>) {
-        let on = !settings::load().updates.auto_install;
+        let on = !self.update_prefs.auto_install;
         self.save_update_prefs(|u| u.auto_install = on, cx);
         self.status_message = format!("Auto-install updates {}", if on { "on" } else { "off" });
         if on
             && crate::updater::current_appimage().is_some()
             && let crate::updater::UpdateState::Available(info) = self.update_state.clone()
+            && crate::updater::is_appimage_name(&info.asset_name)
         {
             self.install_update(info, cx);
         }
@@ -924,7 +995,12 @@ impl ScholaraApp {
                         if is_appimage {
                             this.install_update(info.clone(), cx);
                         } else {
-                            crate::updater::open_url(&info.asset_url);
+                            let target = if info.asset_url.is_empty() {
+                                &info.page_url
+                            } else {
+                                &info.asset_url
+                            };
+                            crate::updater::open_url(target);
                             this.status_message =
                                 format!("Downloading {} in your browser", info.tag);
                             cx.notify();
@@ -2115,7 +2191,7 @@ impl ScholaraApp {
 
         // The update toggles, built like the theme rows: a clickable
         // row whose right-hand state is the whole control.
-        let prefs = settings::load().updates;
+        let prefs = self.update_prefs.clone();
         let toggle_row = |id: &'static str,
                           title: &'static str,
                           desc: &'static str,
