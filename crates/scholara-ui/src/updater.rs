@@ -150,9 +150,7 @@ pub fn same_version(a: &str, b: &str) -> bool {
 /// that can replace itself in place); otherwise the CLI bundle for
 /// the host OS. `os` is a `std::env::consts::OS`-style name.
 pub fn pick_asset<'a>(assets: &'a [AssetInfo], appimage: bool, os: &str) -> Option<&'a AssetInfo> {
-    if appimage
-        && let Some(a) = assets.iter().find(|a| is_appimage_name(&a.name))
-    {
+    if appimage && let Some(a) = assets.iter().find(|a| is_appimage_name(&a.name)) {
         return Some(a);
     }
     let needle = match os {
@@ -217,7 +215,10 @@ pub async fn fetch_latest_stable() -> Result<Option<ReleaseInfo>, String> {
             arr.iter()
                 .map(|a| AssetInfo {
                     name: a["name"].as_str().unwrap_or_default().to_owned(),
-                    url: a["browser_download_url"].as_str().unwrap_or_default().to_owned(),
+                    url: a["browser_download_url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
                     size: a["size"].as_u64().unwrap_or(0),
                     digest: a["digest"].as_str().unwrap_or_default().to_owned(),
                 })
@@ -261,8 +262,7 @@ pub fn download_and_install_blocking(
     use sha2::Digest;
     use tokio::io::AsyncWriteExt;
 
-    let appimage =
-        current_appimage().ok_or_else(|| "not running as an AppImage".to_string())?;
+    let appimage = current_appimage().ok_or_else(|| "not running as an AppImage".to_string())?;
     let mut tmp_os = appimage.clone().into_os_string();
     tmp_os.push(format!(".download-{}", std::process::id()));
     let tmp = PathBuf::from(tmp_os);

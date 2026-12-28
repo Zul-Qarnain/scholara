@@ -777,8 +777,7 @@ impl ScholaraApp {
                                 this.update_state = UpdateState::Idle;
                             }
                             if manual {
-                                this.status_message =
-                                    format!("Couldn't check for updates: {e}");
+                                this.status_message = format!("Couldn't check for updates: {e}");
                             }
                         }
                         Ok(None) => {
@@ -795,10 +794,8 @@ impl ScholaraApp {
                             }
                         }
                         Ok(Some(info)) => {
-                            let newer = crate::updater::is_newer(
-                                &info.tag,
-                                env!("CARGO_PKG_VERSION"),
-                            );
+                            let newer =
+                                crate::updater::is_newer(&info.tag, env!("CARGO_PKG_VERSION"));
                             if manual && newer {
                                 // Asking explicitly overrides an old dismissal.
                                 this.save_update_prefs(|u| u.dismissed_version.clear(), cx);
@@ -816,10 +813,7 @@ impl ScholaraApp {
                                     }
                                 }
                             } else if !manual
-                                && crate::updater::same_version(
-                                    &info.tag,
-                                    &prefs.dismissed_version,
-                                )
+                                && crate::updater::same_version(&info.tag, &prefs.dismissed_version)
                             {
                                 // Dismissed before: stay quiet until a
                                 // different version appears.
@@ -864,19 +858,16 @@ impl ScholaraApp {
         let digest = info.asset_digest.clone();
         let tag = info.tag.clone();
         let task = cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    crate::updater::download_and_install_blocking(&url, size, &digest)
-                })
-                .await;
+            let result =
+                cx.background_executor()
+                    .spawn(async move {
+                        crate::updater::download_and_install_blocking(&url, size, &digest)
+                    })
+                    .await;
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(_) => {
-                        this.save_update_prefs(
-                            |u| u.dismissed_version = tag.clone(),
-                            cx,
-                        );
+                        this.save_update_prefs(|u| u.dismissed_version = tag.clone(), cx);
                         this.update_state = crate::updater::UpdateState::Installed(tag.clone());
                         this.status_message =
                             format!("Scholara {tag} installed — restart to use it");
@@ -965,8 +956,7 @@ impl ScholaraApp {
         use crate::updater::UpdateState;
         match &self.update_state {
             UpdateState::Idle => {
-                "Stable releases only — alpha/beta builds are never offered as updates."
-                    .to_string()
+                "Stable releases only — alpha/beta builds are never offered as updates.".to_string()
             }
             UpdateState::Checking => "Checking for updates…".to_string(),
             UpdateState::Available(info) => format!("{} is available", info.tag),
@@ -977,11 +967,7 @@ impl ScholaraApp {
 
     /// The update banner under the top bar, when there is something to
     /// act on: a newer stable release, or one already installed.
-    fn update_banner(
-        &self,
-        entity: Entity<ScholaraApp>,
-        _cx: &mut Context<Self>,
-    ) -> Option<Div> {
+    fn update_banner(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> Option<Div> {
         use crate::updater::UpdateState;
         let (text, primary): (String, gpui::AnyElement) = match &self.update_state {
             UpdateState::Available(info) => {
@@ -990,7 +976,11 @@ impl ScholaraApp {
                 let is_appimage = crate::updater::current_appimage().is_some();
                 let primary = self.action_button(
                     "btn-update-install",
-                    if is_appimage { "Update now" } else { "Download" },
+                    if is_appimage {
+                        "Update now"
+                    } else {
+                        "Download"
+                    },
                     entity.clone(),
                     move |this, cx| {
                         if is_appimage {
@@ -1008,7 +998,10 @@ impl ScholaraApp {
                         }
                     },
                 );
-                (format!("Scholara {tag} is available"), primary.into_any_element())
+                (
+                    format!("Scholara {tag} is available"),
+                    primary.into_any_element(),
+                )
             }
             UpdateState::Installed(tag) => {
                 let primary = self.action_button(
@@ -1029,16 +1022,11 @@ impl ScholaraApp {
             UpdateState::Installed(tag) => tag.clone(),
             _ => return None,
         };
-        let dismiss = self.action_button(
-            "btn-update-dismiss",
-            "Later",
-            entity,
-            move |this, cx| {
-                this.save_update_prefs(|u| u.dismissed_version = dismissed_tag.clone(), cx);
-                this.update_state = UpdateState::Idle;
-                cx.notify();
-            },
-        );
+        let dismiss = self.action_button("btn-update-dismiss", "Later", entity, move |this, cx| {
+            this.save_update_prefs(|u| u.dismissed_version = dismissed_tag.clone(), cx);
+            this.update_state = UpdateState::Idle;
+            cx.notify();
+        });
         Some(
             div()
                 .w_full()
@@ -2196,62 +2184,63 @@ impl ScholaraApp {
         // The update toggles, built like the theme rows: a clickable
         // row whose right-hand state is the whole control.
         let prefs = self.update_prefs.clone();
-        let toggle_row = |id: &'static str,
-                          title: &'static str,
-                          desc: &'static str,
-                          on: bool,
-                          row_entity: Entity<ScholaraApp>,
-                          act: fn(&mut ScholaraApp, &mut Context<ScholaraApp>)| {
-            div()
-                .id(id)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.))
-                .px(px(10.))
-                .py(px(8.))
-                .rounded_md()
-                .bg(palette::card_bg())
-                .border_1()
-                .border_color(palette::border())
-                .hover(|style| style.border_color(palette::accent()))
-                .cursor_pointer()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(palette::text())
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(palette::text_muted())
-                                .child(desc),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(if on {
-                            palette::accent()
-                        } else {
-                            palette::text_faint()
-                        })
-                        .child(if on { "On" } else { "Off" }),
-                )
-                .on_click(move |_, _window, cx| {
-                    row_entity.update(cx, act);
-                })
-        };
+        let toggle_row =
+            |id: &'static str,
+             title: &'static str,
+             desc: &'static str,
+             on: bool,
+             row_entity: Entity<ScholaraApp>,
+             act: fn(&mut ScholaraApp, &mut Context<ScholaraApp>)| {
+                div()
+                    .id(id)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded_md()
+                    .bg(palette::card_bg())
+                    .border_1()
+                    .border_color(palette::border())
+                    .hover(|style| style.border_color(palette::accent()))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(palette::text())
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(palette::text_muted())
+                                    .child(desc),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if on {
+                                palette::accent()
+                            } else {
+                                palette::text_faint()
+                            })
+                            .child(if on { "On" } else { "Off" }),
+                    )
+                    .on_click(move |_, _window, cx| {
+                        row_entity.update(cx, act);
+                    })
+            };
         let update_rows = div()
             .flex()
             .flex_col()
