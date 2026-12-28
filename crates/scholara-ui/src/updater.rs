@@ -150,10 +150,10 @@ pub fn same_version(a: &str, b: &str) -> bool {
 /// that can replace itself in place); otherwise the CLI bundle for
 /// the host OS. `os` is a `std::env::consts::OS`-style name.
 pub fn pick_asset<'a>(assets: &'a [AssetInfo], appimage: bool, os: &str) -> Option<&'a AssetInfo> {
-    if appimage {
-        if let Some(a) = assets.iter().find(|a| is_appimage_name(&a.name)) {
-            return Some(a);
-        }
+    if appimage
+        && let Some(a) = assets.iter().find(|a| is_appimage_name(&a.name))
+    {
+        return Some(a);
     }
     let needle = match os {
         "windows" => "windows",

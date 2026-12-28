@@ -2249,7 +2249,7 @@ impl ScholaraApp {
                         .child(if on { "On" } else { "Off" }),
                 )
                 .on_click(move |_, _window, cx| {
-                    row_entity.update(cx, |this, cx| act(this, cx));
+                    row_entity.update(cx, act);
                 })
         };
         let update_rows = div()
