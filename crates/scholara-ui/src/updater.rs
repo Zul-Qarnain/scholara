@@ -138,8 +138,10 @@ pub fn is_appimage_name(name: &str) -> bool {
 /// Tag equality ignoring a leading `v` (dismissal memory must not be
 /// defeated by a tag-format drift between releases).
 pub fn same_version(a: &str, b: &str) -> bool {
-    let strip = |s: &str| s.trim().strip_prefix('v').unwrap_or_else(|| s.trim());
-    strip(a) == strip(b)
+    fn strip_v(s: &str) -> &str {
+        s.trim().strip_prefix('v').unwrap_or_else(|| s.trim())
+    }
+    strip_v(a) == strip_v(b)
 }
 
 /// Pick the asset to offer on this platform.
@@ -392,6 +394,7 @@ mod tests {
             name: name.to_owned(),
             url: format!("https://example.test/{name}"),
             size: 1,
+            digest: String::new(),
         }
     }
 

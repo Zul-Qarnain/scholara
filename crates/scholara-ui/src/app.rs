@@ -983,7 +983,7 @@ impl ScholaraApp {
         _cx: &mut Context<Self>,
     ) -> Option<Div> {
         use crate::updater::UpdateState;
-        let (text, primary) = match &self.update_state {
+        let (text, primary): (String, gpui::AnyElement) = match &self.update_state {
             UpdateState::Available(info) => {
                 let info = info.clone();
                 let is_appimage = crate::updater::current_appimage().is_some();
@@ -1007,7 +1007,7 @@ impl ScholaraApp {
                         }
                     },
                 );
-                (format!("Scholara {} is available", info.tag), primary)
+                (format!("Scholara {} is available", info.tag), primary.into_any_element())
             }
             UpdateState::Installed(tag) => {
                 let primary = self.action_button(
@@ -1016,7 +1016,10 @@ impl ScholaraApp {
                     entity.clone(),
                     |this, cx| this.restart_update(cx),
                 );
-                (format!("Scholara {tag} installed — restart to use it"), primary)
+                (
+                    format!("Scholara {tag} installed — restart to use it"),
+                    primary.into_any_element(),
+                )
             }
             _ => return None,
         };
