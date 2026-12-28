@@ -21,6 +21,44 @@ pub struct Settings {
     /// the library: a preference is not library data.
     #[serde(default)]
     pub group: GroupSettings,
+    /// Update-check preferences: also device-local, never synced.
+    #[serde(default)]
+    pub updates: UpdateSettings,
+}
+
+/// Whether (and how) the app checks for a newer stable release.
+///
+/// Checking is on by default — it is the only network call the app makes
+/// unprompted, and it is one GET to GitHub's releases API. Installing one
+/// is **off** by default: a newer stable release shows a banner the user
+/// acts on, unless they opt into silent installs here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateSettings {
+    /// Periodically check for a newer stable release.
+    #[serde(default = "default_true")]
+    pub check: bool,
+    /// Install a newer stable release without asking (AppImage only;
+    /// other installs still need the user's click on the download).
+    #[serde(default)]
+    pub auto_install: bool,
+    /// The newest version the user dismissed; not offered again until a
+    /// different one appears. Empty means nothing dismissed.
+    #[serde(default)]
+    pub dismissed_version: String,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            check: true,
+            auto_install: false,
+            dismissed_version: String::new(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Where the group's operation log lives.
@@ -162,6 +200,11 @@ mod tests {
                 remote: "git@github.com:our-lab/papers.git".into(),
                 branch: "main".into(),
             },
+            updates: UpdateSettings {
+                check: true,
+                auto_install: true,
+                dismissed_version: "v0.1.0".into(),
+            },
         };
         let text = serde_json::to_string(&settings).expect("settings serialise");
         let back: Settings = serde_json::from_str(&text).expect("settings parse");
@@ -175,6 +218,10 @@ mod tests {
             serde_json::from_str(r#"{"theme":"parchment"}"#).expect("the old file parses");
         assert_eq!(settings.theme, ThemeId::Parchment);
         assert_eq!(settings.group, GroupSettings::default());
+        // …and no `updates` key either: checks on, installs off.
+        assert_eq!(settings.updates, UpdateSettings::default());
+        assert!(settings.updates.check);
+        assert!(!settings.updates.auto_install);
     }
 
     #[test]

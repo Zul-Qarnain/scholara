@@ -6503,6 +6503,7 @@ dependencies = [
  "gpui-pre-platform",
  "image",
  "mimalloc",
+ "reqwest",
  "scholara-bib",
  "scholara-db",
  "scholara-ipc",
