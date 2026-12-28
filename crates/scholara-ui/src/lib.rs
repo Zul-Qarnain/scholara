@@ -16,6 +16,7 @@ pub mod palette;
 pub mod pdf;
 pub mod settings;
 pub mod theme;
+pub mod updater;
 
 pub use app::{ScholaraApp, Scope, Workspace};
 pub use pdf::{PdfPane, socket_path};

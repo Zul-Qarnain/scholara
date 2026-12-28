@@ -28,6 +28,8 @@ gpui-platform = { workspace = true }
 gpui-component = { workspace = true }
 
 mimalloc = { workspace = true }
+reqwest = { workspace = true }
+sha2 = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
