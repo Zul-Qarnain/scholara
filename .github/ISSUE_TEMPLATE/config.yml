@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Contributing guide
+    url: https://github.com/Zul-Qarnain/scholara/blob/main/CONTRIBUTING.md
+    about: Read this before opening a pull request — it includes the Star Requirement for merging.
+  - name: Project website and documentation
+    url: https://zul-qarnain.github.io/scholara/
+    about: Downloads, screenshots, and documentation for Scholara.

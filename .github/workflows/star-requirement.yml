@@ -8,6 +8,18 @@ name: Star Requirement
 # this workflow must never check out or run PR head code. It checks out
 # only the base repository (explicit base SHA below) and runs only
 # .github/scripts/star_gate.py from there.
+#
+# FIRST-TIME CONTRIBUTORS: GitHub may hold the pull_request_target run
+# for a first-time fork contributor until a maintainer approves it
+# (Settings -> Actions -> General -> fork pull request workflows), so
+# the gate comment/status may not appear immediately and the required
+# "Star Requirement" check stays pending, which blocks merging. That
+# is fail-closed, not a pass. The scheduled refresh below is the
+# backstop: it runs from the default branch with no approval needed,
+# re-checks every open PR, and sets the same status/comment within
+# 15 minutes even if the PR-triggered run was never approved. (Cron
+# runs can still be delayed by GitHub, and scheduled workflows are
+# disabled after 60 days without repository activity.)
 on:
   pull_request_target:
     types: [opened, reopened, synchronize]
@@ -20,14 +32,20 @@ permissions:
   pull-requests: write
   statuses: write
 
+# One group for every trigger: a PR-triggered run and the scheduled
+# refresh must never upsert the gate comment at the same time (both
+# could see "no comment yet" and post duplicates). Queued runs may be
+# coalesced by GitHub; the 15-minute refresh re-checks every open PR,
+# so a coalesced PR run only delays the result, never skips it.
 concurrency:
-  group: star-requirement-${{ github.event.pull_request.number || 'refresh' }}
+  group: star-requirement
   cancel-in-progress: false
 
 jobs:
   star-requirement:
     name: Star Requirement
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       # Base repository only: for pull_request_target the default ref is
       # already the base branch; pinning the base SHA makes that explicit.

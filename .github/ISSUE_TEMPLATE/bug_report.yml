@@ -1,0 +1,93 @@
+name: Bug report
+description: Report something that is broken or behaves incorrectly in Scholara.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please use **fake placeholder data only**
+        (for example, "Example Paper (2024)") — never paste a real library,
+        real PDFs, credentials, or personal information into an issue.
+  - type: checkboxes
+    id: prechecks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the existing open issues and this is not a duplicate.
+          required: true
+        - label: I can reproduce this on the latest release or on `main`.
+          required: true
+        - label: My report contains only fake placeholder data, no real library contents or credentials.
+          required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear, short description of the bug.
+      placeholder: "Example: clicking an attachment opens a blank PDF tab instead of page 1."
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Numbered steps, starting from a fresh library if possible, using fake placeholder data.
+      placeholder: |
+        1. Add a fake paper titled "Example Paper (2024)".
+        2. Attach a small sample PDF.
+        3. Click the attachment.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Scholara version or commit
+      description: Release version (for example, `0.1.0-alpha.2`) or the commit hash you built from.
+      placeholder: "0.1.0-alpha.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating system and architecture
+      options:
+        - Linux x86-64
+        - Linux ARM64
+        - Windows x86-64
+        - macOS Apple Silicon (ARM64)
+        - macOS Intel (x86-64)
+        - Other (describe below)
+    validations:
+      required: true
+  - type: dropdown
+    id: install-method
+    attributes:
+      label: How did you install or run Scholara?
+      options:
+        - Release AppImage (Linux desktop)
+        - Release tarball / zip (CLI, daemon, MCP)
+        - Built from source with Cargo
+        - Other (describe below)
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or error output
+      description: Relevant terminal output or error messages. Redact paths, names, and anything private first.
+      render: shell
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots
+      description: >-
+        For UI bugs, drag screenshots here if you can. Make sure they show
+        only fake placeholder data, never a real library.

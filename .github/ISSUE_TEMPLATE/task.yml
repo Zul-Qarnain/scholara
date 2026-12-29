@@ -1,0 +1,65 @@
+name: Task / good first issue
+description: A small, well-scoped task suitable for a first contribution. Maintainers use this to break work into claimable pieces.
+title: "[Task]: "
+labels: ["good first issue", "help wanted"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For contributors: comment on the issue to claim it before starting,
+        and read `CONTRIBUTING.md` first — including the Star Requirement
+        for merging pull requests. Use fake placeholder data only
+        (for example, "Example Paper (2024)") in examples, tests, and
+        screenshots.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: One or two sentences on what needs to be done and why.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context and where to look
+      description: >-
+        Relevant crates, files, or specs (for example, `crates/scholara-ui`,
+        `docs/specs/`), and any behaviour to preserve. Only
+        `crates/scholara-ui` may depend on `gpui` / `gpui-component`;
+        every other crate must build and test headlessly.
+      placeholder: "Example: see crates/scholara-ui/src/... and docs/specs/..."
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: A checklist a reviewer can verify, including tests.
+      placeholder: |
+        - [ ] Behaviour X works with a fake placeholder library.
+        - [ ] Tests cover the new behaviour.
+        - [ ] `just verify-headless` passes (fmt + clippy `-D warnings` + tests).
+    validations:
+      required: true
+  - type: textarea
+    id: out-of-scope
+    attributes:
+      label: Out of scope
+      description: What this task deliberately does not include, so the PR stays small.
+  - type: dropdown
+    id: difficulty
+    attributes:
+      label: Difficulty
+      options:
+        - Good first issue (small, self-contained)
+        - Small (a few files, some context needed)
+        - Medium (needs design discussion first)
+    validations:
+      required: true
+  - type: checkboxes
+    id: clean-room
+    attributes:
+      label: Clean-room check
+      options:
+        - label: This task can be done clean-room, without copying code, text, or assets from Zotero, Rotero, or any AGPL-licensed project.
+          required: true

@@ -1,0 +1,66 @@
+name: Feature request
+description: Suggest a new feature or an improvement to existing behaviour.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Scholara is a clean-room, Apache-2.0 project. Please describe the
+        behaviour you want **in your own words** — do not paste code, text,
+        or design assets copied from Zotero, Rotero, or any other
+        AGPL-licensed project. Use fake placeholder data only
+        (for example, "Example Paper (2024)").
+  - type: checkboxes
+    id: prechecks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the existing open issues and this is not a duplicate.
+          required: true
+        - label: This request is described in my own words and contains no copied AGPL code, text, or assets.
+          required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: The user problem or workflow gap, with a concrete example using fake placeholder data.
+      placeholder: "Example: with a fake library of 500 papers, I cannot tell which ones have no PDF attached."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What should Scholara do? Describe the behaviour, not an implementation copied from another app.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you use today, or other approaches you considered.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Desktop UI
+        - PDF reader
+        - Library, collections, and tags
+        - Search
+        - Import / export (BibLaTeX, Zotero import, metadata)
+        - Group sync
+        - CLI, daemon, or MCP server
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope notes
+      description: >-
+        Optional. Anything that should explicitly stay out of scope, or
+        constraints you are aware of (for example, local-first behaviour,
+        headless crates staying free of GUI dependencies).
