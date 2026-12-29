@@ -19,6 +19,7 @@ const CHEVRON_RIGHT: &[u8] = include_bytes!("../assets/icons/chevron-right.svg")
 const CHEVRON_LEFT: &[u8] = include_bytes!("../assets/icons/chevron-left.svg");
 const HIGHLIGHTER: &[u8] = include_bytes!("../assets/icons/highlighter.svg");
 const COPY: &[u8] = include_bytes!("../assets/icons/copy.svg");
+const TRASH: &[u8] = include_bytes!("../assets/icons/trash.svg");
 
 fn icon(data: &[u8], size: f32) -> Icon {
     Icon::default().data(data).size(px(size))
@@ -72,4 +73,9 @@ pub fn highlighter(size: f32) -> Icon {
 /// Duplicates in the sidebar (two overlapping squares).
 pub fn copy(size: f32) -> Icon {
     icon(COPY, size)
+}
+
+/// Trash in the sidebar (a bin; drawn for Scholara, same stroke style).
+pub fn trash(size: f32) -> Icon {
+    icon(TRASH, size)
 }

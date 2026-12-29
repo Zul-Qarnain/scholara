@@ -61,6 +61,19 @@ impl LibraryStore {
         self.with(|db| db.sidebar_counts())
     }
 
+    /// One keyset page of the trash, most recently trashed first.
+    ///
+    /// A read, like the library page: it comes from the read-only
+    /// handle. Only restoring or permanently deleting needs the daemon.
+    /// Each row's `updated_at` is when the paper was trashed.
+    pub fn trash_page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<Page<ItemSummary>, DbError> {
+        self.with(|db| db.list_trashed_items(cursor, limit))
+    }
+
     /// A full item record, for the inspector.
     pub fn item(&self, id: &str) -> Result<Option<Item>, DbError> {
         self.with(|db| db.get_item(id))

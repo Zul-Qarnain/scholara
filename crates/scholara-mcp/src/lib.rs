@@ -1,16 +1,16 @@
 //! Scholara MCP server: 8 tools over `AppEngine` (Spec 03).
 //!
-//! Written against `rmcp` 0.1.5 (manual `ServerHandler`; that version has
-//! no `tool_router` macros). All eight tools are live: `search_library`,
+//! Written against `rmcp` 2.1 (manual `ServerHandler`, no `tool_router`
+//! macros). All eight tools are live: `search_library`,
 //! `get_item`, `add_paper`, `get_citation_graph`, `get_paper_chunks`,
 //! `create_annotation`, `export_bibliography` and `compare_papers`.
 
 use rmcp::{
-    Error as McpError, ServerHandler, ServiceExt,
+    ErrorData as McpError, ServerHandler, ServiceExt,
     handler::server::tool::schema_for_type,
     model::{
-        CallToolRequestParam, CallToolResult, Content, Implementation, ListToolsResult,
-        PaginatedRequestParam, ServerCapabilities, ServerInfo, Tool, ToolsCapability,
+        CallToolRequestParams, CallToolResult, ContentBlock, Implementation, ListToolsResult,
+        PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool, ToolsCapability,
     },
     service::{RequestContext, RoleServer},
     transport::stdio,
@@ -298,7 +298,7 @@ fn creator_keys(creators: &[scholara_models::Creator]) -> Vec<String> {
 }
 
 fn text(value: Value) -> CallToolResult {
-    CallToolResult::success(vec![Content::text(
+    CallToolResult::success(vec![ContentBlock::text(
         serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into()),
     )])
 }
@@ -369,7 +369,10 @@ struct CompareArgs {
     second: String,
 }
 
-fn tool_def<T: schemars::JsonSchema>(name: &'static str, description: &'static str) -> Tool {
+fn tool_def<T: schemars::JsonSchema + std::any::Any>(
+    name: &'static str,
+    description: &'static str,
+) -> Tool {
     Tool::new(name, description, schema_for_type::<T>())
 }
 
@@ -382,25 +385,26 @@ fn parse<T: serde::de::DeserializeOwned>(
 
 impl ServerHandler for ScholaraMcp {
     fn get_info(&self) -> ServerInfo {
-        ServerInfo {
-            protocol_version: Default::default(),
-            capabilities: ServerCapabilities {
-                tools: Some(ToolsCapability {
-                    list_changed: Some(false),
-                }),
-                ..Default::default()
-            },
-            server_info: Implementation {
-                name: "scholara-mcp".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
-            },
-            instructions: Some("Local-first reference manager. Start with search_library.".into()),
-        }
+        // rmcp 2.x model structs are #[non_exhaustive]: builders only.
+        // `list_changed: Some(false)` is preserved explicitly — the
+        // builder's `enable_tools()` alone would omit it from the wire.
+        let mut tools = ToolsCapability::default();
+        tools.list_changed = Some(false);
+        ServerInfo::new(
+            ServerCapabilities::builder()
+                .enable_tools_with(tools)
+                .build(),
+        )
+        .with_server_info(Implementation::new(
+            "scholara-mcp",
+            env!("CARGO_PKG_VERSION"),
+        ))
+        .with_instructions("Local-first reference manager. Start with search_library.")
     }
 
     async fn list_tools(
         &self,
-        _request: PaginatedRequestParam,
+        _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         Ok(ListToolsResult {
@@ -435,7 +439,7 @@ impl ServerHandler for ScholaraMcp {
 
     async fn call_tool(
         &self,
-        request: CallToolRequestParam,
+        request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         match request.name.as_ref() {

@@ -1,4 +1,4 @@
-//! `scholara` CLI: list/add/delete/collections + foreground IPC serve.
+//! `scholara` CLI: list/add/delete/trash/restore/collections + IPC serve.
 //!
 //! Single-writer discipline (AGENTS.md §3.2): `scholara-d` owns
 //! `library.sqlite` for writing. This CLI therefore ROUTES EVERY MUTATION
@@ -67,8 +67,43 @@ enum Cmd {
         #[arg(long)]
         doi: Option<String>,
     },
-    /// Soft-delete an item (tombstone + op_log).
+    /// Soft-delete an item: move it to the trash (tombstone + op_log).
     Delete { id: String },
+    /// List the trash, most recently trashed first (keyset page as JSON).
+    /// Read-only: `updated_at` on each row is when it was trashed.
+    Trash {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Keyset cursor from a previous `trash` page.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Restore a trashed item to the library.
+    Restore { id: String },
+    /// Permanently delete a trashed item. Trash-only: a live item must
+    /// go through `delete` first. This cannot be undone.
+    #[command(name = "delete-permanent", alias = "purge")]
+    DeletePermanent { id: String },
+    /// Export the library in an interchange format. Read-only.
+    Export {
+        /// `biblatex` (default), `bibtex`, `ris`, `csl-json` or `csv`.
+        #[arg(long, default_value = "biblatex")]
+        format: String,
+        /// Write to this file instead of stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Import items from a BibTeX (.bib) or RIS (.ris) file.
+    ///
+    /// Mutations route through the daemon like `add` does; pass
+    /// `--standalone` only when no daemon is running.
+    Import {
+        /// The .bib or .ris file to import.
+        file: PathBuf,
+        /// `bibtex` or `ris`; default: guessed from the file extension.
+        #[arg(long)]
+        format: Option<String>,
+    },
     /// Upsert a collection.
     Collection {
         name: String,
@@ -161,6 +196,44 @@ impl Writer {
                 serde_json::from_value(v).map_err(|e| e.to_string())
             }
             Writer::Local(e) => e.delete_item(id, now_millis).map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn restore_item(&mut self, id: &str, now_millis: i64) -> Result<OpLogEntry, String> {
+        match self {
+            Writer::Daemon(c) => {
+                let v = c
+                    .request(
+                        "library.restore",
+                        serde_json::json!({ "id": id, "now_millis": now_millis }),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_value(v).map_err(|e| e.to_string())
+            }
+            Writer::Local(e) => e.restore_item(id, now_millis).map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn delete_item_permanent(
+        &mut self,
+        id: &str,
+        now_millis: i64,
+    ) -> Result<OpLogEntry, String> {
+        match self {
+            Writer::Daemon(c) => {
+                let v = c
+                    .request(
+                        "library.delete_permanent",
+                        serde_json::json!({ "id": id, "now_millis": now_millis }),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_value(v).map_err(|e| e.to_string())
+            }
+            Writer::Local(e) => e
+                .delete_item_permanent(id, now_millis)
+                .map_err(|e| e.to_string()),
         }
     }
 
@@ -439,6 +512,164 @@ async fn main() {
                     std::process::exit(1);
                 }
             }
+        }
+        // The trash list is a read, like `list`: read-only connection, or
+        // the daemon when an explicit socket names one.
+        Cmd::Trash { limit, cursor } => {
+            if let Some(sock) = ctx.socket.clone() {
+                let mut client = match connect_daemon(&sock, &ctx.db).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                };
+                let page = client
+                    .request(
+                        "library.trash",
+                        serde_json::json!({ "cursor": cursor, "limit": limit }),
+                    )
+                    .await
+                    .unwrap_or_else(|e| {
+                        eprintln!("trash: {e}");
+                        std::process::exit(1);
+                    });
+                println!("{}", serde_json::to_string_pretty(&page).unwrap());
+                return;
+            }
+            let engine = scholara_core::AppEngine::open_ro(&ctx.db).unwrap_or_else(|e| {
+                eprintln!(
+                    "open db {} read-only: {e}\nhint: create it first with `scholara-d --db {}`",
+                    ctx.db.display(),
+                    ctx.db.display()
+                );
+                std::process::exit(1);
+            });
+            match engine.list_trashed_items(cursor.as_deref(), limit) {
+                Ok(page) => println!("{}", serde_json::to_string_pretty(&page).unwrap()),
+                Err(e) => {
+                    eprintln!("trash: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Restore { id } => {
+            let mut writer = open_writer(&ctx).await;
+            match writer.restore_item(&id, now_ms()).await {
+                Ok(entry) => {
+                    println!("{}", serde_json::json!({"restored": id, "hlc": entry.hlc}))
+                }
+                Err(e) => {
+                    eprintln!("restore: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::DeletePermanent { id } => {
+            let mut writer = open_writer(&ctx).await;
+            match writer.delete_item_permanent(&id, now_ms()).await {
+                Ok(entry) => println!(
+                    "{}",
+                    serde_json::json!({"deleted_permanent": id, "hlc": entry.hlc})
+                ),
+                Err(e) => {
+                    eprintln!("delete-permanent: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        // Export is a read: the read-only connection, like `list`.
+        Cmd::Export { format, output } => {
+            if !matches!(
+                format.as_str(),
+                "biblatex" | "bibtex" | "ris" | "csl-json" | "csv"
+            ) {
+                eprintln!("unknown format {format}: use biblatex, bibtex, ris, csl-json or csv");
+                std::process::exit(2);
+            }
+            let engine = scholara_core::AppEngine::open_ro(&ctx.db).unwrap_or_else(|e| {
+                eprintln!(
+                    "open db {} read-only: {e}\nhint: create it first with `scholara-d --db {}`",
+                    ctx.db.display(),
+                    ctx.db.display()
+                );
+                std::process::exit(1);
+            });
+            let items = read_all_items(&engine).unwrap_or_else(|e| {
+                eprintln!("export: {e}");
+                std::process::exit(1);
+            });
+            let text = export_items(&format, &items).unwrap_or_else(|e| {
+                eprintln!("export: {e}");
+                std::process::exit(1);
+            });
+            match output {
+                Some(path) => {
+                    if let Err(e) = std::fs::write(&path, &text) {
+                        eprintln!("export: write {}: {e}", path.display());
+                        std::process::exit(1);
+                    }
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "format": format,
+                            "items": items.len(),
+                            "output": path.to_string_lossy(),
+                        })
+                    );
+                }
+                None => print!("{text}"),
+            }
+        }
+        // Import parses the whole file first, so a malformed file writes
+        // nothing; each item then upserts through the same writer `add`
+        // uses (daemon IPC, or this process under `--standalone`).
+        Cmd::Import { file, format } => {
+            let format = match format {
+                Some(f) => f,
+                None => match file.extension().and_then(|e| e.to_str()) {
+                    Some("bib" | "bibtex") => "bibtex".to_string(),
+                    Some("ris") => "ris".to_string(),
+                    _ => {
+                        eprintln!(
+                            "cannot guess the format of {}: pass --format bibtex or --format ris",
+                            file.display()
+                        );
+                        std::process::exit(2);
+                    }
+                },
+            };
+            if !matches!(format.as_str(), "bibtex" | "ris") {
+                eprintln!("unknown format {format}: use bibtex or ris");
+                std::process::exit(2);
+            }
+            let text = std::fs::read_to_string(&file).unwrap_or_else(|e| {
+                eprintln!("import: read {}: {e}", file.display());
+                std::process::exit(1);
+            });
+            let items = import_items(&format, &text, now_ms()).unwrap_or_else(|e| {
+                eprintln!("import: {e}");
+                std::process::exit(1);
+            });
+            let mut writer = open_writer(&ctx).await;
+            let mut ids = Vec::with_capacity(items.len());
+            for item in &items {
+                match writer.upsert_item(item).await {
+                    Ok(_) => ids.push(item.id.clone()),
+                    Err(e) => {
+                        eprintln!(
+                            "import: {} of {} imported, then: {e}",
+                            ids.len(),
+                            items.len()
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+            println!(
+                "{}",
+                serde_json::json!({"format": format, "imported": ids.len(), "ids": ids})
+            );
         }
         Cmd::Collection { name, parent } => {
             let col = Collection {
@@ -737,6 +968,55 @@ async fn open_writer(ctx: &Ctx) -> Writer {
             std::process::exit(1);
         }
     }
+}
+
+/// Every item in the library, paging the keyset list and fetching each
+/// full record (the list rows carry no DOI/abstract).
+fn read_all_items(engine: &scholara_core::AppEngine) -> Result<Vec<Item>, String> {
+    let mut items = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = engine
+            .list_items(cursor.as_deref(), 200, &ItemFilter::default())
+            .map_err(|e| e.to_string())?;
+        if page.items.is_empty() {
+            break;
+        }
+        for summary in &page.items {
+            if let Some(item) = engine.get_item(&summary.id).map_err(|e| e.to_string())? {
+                items.push(item);
+            }
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(items)
+}
+
+/// Render items in one of the export formats (`biblatex` is the default,
+/// the format the app and connector already speak).
+fn export_items(format: &str, items: &[Item]) -> Result<String, String> {
+    let rendered = match format {
+        "biblatex" => scholara_bib::export_biblatex(items),
+        "bibtex" => scholara_bib::export_bibtex(items),
+        "ris" => scholara_bib::export_ris(items),
+        "csl-json" => scholara_bib::export_csl_json(items),
+        "csv" => scholara_bib::export_csv(items),
+        other => return Err(format!("unknown format {other}")),
+    };
+    rendered.map_err(|e| e.to_string())
+}
+
+/// Parse an import file in one of the import formats.
+fn import_items(format: &str, text: &str, now_millis: i64) -> Result<Vec<Item>, String> {
+    let parsed = match format {
+        "bibtex" => scholara_bib::import_bibtex(text, now_millis),
+        "ris" => scholara_bib::import_ris(text, now_millis),
+        other => return Err(format!("unknown format {other}")),
+    };
+    parsed.map_err(|e| e.to_string())
 }
 
 /// Parse an `--author` value: "Family, Given", or "Given Family"

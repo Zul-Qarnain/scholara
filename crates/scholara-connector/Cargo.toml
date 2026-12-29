@@ -13,6 +13,7 @@ scholara-core = { path = "../scholara-core" }
 scholara-bib = { path = "../scholara-bib" }
 scholara-models = { path = "../scholara-models" }
 scholara-ipc = { path = "../scholara-ipc" }
+scholara-ingest = { path = "../scholara-ingest" }
 axum = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }

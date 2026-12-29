@@ -28,6 +28,14 @@ pub enum DbError {
     /// Path does not exist (read-only open cannot create it).
     #[error("not found: {0}")]
     NotFound(String),
+    /// No item row with this id (restore / permanent delete of a ghost).
+    #[error("item not found: {0}")]
+    ItemNotFound(String),
+    /// The item exists but is not in the trash, so it cannot be restored
+    /// or permanently deleted — permanent delete is trash-only, so a live
+    /// paper can never be purged by mistake.
+    #[error("item is not in the trash: {0}")]
+    ItemNotTrashed(String),
     /// Vector search unavailable (sqlite-vec extension failed to register).
     /// Callers should fall back to FTS-only ranking.
     #[error("vector search unavailable")]
@@ -149,15 +157,32 @@ CREATE INDEX IF NOT EXISTS idx_item_collections_cid ON item_collections(collecti
 CREATE INDEX IF NOT EXISTS idx_oplog_entity ON op_log(entity, entity_id);
 CREATE INDEX IF NOT EXISTS idx_oplog_ts ON op_log(ts);
 CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(title, doi, content='items', content_rowid='rowid', tokenize='porter');
-CREATE TRIGGER IF NOT EXISTS items_ai AFTER INSERT ON items BEGIN
+-- The FTS index holds LIVE items only. Every transition maintains it:
+-- insert (live), hard delete (was live), ordinary update (live -> live),
+-- trash (live -> deleted: drop the entry), restore (deleted -> live:
+-- re-add it). The guards matter: an FTS5 external-content 'delete' for a
+-- rowid that is not in the index corrupts it, so each trigger fires only
+-- when the entry's presence is known. DROP + CREATE (not IF NOT EXISTS)
+-- so existing databases pick up trigger fixes on open.
+DROP TRIGGER IF EXISTS items_ai;
+CREATE TRIGGER items_ai AFTER INSERT ON items WHEN new.deleted = 0 BEGIN
     INSERT INTO items_fts(rowid, title, doi) VALUES (new.rowid, new.title, new.doi);
 END;
-CREATE TRIGGER IF NOT EXISTS items_ad AFTER DELETE ON items BEGIN
+DROP TRIGGER IF EXISTS items_ad;
+CREATE TRIGGER items_ad AFTER DELETE ON items WHEN old.deleted = 0 BEGIN
     INSERT INTO items_fts(items_fts, rowid, title, doi) VALUES ('delete', old.rowid, old.title, old.doi);
 END;
 DROP TRIGGER IF EXISTS items_au;
-CREATE TRIGGER items_au AFTER UPDATE ON items WHEN new.deleted = 0 BEGIN
+CREATE TRIGGER items_au AFTER UPDATE ON items WHEN old.deleted = 0 AND new.deleted = 0 BEGIN
     INSERT INTO items_fts(items_fts, rowid, title, doi) VALUES ('delete', old.rowid, old.title, old.doi);
+    INSERT INTO items_fts(rowid, title, doi) VALUES (new.rowid, new.title, new.doi);
+END;
+DROP TRIGGER IF EXISTS items_au_trash;
+CREATE TRIGGER items_au_trash AFTER UPDATE ON items WHEN old.deleted = 0 AND new.deleted = 1 BEGIN
+    INSERT INTO items_fts(items_fts, rowid, title, doi) VALUES ('delete', old.rowid, old.title, old.doi);
+END;
+DROP TRIGGER IF EXISTS items_au_restore;
+CREATE TRIGGER items_au_restore AFTER UPDATE ON items WHEN old.deleted = 1 AND new.deleted = 0 BEGIN
     INSERT INTO items_fts(rowid, title, doi) VALUES (new.rowid, new.title, new.doi);
 END;
 CREATE TABLE IF NOT EXISTS chunks (
@@ -526,6 +551,26 @@ impl LibraryDb {
         )?;
         // v2 migration: item abstract (same pattern as above).
         add_column(&conn, "ALTER TABLE items ADD COLUMN abstract_text TEXT")?;
+        // v3 migration: the trash. Before it, soft-delete removed the FTS
+        // entry with a value-less 'delete' command, which FTS5 ignores —
+        // trashed papers kept stale index entries. Rebuild the index from
+        // live rows only, once, so restore/permanent-delete start from a
+        // known state (a 'delete' for an absent rowid corrupts FTS5).
+        let fts_rebuilt: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'fts_live_only_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if fts_rebuilt.is_none() {
+            conn.execute_batch(
+                "INSERT INTO items_fts(items_fts) VALUES ('delete-all');
+                 INSERT INTO items_fts(rowid, title, doi)
+                     SELECT rowid, title, doi FROM items WHERE deleted = 0;
+                 INSERT INTO meta (key, value) VALUES ('fts_live_only_v1', '1');",
+            )?;
+        }
         let node_id = meta_get_or_init(&conn)?;
         let hlc = HlcState::from_max_hlc(&conn)?;
         // Vector table needs the extension registered above; degrade
@@ -649,9 +694,20 @@ impl LibraryDb {
         Ok(out)
     }
 
-    /// Soft-delete: tombstone row + `op_log` delete op in one txn. Rows are
-    /// never hard-deleted (sync convergence + FTS hygiene); the FTS entry is
-    /// removed explicitly since the `items_au` trigger skips deleted rows.
+    /// Soft-delete: move an item to the trash. Tombstone row + `op_log`
+    /// delete op in one txn.
+    ///
+    /// NOTHING else is removed: creators, tags, collections, notes,
+    /// attachments, chunks (with their embeddings) and annotations all
+    /// stay, so [`Self::restore_item`] brings the paper back exactly as it
+    /// was. A trashed paper is hidden by the `deleted = 0` filter on every
+    /// live query, dropped from `items_fts` by the `items_au_trash`
+    /// trigger, and excluded from chunk search (`fts_chunks` /
+    /// `knn_chunks` join back to live items).
+    ///
+    /// Deleting a missing or already-trashed id is a no-op row update that
+    /// still appends the op (the historical behaviour — a double-click in
+    /// a duplicates dialog must not error).
     pub fn delete_item(&mut self, id: &str, now_millis: i64) -> Result<OpLogEntry, DbError> {
         let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
         let tx = self
@@ -660,27 +716,6 @@ impl LibraryDb {
         tx.execute(
             "UPDATE items SET deleted = 1, updated_at = ?1, hlc = ?2 WHERE id = ?3",
             params![now_millis, hlc, id],
-        )?;
-        tx.execute("DELETE FROM item_tags WHERE item_id = ?1", params![id])?;
-        tx.execute("DELETE FROM item_creators WHERE item_id = ?1", params![id])?;
-        tx.execute(
-            "DELETE FROM item_collections WHERE item_id = ?1",
-            params![id],
-        )?;
-        // Search side: the vector rows first (they reference `chunks`), then
-        // the chunks themselves — the `chunks_ad` trigger drops the matching
-        // `chunks_fts` entries. Leaving these behind would keep a deleted
-        // paper searchable and keep orphaned embeddings in the KNN index.
-        if self.vec_enabled {
-            tx.execute(
-                "DELETE FROM chunks_vec WHERE chunk_id IN (SELECT chunk_id FROM chunks WHERE item_id = ?1)",
-                params![id],
-            )?;
-        }
-        tx.execute("DELETE FROM chunks WHERE item_id = ?1", params![id])?;
-        tx.execute(
-            "INSERT INTO items_fts(items_fts, rowid) VALUES ('delete', (SELECT rowid FROM items WHERE id = ?1))",
-            params![id],
         )?;
         let op_json = serde_json::json!({"op": "delete", "id": id}).to_string();
         tx.execute(
@@ -696,6 +731,188 @@ impl LibraryDb {
             op: serde_json::from_str(&op_json)?,
             ts: ms,
         })
+    }
+
+    /// One keyset page of the trash, most recently trashed first
+    /// (`updated_at` is stamped by [`Self::delete_item`]). The cursor is
+    /// `"<updated_at>|<ulid>"`, the same composite shape as the
+    /// `YearNewest` list cursor.
+    pub fn list_trashed_items(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<Page<ItemSummary>, DbError> {
+        let limit = limit.clamp(1, 200);
+        let (cursor_at, cursor_id): (Option<i64>, Option<String>) = match cursor {
+            None => (None, None),
+            Some(c) => {
+                let Some((at, id)) = split_cursor(c) else {
+                    return Err(DbError::InvalidCursor(c.to_owned()));
+                };
+                let (Ok(at), Ok(_)) = (at.parse::<i64>(), id.parse::<ulid::Ulid>()) else {
+                    return Err(DbError::InvalidCursor(c.to_owned()));
+                };
+                (Some(at), Some(id.to_owned()))
+            }
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT i.id, i.item_type, i.title, i.year,
+                    COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators,
+                    i.is_favorite,
+                    COALESCE((SELECT GROUP_CONCAT(t.tag, ', ') FROM item_tags t WHERE t.item_id = i.id), '') AS tags,
+                    i.updated_at
+             FROM items i
+             LEFT JOIN item_creators ic ON ic.item_id = i.id
+             LEFT JOIN creators c ON c.id = ic.creator_id
+             WHERE i.deleted = 1
+               AND (?1 IS NULL OR i.updated_at < ?1 OR (i.updated_at = ?1 AND i.id < ?2))
+             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite, i.updated_at
+             ORDER BY i.updated_at DESC, i.id DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![cursor_at, cursor_id, (limit + 1) as i64], |r| {
+            let type_str: String = r.get(1)?;
+            Ok(ItemSummary {
+                id: r.get(0)?,
+                item_type: type_str.parse().expect("ItemType parse is infallible"),
+                title: r.get(2)?,
+                year: r.get(3)?,
+                creators: r.get(4)?,
+                is_favorite: r.get::<_, i64>(5)? != 0,
+                tags: r
+                    .get::<_, String>(6)?
+                    .split(", ")
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                updated_at: r.get(7)?,
+            })
+        })?;
+        let mut items = rows.collect::<Result<Vec<_>, _>>()?;
+        let next_cursor = if items.len() > limit {
+            items.pop();
+            items.last().map(|i| format!("{}|{}", i.updated_at, i.id))
+        } else {
+            None
+        };
+        Ok(Page { items, next_cursor })
+    }
+
+    /// Restore a trashed item: `deleted = 0` + `op_log` restore op in one
+    /// txn. Relations, notes, attachments, chunks and annotations were
+    /// preserved by [`Self::delete_item`], so nothing else needs repair;
+    /// the `items_au_restore` trigger re-adds the FTS entry.
+    ///
+    /// Errors: [`DbError::ItemNotFound`] for a missing id,
+    /// [`DbError::ItemNotTrashed`] when the item is live.
+    pub fn restore_item(&mut self, id: &str, now_millis: i64) -> Result<OpLogEntry, DbError> {
+        let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::require_trashed(&tx, id)?;
+        tx.execute(
+            "UPDATE items SET deleted = 0, updated_at = ?1, hlc = ?2 WHERE id = ?3",
+            params![now_millis, hlc, id],
+        )?;
+        let op_json = serde_json::json!({"op": "restore", "id": id, "at": now_millis}).to_string();
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts) VALUES (?1,?2,'items',?3,?4,?5)",
+            params![hlc, self.node_id, id, op_json, ms],
+        )?;
+        tx.commit()?;
+        Ok(OpLogEntry {
+            hlc,
+            node_id: self.node_id.clone(),
+            entity: "items".to_owned(),
+            entity_id: id.to_owned(),
+            op: serde_json::from_str(&op_json)?,
+            ts: ms,
+        })
+    }
+
+    /// Permanently delete a TRASHED item ("empty trash" for one paper):
+    /// the item row and everything that hangs off it — relations, notes,
+    /// attachments, annotations, chunks + embeddings — in one txn, plus
+    /// an `op_log` purge op so peers converge on the same absence.
+    ///
+    /// The content-addressed `blobs` rows/files are NOT removed: a blob
+    /// may be shared by another item, and the store is append-only.
+    /// Creator/tag vocabulary rows likewise stay.
+    ///
+    /// Errors: [`DbError::ItemNotFound`] for a missing id,
+    /// [`DbError::ItemNotTrashed`] when the item is live — a live paper
+    /// must go through the trash first.
+    pub fn delete_item_permanent(
+        &mut self,
+        id: &str,
+        now_millis: i64,
+    ) -> Result<OpLogEntry, DbError> {
+        let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::require_trashed(&tx, id)?;
+        Self::purge_item_rows(&tx, self.vec_enabled, id)?;
+        let op_json = serde_json::json!({"op": "purge", "id": id, "at": now_millis}).to_string();
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts) VALUES (?1,?2,'items',?3,?4,?5)",
+            params![hlc, self.node_id, id, op_json, ms],
+        )?;
+        tx.commit()?;
+        Ok(OpLogEntry {
+            hlc,
+            node_id: self.node_id.clone(),
+            entity: "items".to_owned(),
+            entity_id: id.to_owned(),
+            op: serde_json::from_str(&op_json)?,
+            ts: ms,
+        })
+    }
+
+    /// Guard for restore / permanent delete, checked inside the write
+    /// transaction so the state cannot change between check and write.
+    fn require_trashed(tx: &Transaction, id: &str) -> Result<(), DbError> {
+        let deleted: Option<i64> = tx
+            .query_row(
+                "SELECT deleted FROM items WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match deleted {
+            None => Err(DbError::ItemNotFound(id.to_owned())),
+            Some(0) => Err(DbError::ItemNotTrashed(id.to_owned())),
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Hard-delete every row belonging to an item. Explicit deletes (not
+    /// just `ON DELETE CASCADE`) so the purge is identical whether or not
+    /// foreign keys are enforced on this connection. The `items_ad`
+    /// trigger only fires for a live row; a trashed row has no FTS entry
+    /// to drop.
+    fn purge_item_rows(tx: &Transaction, vec_enabled: bool, id: &str) -> Result<(), DbError> {
+        if vec_enabled {
+            tx.execute(
+                "DELETE FROM chunks_vec WHERE chunk_id IN (SELECT chunk_id FROM chunks WHERE item_id = ?1)",
+                params![id],
+            )?;
+        }
+        // Annotations first: their chunk_id points at chunks.
+        tx.execute("DELETE FROM annotations WHERE item_id = ?1", params![id])?;
+        tx.execute("DELETE FROM notes WHERE item_id = ?1", params![id])?;
+        tx.execute("DELETE FROM attachments WHERE item_id = ?1", params![id])?;
+        tx.execute("DELETE FROM item_blobs WHERE item_id = ?1", params![id])?;
+        // The chunks_ad trigger drops the matching chunks_fts entries.
+        tx.execute("DELETE FROM chunks WHERE item_id = ?1", params![id])?;
+        tx.execute("DELETE FROM item_tags WHERE item_id = ?1", params![id])?;
+        tx.execute("DELETE FROM item_creators WHERE item_id = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM item_collections WHERE item_id = ?1",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM items WHERE id = ?1", params![id])?;
+        Ok(())
     }
 
     /// Content-addressed blob ingest: streams `src` through BLAKE3, stores at
@@ -1110,12 +1327,13 @@ impl LibraryDb {
             "SELECT i.id, i.item_type, i.title, i.year,
                     COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators,
                     i.is_favorite,
-                    COALESCE((SELECT GROUP_CONCAT(t.tag, ', ') FROM item_tags t WHERE t.item_id = i.id), '') AS tags
+                    COALESCE((SELECT GROUP_CONCAT(t.tag, ', ') FROM item_tags t WHERE t.item_id = i.id), '') AS tags,
+                    i.updated_at
              FROM items i
              LEFT JOIN item_creators ic ON ic.item_id = i.id
              LEFT JOIN creators c ON c.id = ic.creator_id
              WHERE {cursor_cond}{conds}
-             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite
+             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite, i.updated_at
              ORDER BY {order_by} LIMIT ?{next_idx}"
         );
         let fetch_n = (limit + 1) as i64;
@@ -1140,6 +1358,7 @@ impl LibraryDb {
                     .filter(|t| !t.is_empty())
                     .map(str::to_string)
                     .collect(),
+                updated_at: r.get(7)?,
             });
         }
         let next_cursor = if items.len() > limit {
@@ -1281,8 +1500,12 @@ impl LibraryDb {
     pub fn replay_op(&mut self, entry: &OpLogEntry) -> Result<bool, DbError> {
         match entry.entity.as_str() {
             "items" => {
-                if entry.op.get("op").and_then(serde_json::Value::as_str) == Some("delete") {
-                    return self.replay_delete(&entry.entity_id, entry);
+                // State ops carry {"op": "delete"|"restore"|"purge", ...};
+                // anything else is a full item snapshot (upsert).
+                if let Some(kind @ ("delete" | "restore" | "purge")) =
+                    entry.op.get("op").and_then(serde_json::Value::as_str)
+                {
+                    return self.replay_item_state_op(kind, entry);
                 }
                 let item: Item =
                     serde_json::from_value(entry.op.clone()).map_err(DbError::OpEncode)?;
@@ -1295,6 +1518,21 @@ impl LibraryDb {
                     )
                     .optional()?;
                 if cur.as_deref().is_some_and(|h| entry.hlc.as_str() <= h) {
+                    return Ok(false);
+                }
+                // A purge leaves no row to compare HLCs against, so an
+                // older upsert replayed after it would resurrect the
+                // paper. The purge op itself is the tombstone: skip any
+                // upsert it beats. (A NEWER upsert — a deliberate
+                // re-import under the same id — still applies.)
+                let purged_after: bool = self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM op_log
+                     WHERE entity = 'items' AND entity_id = ?1 AND hlc > ?2
+                       AND json_extract(op, '$.op') = 'purge')",
+                    params![item.id, entry.hlc],
+                    |r| r.get(0),
+                )?;
+                if purged_after {
                     return Ok(false);
                 }
                 let op_json = serde_json::to_string(&entry.op)?;
@@ -1347,8 +1585,15 @@ impl LibraryDb {
         }
     }
 
-    /// Tombstone replay for deletes (shared by [`Self::replay_op`]).
-    fn replay_delete(&mut self, id: &str, entry: &OpLogEntry) -> Result<bool, DbError> {
+    /// Replay a trash state op (`delete` / `restore` / `purge`) with the
+    /// same LWW rule as upserts: it applies only when its HLC beats the
+    /// row's last-writer HLC. Relations/chunks are preserved on delete
+    /// exactly as locally, so a peer that receives delete-then-restore
+    /// converges with the paper intact. A state op for an unknown id
+    /// still records the op (the purge tombstone guard in
+    /// [`Self::replay_op`] relies on it).
+    fn replay_item_state_op(&mut self, kind: &str, entry: &OpLogEntry) -> Result<bool, DbError> {
+        let id = &entry.entity_id;
         let cur: Option<String> = self
             .conn
             .query_row("SELECT hlc FROM items WHERE id = ?1", params![id], |r| {
@@ -1358,24 +1603,34 @@ impl LibraryDb {
         if cur.as_deref().is_some_and(|h| entry.hlc.as_str() <= h) {
             return Ok(false);
         }
+        // `at` is the originating wall-clock stamp; older delete ops have
+        // none, so fall back to the op's physical timestamp.
+        let at = entry
+            .op
+            .get("at")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(entry.ts);
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let touched = tx.execute(
-            "UPDATE items SET deleted = 1, hlc = ?1 WHERE id = ?2",
-            params![entry.hlc, id],
-        )?;
-        if touched > 0 {
-            tx.execute("DELETE FROM item_tags WHERE item_id = ?1", params![id])?;
-            tx.execute("DELETE FROM item_creators WHERE item_id = ?1", params![id])?;
-            tx.execute(
-                "DELETE FROM item_collections WHERE item_id = ?1",
-                params![id],
-            )?;
-            tx.execute(
-                "INSERT INTO items_fts(items_fts, rowid) VALUES ('delete', (SELECT rowid FROM items WHERE id = ?1))",
-                params![id],
-            )?;
+        match kind {
+            // The items_au_trash / items_au_restore triggers maintain
+            // items_fts; a missing row updates nothing.
+            "delete" => {
+                tx.execute(
+                    "UPDATE items SET deleted = 1, updated_at = ?1, hlc = ?2 WHERE id = ?3",
+                    params![at, entry.hlc, id],
+                )?;
+            }
+            "restore" => {
+                tx.execute(
+                    "UPDATE items SET deleted = 0, updated_at = ?1, hlc = ?2 WHERE id = ?3",
+                    params![at, entry.hlc, id],
+                )?;
+            }
+            // Purge wins over whatever state the row is in locally: LWW
+            // already decided this op is the newest word on the item.
+            _ => Self::purge_item_rows(&tx, self.vec_enabled, id)?,
         }
         tx.execute(
             "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts) VALUES (?1,?2,'items',?3,?4,?5)
@@ -1490,12 +1745,18 @@ impl LibraryDb {
     }
 
     /// BM25 chunk search over `chunks_fts`; `(chunk_id, rank)` best first.
+    ///
+    /// Chunks survive in the trash (so restore is exact), so the search
+    /// joins back to the owning item and only live papers match.
     pub fn fts_chunks(&self, query: &str, limit: usize) -> Result<Vec<(i64, f32)>, DbError> {
         let Some(mq) = fts_query(query) else {
             return Ok(Vec::new());
         };
         let mut stmt = self.conn.prepare(
-            "SELECT rowid, rank FROM chunks_fts WHERE chunks_fts MATCH ?1 ORDER BY rank LIMIT ?2",
+            "SELECT chunks_fts.rowid, chunks_fts.rank FROM chunks_fts
+             JOIN chunks c ON c.chunk_id = chunks_fts.rowid
+             JOIN items i ON i.id = c.item_id AND i.deleted = 0
+             WHERE chunks_fts MATCH ?1 ORDER BY chunks_fts.rank LIMIT ?2",
         )?;
         let rows = stmt
             .query_map(params![mq, limit.clamp(1, 5000) as i64], |r| {
@@ -1527,20 +1788,63 @@ impl LibraryDb {
     }
 
     /// KNN over `chunks_vec`; `(chunk_id, distance)` nearest first.
+    ///
+    /// Embeddings survive in the trash (so restore is exact), so hits
+    /// belonging to trashed items are filtered out. vec0 cannot join, so
+    /// when trashed hits crowd the first page the fetch widens until `k`
+    /// live hits are found or the index is exhausted.
     pub fn knn_chunks(&self, embedding: &[i8; 384], k: usize) -> Result<Vec<(i64, f32)>, DbError> {
         if !self.vec_enabled {
             return Err(DbError::VecUnavailable);
         }
-        let mut stmt = self.conn.prepare(
-            "SELECT chunk_id, distance FROM chunks_vec WHERE embedding MATCH vec_int8(?1) ORDER BY distance LIMIT ?2",
-        )?;
-        let rows = stmt
-            .query_map(
-                params![int8_to_match(embedding), k.clamp(1, 500) as i64],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let k = k.clamp(1, 500);
+        let needle = int8_to_match(embedding);
+        let mut fetch = k;
+        loop {
+            let mut stmt = self.conn.prepare(
+                "SELECT chunk_id, distance FROM chunks_vec WHERE embedding MATCH vec_int8(?1) ORDER BY distance LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![needle, fetch as i64], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, f32>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            if rows.is_empty() {
+                return Ok(rows);
+            }
+            // Which of these chunks belong to live items? One query.
+            let placeholders = rows
+                .iter()
+                .enumerate()
+                .map(|(n, _)| format!("?{}", n + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT c.chunk_id FROM chunks c
+                 JOIN items i ON i.id = c.item_id AND i.deleted = 0
+                 WHERE c.chunk_id IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let ids: Vec<&dyn rusqlite::ToSql> = rows
+                .iter()
+                .map(|(chunk_id, _)| chunk_id as &dyn rusqlite::ToSql)
+                .collect();
+            let live: std::collections::HashSet<i64> = stmt
+                .query_map(ids.as_slice(), |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            drop(stmt);
+            let exhausted = rows.len() < fetch;
+            let mut hits: Vec<(i64, f32)> = rows
+                .into_iter()
+                .filter(|(chunk_id, _)| live.contains(chunk_id))
+                .collect();
+            if hits.len() >= k || exhausted {
+                hits.truncate(k);
+                return Ok(hits);
+            }
+            fetch = fetch.saturating_mul(4);
+        }
     }
 
     /// Star or unstar an item.
@@ -1699,12 +2003,13 @@ impl LibraryDb {
             "SELECT i.id, i.item_type, i.title, i.year,
                     COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators,
                     i.is_favorite,
-                    COALESCE((SELECT GROUP_CONCAT(t.tag, ', ') FROM item_tags t WHERE t.item_id = i.id), '') AS tags
+                    COALESCE((SELECT GROUP_CONCAT(t.tag, ', ') FROM item_tags t WHERE t.item_id = i.id), '') AS tags,
+                    i.updated_at
              FROM items i
              LEFT JOIN item_creators ic ON ic.item_id = i.id
              LEFT JOIN creators c ON c.id = ic.creator_id
              WHERE i.id IN ({placeholders})
-             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite"
+             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite, i.updated_at"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let params: Vec<&dyn rusqlite::ToSql> =
@@ -1724,6 +2029,7 @@ impl LibraryDb {
                     .filter(|t| !t.is_empty())
                     .map(str::to_string)
                     .collect(),
+                updated_at: r.get(7)?,
             })
         })?;
         let mut found: Vec<ItemSummary> = Vec::new();
@@ -1764,7 +2070,7 @@ impl LibraryDb {
         )?;
 
         let mut stmt = self.conn.prepare(
-            "SELECT c.id, COUNT(x.item_id)
+            "SELECT c.id, COUNT(i.id)
              FROM collections c
              LEFT JOIN item_collections x ON x.collection_id = c.id
              LEFT JOIN items i ON i.id = x.item_id AND i.deleted = 0
@@ -1781,7 +2087,7 @@ impl LibraryDb {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut stmt = self.conn.prepare(
-            "SELECT t.name, COUNT(x.item_id)
+            "SELECT t.name, COUNT(i.id)
              FROM tags t
              LEFT JOIN item_tags x ON x.tag = t.name
              LEFT JOIN items i ON i.id = x.item_id AND i.deleted = 0
@@ -2171,6 +2477,249 @@ mod tests {
         assert_eq!(p.items.len(), 1);
     }
 
+    /// The whole trash round-trip: delete -> trash list -> restore, with
+    /// creators/tags/collections/notes/attachments/annotations intact,
+    /// and live views (list, search, sidebar counts) excluding the
+    /// trashed paper in between.
+    #[test]
+    fn trash_restore_round_trip_preserves_everything() {
+        let mut t = TempDb::new();
+        let col = Collection {
+            id: ulid::Ulid::new().to_string(),
+            name: "Thesis".into(),
+            parent_id: None,
+        };
+        t.db.upsert_collection(&col, 1_700_000_000_000).unwrap();
+        let mut item = sample("Restorable Paper", Some("rice"));
+        item.doi = Some("10.1000/restore".into());
+        item.collections.push(col.id.clone());
+        t.db.insert_item(&item).unwrap();
+        t.db.set_favorite(&item.id, true).unwrap();
+        let note = Note {
+            id: ulid::Ulid::new().to_string(),
+            item_id: item.id.clone(),
+            body: "keep me".into(),
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_000_000,
+        };
+        t.db.upsert_note(&note).unwrap();
+        let chunk_id =
+            t.db.insert_chunk(&item.id, 0, "restorable chunk", "[]")
+                .unwrap();
+        let ann = Annotation {
+            id: ulid::Ulid::new().to_string(),
+            item_id: item.id.clone(),
+            chunk_id: Some(chunk_id),
+            page: Some(1),
+            bbox: "[[1,2,3,4]]".into(),
+            text: "highlight".into(),
+            note: String::new(),
+            color: None,
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_000_000,
+        };
+        t.db.upsert_annotation(&ann).unwrap();
+        let src = t.path.with_extension("pdf");
+        std::fs::write(&src, b"%PDF-1.7 fake").unwrap();
+        let root = t.path.with_extension("blobstore");
+        let (hash, _) = t.db.ingest_blob(&src, &root).unwrap();
+        t.db.insert_attachment(&item.id, &hash, "paper.pdf")
+            .unwrap();
+        t.db.link_blob(&item.id, &hash).unwrap();
+
+        // Trash it.
+        t.db.delete_item(&item.id, 1_700_000_010_000).unwrap();
+
+        // Gone from live views, present in the trash with its relations.
+        assert!(
+            t.db.list_items_keyset(None, 10, &ItemFilter::default())
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        let searched =
+            t.db.list_items_keyset(
+                None,
+                10,
+                &ItemFilter {
+                    query: Some("Restorable".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(searched.items.is_empty(), "trashed title must not search");
+        let counts = t.db.sidebar_counts().unwrap();
+        assert_eq!(counts.all, 0);
+        assert_eq!(counts.favorites, 0);
+        assert_eq!(counts.collections[0].count, 0);
+        assert_eq!(counts.tags[0].count, 0);
+        let trash = t.db.list_trashed_items(None, 10).unwrap();
+        assert_eq!(trash.items.len(), 1);
+        assert_eq!(trash.items[0].id, item.id);
+        assert!(trash.items[0].creators.contains("Doe"));
+        assert_eq!(trash.items[0].tags, vec!["rice".to_string()]);
+        assert_eq!(trash.items[0].updated_at, 1_700_000_010_000);
+        assert!(trash.next_cursor.is_none());
+        let got = t.db.get_item(&item.id).unwrap().unwrap();
+        assert!(got.deleted);
+        assert_eq!(got.creators.len(), 1);
+        assert_eq!(got.tags, vec!["rice".to_string()]);
+        assert_eq!(got.collections, vec![col.id.clone()]);
+
+        // Restore: everything back, op logged.
+        let ops_before = t.db.op_log_len().unwrap();
+        let entry = t.db.restore_item(&item.id, 1_700_000_020_000).unwrap();
+        assert_eq!(entry.op["op"], "restore");
+        assert_eq!(t.db.op_log_len().unwrap(), ops_before + 1);
+        assert!(t.db.list_trashed_items(None, 10).unwrap().items.is_empty());
+        let got = t.db.get_item(&item.id).unwrap().unwrap();
+        assert!(!got.deleted);
+        assert_eq!(got.creators[0].family_name, "Doe");
+        assert_eq!(got.tags, vec!["rice".to_string()]);
+        assert_eq!(got.collections, vec![col.id.clone()]);
+        assert!(t.db.is_favorite(&item.id).unwrap());
+        assert_eq!(t.db.list_notes(&item.id).unwrap().len(), 1);
+        assert_eq!(t.db.list_attachments(&item.id).unwrap().len(), 1);
+        let anns = t.db.list_annotations(&item.id).unwrap();
+        assert_eq!(anns.len(), 1);
+        assert_eq!(anns[0].chunk_id, Some(chunk_id));
+        assert_eq!(t.db.list_item_chunks(&item.id).unwrap().len(), 1);
+        // Searchable by title again (FTS entry re-added by trigger).
+        let searched =
+            t.db.list_items_keyset(
+                None,
+                10,
+                &ItemFilter {
+                    query: Some("Restorable".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(searched.items.len(), 1);
+        let counts = t.db.sidebar_counts().unwrap();
+        assert_eq!(counts.all, 1);
+        assert_eq!(counts.collections[0].count, 1);
+        assert_eq!(counts.tags[0].count, 1);
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn permanent_delete_removes_everything_and_only_from_trash() {
+        let mut t = TempDb::new();
+        let item = sample("Purge Me", Some("gone"));
+        t.db.insert_item(&item).unwrap();
+        t.db.upsert_note(&Note {
+            id: ulid::Ulid::new().to_string(),
+            item_id: item.id.clone(),
+            body: "bye".into(),
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_000_000,
+        })
+        .unwrap();
+
+        // A live paper cannot be purged, and a ghost cannot be restored.
+        assert!(matches!(
+            t.db.delete_item_permanent(&item.id, 1_700_000_001_000),
+            Err(DbError::ItemNotTrashed(_))
+        ));
+        assert!(matches!(
+            t.db.restore_item(&item.id, 1_700_000_001_000),
+            Err(DbError::ItemNotTrashed(_))
+        ));
+        assert!(matches!(
+            t.db.restore_item("no-such-item", 1_700_000_001_000),
+            Err(DbError::ItemNotFound(_))
+        ));
+        assert!(matches!(
+            t.db.delete_item_permanent("no-such-item", 1_700_000_001_000),
+            Err(DbError::ItemNotFound(_))
+        ));
+        assert!(t.db.get_item(&item.id).unwrap().is_some());
+
+        t.db.delete_item(&item.id, 1_700_000_002_000).unwrap();
+        let entry =
+            t.db.delete_item_permanent(&item.id, 1_700_000_003_000)
+                .unwrap();
+        assert_eq!(entry.op["op"], "purge");
+        assert!(t.db.get_item(&item.id).unwrap().is_none());
+        assert!(t.db.list_trashed_items(None, 10).unwrap().items.is_empty());
+        assert!(t.db.list_notes(&item.id).unwrap().is_empty());
+        // Gone means gone: restoring now is ItemNotFound.
+        assert!(matches!(
+            t.db.restore_item(&item.id, 1_700_000_004_000),
+            Err(DbError::ItemNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn trash_list_pages_most_recent_first() {
+        let mut t = TempDb::new();
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let item = sample(&format!("Trashed {i}"), None);
+            t.db.insert_item(&item).unwrap();
+            t.db.delete_item(&item.id, 1_700_000_000_000 + i * 1000)
+                .unwrap();
+            ids.push(item.id);
+        }
+        let p1 = t.db.list_trashed_items(None, 2).unwrap();
+        assert_eq!(p1.items.len(), 2);
+        assert_eq!(p1.items[0].id, ids[2]);
+        assert_eq!(p1.items[1].id, ids[1]);
+        let cursor = p1.next_cursor.clone().unwrap();
+        let p2 = t.db.list_trashed_items(Some(&cursor), 2).unwrap();
+        assert_eq!(p2.items.len(), 1);
+        assert_eq!(p2.items[0].id, ids[0]);
+        assert!(p2.next_cursor.is_none());
+        assert!(matches!(
+            t.db.list_trashed_items(Some("bogus"), 2),
+            Err(DbError::InvalidCursor(_))
+        ));
+    }
+
+    /// Delete/restore/purge converge on a peer through op replay, in
+    /// order, and an older upsert replayed after a purge does not
+    /// resurrect the paper.
+    #[test]
+    fn trash_ops_replay_on_a_peer() {
+        let mut a = TempDb::new();
+        let mut b = TempDb::new();
+        let item = sample("Synced Trash", Some("sync"));
+        a.db.insert_item(&item).unwrap();
+        a.db.delete_item(&item.id, 1_700_000_001_000).unwrap();
+
+        let ops = a.db.read_ops(None, 100).unwrap();
+        for op in &ops {
+            assert!(b.db.replay_op(op).unwrap());
+        }
+        let got = b.db.get_item(&item.id).unwrap().unwrap();
+        assert!(got.deleted);
+        assert_eq!(got.tags, vec!["sync".to_string()], "relations travel");
+        assert_eq!(b.db.list_trashed_items(None, 10).unwrap().items.len(), 1);
+
+        // Restore on A, replay just the new op on B.
+        let restore = a.db.restore_item(&item.id, 1_700_000_002_000).unwrap();
+        assert!(b.db.replay_op(&restore).unwrap());
+        assert!(!b.db.get_item(&item.id).unwrap().unwrap().deleted);
+        // Replaying it again is an LWW no-op.
+        assert!(!b.db.replay_op(&restore).unwrap());
+
+        // Trash + purge on A; B converges to absence.
+        let del = a.db.delete_item(&item.id, 1_700_000_003_000).unwrap();
+        let purge =
+            a.db.delete_item_permanent(&item.id, 1_700_000_004_000)
+                .unwrap();
+        assert!(b.db.replay_op(&del).unwrap());
+        assert!(b.db.replay_op(&purge).unwrap());
+        assert!(b.db.get_item(&item.id).unwrap().is_none());
+
+        // The original upsert, replayed late, must not resurrect it.
+        assert!(!b.db.replay_op(&ops[0]).unwrap());
+        assert!(b.db.get_item(&item.id).unwrap().is_none());
+    }
+
     #[test]
     fn hlc_is_strictly_increasing_across_reopen() {
         let mut t = TempDb::new();
@@ -2313,8 +2862,11 @@ mod tests {
         assert_eq!(fts[0].0, chunk_id);
     }
 
+    /// Trash semantics (changed from the old hard-cleanup delete): chunks
+    /// and embeddings are PRESERVED so restore is exact, but search must
+    /// not surface a trashed paper. Permanent delete removes them.
     #[test]
-    fn delete_item_removes_chunks_and_vectors() {
+    fn trash_preserves_chunks_but_hides_them_from_search() {
         let mut t = TempDb::new();
         let item = sample("Doomed paper", None);
         t.db.insert_item(&item).unwrap();
@@ -2329,17 +2881,33 @@ mod tests {
 
         t.db.delete_item(&item.id, 1_700_000_000_000).unwrap();
 
-        // No orphan text, no orphan FTS row, no orphan vector.
-        assert!(t.db.get_chunk(chunk_id).unwrap().is_none());
+        // Preserved for restore...
+        assert!(t.db.get_chunk(chunk_id).unwrap().is_some());
+        // ...but invisible to both search legs.
         assert!(
             t.db.fts_chunks("secret", 5).unwrap().is_empty(),
-            "FTS must not keep a deleted item's chunks"
+            "FTS must not surface a trashed item's chunks"
         );
         if t.db.vec_enabled() {
             assert!(
                 t.db.knn_chunks(&e, 5).unwrap().is_empty(),
-                "vector index must not keep a deleted item's embeddings"
+                "KNN must not surface a trashed item's embeddings"
             );
+        }
+
+        // Restore makes it searchable again, embedding included.
+        t.db.restore_item(&item.id, 1_700_000_000_001).unwrap();
+        assert_eq!(t.db.fts_chunks("secret", 5).unwrap().len(), 1);
+        assert_eq!(t.db.knn_chunks(&e, 5).unwrap().len(), 1);
+
+        // Permanent delete (via the trash) removes text + vector for good.
+        t.db.delete_item(&item.id, 1_700_000_000_002).unwrap();
+        t.db.delete_item_permanent(&item.id, 1_700_000_000_003)
+            .unwrap();
+        assert!(t.db.get_chunk(chunk_id).unwrap().is_none());
+        assert!(t.db.fts_chunks("secret", 5).unwrap().is_empty());
+        if t.db.vec_enabled() {
+            assert!(t.db.knn_chunks(&e, 5).unwrap().is_empty());
         }
     }
 

@@ -30,6 +30,7 @@ use gpui_component::clipboard::Clipboard;
 use gpui_component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::input::{Textarea, TextareaState};
+use gpui_component::scroll::ScrollableElement;
 
 use scholara_models::{
     Annotation, Attachment, Collection, DuplicateGroup, ImportReport, Item, ItemFilter, ItemSort,
@@ -59,6 +60,31 @@ gpui::actions!(
 /// Rows fetched per keyset page. The list never loads the whole library.
 const PAGE_SIZE: usize = 50;
 
+/// The settings panel's width, in pixels. `scripts/smoke-test.sh` derives
+/// its click coordinates from this and [`SETTINGS_PANEL_H`]; keep the two
+/// in step.
+const SETTINGS_PANEL_W: f32 = 520.;
+
+/// The settings panel's height at the default 1440x900 window, in pixels.
+///
+/// The sections (appearance, about, updates) plus the header and footer
+/// measure about 725px, so the old 560px cap cut the auto-install card
+/// and hid Close below the fold with no visible scrollbar. 740px shows
+/// everything at 900px tall; shorter windows shrink the panel (see
+/// [`settings_panel_h`]) and the body scrolls between the fixed header
+/// and footer instead.
+const SETTINGS_PANEL_H: f32 = 740.;
+
+/// The settings panel's height for a window `window_h` pixels tall: the
+/// full [`SETTINGS_PANEL_H`] when it fits under the 56px top bar with the
+/// dialog's 24px padding above and below, otherwise whatever is left, so
+/// the footer (and its Close button) is never pushed off-screen.
+fn settings_panel_h(window_h: f32) -> f32 {
+    const TOP_BAR_H: f32 = 56.;
+    const DIALOG_PADDING_H: f32 = 48.;
+    (window_h - TOP_BAR_H - DIALOG_PADDING_H).clamp(0., SETTINGS_PANEL_H)
+}
+
 /// Which sidebar scope is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -68,6 +94,8 @@ pub enum Scope {
     Favorites,
     /// Items that belong to no collection.
     Unfiled,
+    /// Soft-deleted items, waiting to be restored or purged.
+    Trash,
 }
 
 /// The dialog that takes over the workspace while it is open.
@@ -89,6 +117,8 @@ enum Modal {
     Duplicates,
     /// Import a Zotero library.
     ImportZotero,
+    /// Confirm permanently deleting one trashed paper.
+    PurgePaper,
 }
 
 /// What a row of the command palette does.
@@ -234,6 +264,21 @@ pub struct ScholaraApp {
     favorite_task: Option<Task<()>>,
     /// The in-flight delete.
     delete_task: Option<Task<()>>,
+    /// The loaded page(s) of the trash, most recently trashed first.
+    trash_items: Vec<ItemSummary>,
+    /// Keyset cursor for the next trash page, `None` at the end.
+    trash_next_cursor: Option<String>,
+    /// The sidebar's trash count as text: exact when the first page
+    /// holds the whole trash, a lower bound (`50+`) when it does not —
+    /// `SidebarCounts` has no trash total, and paging the whole trash
+    /// just to count it would break the keyset discipline.
+    trash_count_label: String,
+    /// The trashed paper the purge dialog is about: id and title.
+    purge_target: Option<(String, String)>,
+    /// The last failure of the purge dialog.
+    purge_error: Option<String>,
+    /// The in-flight restore or permanent delete.
+    trash_task: Option<Task<()>>,
     /// The command palette's own state: query, highlight and scroll.
     command_state: Entity<CommandState>,
     /// What every command-palette row does, in the order the rows were built.
@@ -406,6 +451,12 @@ impl ScholaraApp {
             note_task: None,
             favorite_task: None,
             delete_task: None,
+            trash_items: Vec::new(),
+            trash_next_cursor: None,
+            trash_count_label: "0".to_string(),
+            purge_target: None,
+            purge_error: None,
+            trash_task: None,
             command_state,
             palette_actions: Vec::new(),
             palette_paper_count: 0,
@@ -447,6 +498,13 @@ impl ScholaraApp {
                     .search
                     .read_with(cx, |state, _| state.value().to_string());
                 this.filter.query = (!value.trim().is_empty()).then(|| value.trim().to_string());
+                // Search looks through the live library; the trash list
+                // is not filtered by it, so typing leaves the trash
+                // instead of showing an unfiltered list under a query.
+                if this.scope == Scope::Trash && this.filter.query.is_some() {
+                    this.scope = Scope::All;
+                    this.workspace = Workspace::Library;
+                }
                 this.reload(cx);
             }
         });
@@ -1108,21 +1166,32 @@ impl ScholaraApp {
                     let counts = store.counts();
                     let collections = store.collections();
                     let page = store.page(None, PAGE_SIZE, &filter);
-                    (counts, collections, page)
+                    // The first trash page rides along: it feeds both
+                    // the sidebar count and the trash view, so neither
+                    // needs a second round trip to be honest.
+                    let trash = store.trash_page(None, PAGE_SIZE);
+                    (counts, collections, page, trash)
                 })
                 .await;
 
             let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
-                let (counts, collections, page) = result;
-                match (counts, collections, page) {
-                    (Ok(counts), Ok(collections), Ok(page)) => {
+                let (counts, collections, page, trash) = result;
+                match (counts, collections, page, trash) {
+                    (Ok(counts), Ok(collections), Ok(page), Ok(trash)) => {
                         this.counts = counts;
                         this.collections = collections;
                         this.items = page.items;
                         this.next_cursor = page.next_cursor;
+                        this.trash_count_label =
+                            trash_count_label(trash.items.len(), trash.next_cursor.is_some());
+                        this.trash_items = trash.items;
+                        this.trash_next_cursor = trash.next_cursor;
                         this.error = None;
                     }
-                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                    (Err(e), _, _, _)
+                    | (_, Err(e), _, _)
+                    | (_, _, Err(e), _)
+                    | (_, _, _, Err(e)) => {
                         this.error = Some(e.to_string());
                     }
                 }
@@ -1162,9 +1231,39 @@ impl ScholaraApp {
         self.load_task = Some(task);
     }
 
-    /// Switch the library scope (All / Favorites / Unfiled).
+    /// Append the next keyset page of the trash.
+    fn load_more_trash(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let Some(cursor) = self.trash_next_cursor.clone() else {
+            return;
+        };
+
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { store.trash_page(Some(&cursor), PAGE_SIZE) })
+                .await;
+
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
+                match result {
+                    Ok(page) => {
+                        this.trash_items.extend(page.items);
+                        this.trash_next_cursor = page.next_cursor;
+                    }
+                    Err(e) => this.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        });
+        self.load_task = Some(task);
+    }
+
+    /// Switch the library scope (All / Favorites / Unfiled / Trash).
     fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
         self.scope = scope;
+        self.workspace = Workspace::Library;
         self.filter.collection_id = None;
         self.filter.tag = None;
         self.filter.favorites = match scope {
@@ -1175,7 +1274,71 @@ impl ScholaraApp {
             Scope::Unfiled => Some(true),
             _ => None,
         };
+        if scope == Scope::Trash {
+            // The inspector describes a live paper; a trashed one is
+            // restored or purged from its card, not inspected.
+            self.selected = None;
+            self.notes.clear();
+            self.annotations.clear();
+            self.attachments.clear();
+        }
         self.reload(cx);
+    }
+
+    /// Restore one trashed paper to the library, through the daemon.
+    fn restore_trashed(&mut self, id: String, title: String, cx: &mut Context<Self>) {
+        let socket = socket_path();
+        let task = cx.spawn(async move |this, cx| {
+            let result = restore_item(&socket, &id).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                Ok(()) => {
+                    this.status_message = format!("Restored “{title}”");
+                    this.reload(cx);
+                }
+                Err(e) => {
+                    this.status_message = format!("Could not restore: {e}");
+                    cx.notify();
+                }
+            });
+        });
+        self.trash_task = Some(task);
+    }
+
+    /// Ask before permanently deleting a trashed paper.
+    ///
+    /// Permanent delete is the one irreversible action in the app —
+    /// the record, its notes and its attachments go for good — so it
+    /// gets the same confirmation dialog as deleting a collection.
+    fn confirm_purge(&mut self, id: String, title: String, cx: &mut Context<Self>) {
+        self.purge_target = Some((id, title));
+        self.purge_error = None;
+        self.modal = Some(Modal::PurgePaper);
+        cx.notify();
+    }
+
+    /// Permanently delete the paper the dialog is about, through the
+    /// daemon. The dialog stays open on failure, with the reason.
+    fn submit_purge(&mut self, cx: &mut Context<Self>) {
+        let Some((id, title)) = self.purge_target.clone() else {
+            return;
+        };
+        let socket = socket_path();
+        let task = cx.spawn(async move |this, cx| {
+            let result = delete_item_permanent(&socket, &id).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                Ok(()) => {
+                    this.status_message = format!("Permanently deleted “{title}”");
+                    this.purge_target = None;
+                    this.modal = None;
+                    this.reload(cx);
+                }
+                Err(e) => {
+                    this.purge_error = Some(format!("Could not delete it permanently: {e}"));
+                    cx.notify();
+                }
+            });
+        });
+        self.trash_task = Some(task);
     }
 
     /// Filter by collection.
@@ -1308,7 +1471,7 @@ impl ScholaraApp {
             let result = delete_item(&socket, &id).await;
             let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
                 Ok(()) => {
-                    this.status_message = format!("Deleted {title}");
+                    this.status_message = format!("Moved “{title}” to the trash");
                     this.selected = None;
                     this.notes.clear();
                     this.annotations.clear();
@@ -1586,13 +1749,16 @@ impl Render for ScholaraApp {
         let modal = self.modal;
         let content = match modal {
             Some(Modal::AddPaper) => self.add_paper_modal(entity.clone(), cx),
-            Some(Modal::Settings) => self.settings_modal(entity.clone(), cx),
+            Some(Modal::Settings) => {
+                self.settings_modal(entity.clone(), window.viewport_size().height.as_f32(), cx)
+            }
             Some(Modal::AttachPdf) => self.attach_pdf_modal(entity.clone(), cx),
             Some(Modal::Sync) => self.sync_modal(entity.clone(), cx),
             Some(Modal::CommandPalette) => self.command_palette_modal(cx),
             Some(Modal::Collection) => self.collection_modal(entity.clone(), cx),
             Some(Modal::Duplicates) => self.duplicates_modal(entity.clone(), cx),
             Some(Modal::ImportZotero) => self.import_zotero_modal(entity.clone(), cx),
+            Some(Modal::PurgePaper) => self.purge_modal(entity.clone(), cx),
             None => div()
                 .flex_1()
                 .flex()
@@ -2048,7 +2214,12 @@ impl ScholaraApp {
     ///
     /// It is a real preferences dialog now: the theme is picked here, the
     /// change is applied at once and written to `settings.json`.
-    fn settings_modal(&self, entity: Entity<ScholaraApp>, cx: &mut Context<Self>) -> Div {
+    fn settings_modal(
+        &self,
+        entity: Entity<ScholaraApp>,
+        window_h: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let version = env!("CARGO_PKG_VERSION");
         let cache_bytes = self
             .pdf
@@ -2274,9 +2445,13 @@ impl ScholaraApp {
                 div()
                     .id("modal-settings")
                     .w_full()
-                    .max_w(px(520.))
-                    .max_h(px(560.))
-                    .overflow_y_scroll()
+                    .max_w(px(SETTINGS_PANEL_W))
+                    // Tall enough for every section at 1440x900, capped
+                    // to the workspace so a short window (or the update
+                    // banner) can never push the footer off-screen: the
+                    // body below scrolls instead.
+                    .h(px(settings_panel_h(window_h)))
+                    .max_h_full()
                     .p(px(20.))
                     .rounded_lg()
                     .bg(palette::panel_bg())
@@ -2288,8 +2463,10 @@ impl ScholaraApp {
                     .child(
                         // The brand mark, big enough to be recognised — the
                         // page fans that make it an open book are hairlines
-                        // at 20 pixels.
+                        // at 20 pixels. The header stays put while the
+                        // sections below it scroll.
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -2326,6 +2503,22 @@ impl ScholaraApp {
                                     ),
                             ),
                     )
+                    .child(
+                        // The sections scroll between the fixed header
+                        // and footer, with a visible scrollbar when a
+                        // short window makes them overflow.
+                        div()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("settings-scroll")
+                                    .size_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(10.))
+                                    .overflow_y_scrollbar()
                     .child(
                         div()
                             .text_size(px(10.))
@@ -2390,9 +2583,14 @@ impl ScholaraApp {
                             .text_size(px(10.))
                             .text_color(palette::text_faint())
                             .child("The theme is remembered in settings.json — it is a preference of this device, not library data.")
+                    ),
+                            ),
                     )
+                    // The footer sits outside the scroll area, so Close
+                    // is reachable at any window height.
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .gap(px(8.))
@@ -2523,6 +2721,94 @@ impl ScholaraApp {
                                 confirm_label,
                                 entity.clone(),
                                 |this, cx| this.submit_collection(cx),
+                            )),
+                    ),
+            )
+    }
+
+    /// The permanent-delete confirmation: the same dialog shape as
+    /// deleting a collection, but the wording says plainly that this
+    /// one cannot be undone.
+    fn purge_modal(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> Div {
+        let title = self
+            .purge_target
+            .as_ref()
+            .map(|(_, title)| title.clone())
+            .unwrap_or_default();
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(palette::app_bg())
+            .p(px(24.))
+            .child(
+                div()
+                    .id("modal-purge-paper")
+                    .w_full()
+                    .max_w(px(520.))
+                    .max_h(px(560.))
+                    .overflow_y_scroll()
+                    .p(px(20.))
+                    .rounded_lg()
+                    .bg(palette::panel_bg())
+                    .border_1()
+                    .border_color(palette::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Delete permanently"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette::text_muted())
+                            .child(format!(
+                                "Delete “{title}” permanently? The record, its notes and its \
+                                 attachments are removed for good. This cannot be undone."
+                            )),
+                    )
+                    .when(self.purge_error.is_some(), |this| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .p(px(8.))
+                                .rounded_md()
+                                .bg(palette::code_bg())
+                                .border_1()
+                                .border_color(palette::border())
+                                .text_size(px(11.))
+                                .text_color(palette::text_muted())
+                                .child(self.purge_error.clone().unwrap_or_default()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .justify_end()
+                            .child(self.action_button(
+                                "btn-cancel-purge",
+                                "Cancel",
+                                entity.clone(),
+                                |this, cx| {
+                                    this.modal = None;
+                                    this.purge_target = None;
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.action_button(
+                                "btn-confirm-purge",
+                                "Delete permanently",
+                                entity.clone(),
+                                |this, cx| this.submit_purge(cx),
                             )),
                     ),
             )
@@ -3364,7 +3650,7 @@ impl ScholaraApp {
         let active_collection = self.filter.collection_id.clone();
         let active_tag = self.filter.tag.clone();
 
-        let scope_row = |id: &str, label: &str, icon: Icon, count: i64, scope: Scope| {
+        let scope_row = |id: &str, label: &str, icon: Icon, count: String, scope: Scope| {
             let entity = entity.clone();
             let active = self.scope == scope;
             div()
@@ -3408,7 +3694,7 @@ impl ScholaraApp {
                     div()
                         .text_size(px(11.))
                         .text_color(palette::text_faint())
-                        .child(count.to_string()),
+                        .child(count),
                 )
                 .on_click(move |_, _window, cx| {
                     entity.update(cx, |this, cx| this.set_scope(scope, cx));
@@ -3618,22 +3904,29 @@ impl ScholaraApp {
                 "scope-all",
                 "All Papers",
                 crate::icons::library(15.),
-                counts.all,
+                counts.all.to_string(),
                 Scope::All,
             ))
             .child(scope_row(
                 "scope-fav",
                 "Favorites",
                 crate::icons::star(15.),
-                counts.favorites,
+                counts.favorites.to_string(),
                 Scope::Favorites,
             ))
             .child(scope_row(
                 "scope-unfiled",
                 "Unfiled",
                 crate::icons::inbox(15.),
-                counts.unfiled,
+                counts.unfiled.to_string(),
                 Scope::Unfiled,
+            ))
+            .child(scope_row(
+                "scope-trash",
+                "Trash",
+                crate::icons::trash(15.),
+                self.trash_count_label.clone(),
+                Scope::Trash,
             ))
             // The records that look like the same paper — Zotero's
             // "duplicate items" view.
@@ -3913,11 +4206,16 @@ impl ScholaraApp {
 
     /// The centre pane: the library list.
     fn library(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> gpui::Div {
+        if self.scope == Scope::Trash {
+            return self.trash_view(entity);
+        }
         let selected_id = self.selected.as_ref().map(|i| i.id.clone());
         let title = match self.scope {
             Scope::All => "Library".to_string(),
             Scope::Favorites => "Favorites".to_string(),
             Scope::Unfiled => "Unfiled".to_string(),
+            // Handled by `trash_view` above.
+            Scope::Trash => "Trash".to_string(),
         };
 
         let cards = self.items.iter().map(|item| {
@@ -4070,6 +4368,211 @@ impl ScholaraApp {
                             .text_size(px(11.))
                             .text_color(palette::text_faint())
                             .child("Add a paper, or import a Zotero export, to fill your library."),
+                    ),
+            );
+        }
+
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(div().w_full().border_b_1().border_color(palette::border()))
+            .child(body)
+    }
+
+    /// The centre pane in the Trash scope: trashed papers, most
+    /// recently trashed first, each with Restore and Delete
+    /// permanently. Permanent delete asks first (see `purge_modal`).
+    fn trash_view(&self, entity: Entity<ScholaraApp>) -> gpui::Div {
+        let cards = self.trash_items.iter().map(|item| {
+            let restore_entity = entity.clone();
+            let purge_entity = entity.clone();
+            let id = item.id.clone();
+            let title = item.title.clone();
+            let purge_id = id.clone();
+            let purge_title = title.clone();
+            div()
+                .id(format!("trash-item-{id}"))
+                .w_full()
+                .p(px(12.))
+                .mb(px(8.))
+                .rounded_lg()
+                .bg(palette::card_bg())
+                .border_1()
+                .border_color(palette::border())
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette::text())
+                        .line_height(px(18.))
+                        .line_clamp(2)
+                        .child(item.title.clone()),
+                )
+                .child(
+                    div()
+                        .mt(px(4.))
+                        .text_size(px(11.))
+                        .text_color(palette::text_muted())
+                        .truncate()
+                        .child(item_meta(item)),
+                )
+                .child(
+                    div()
+                        .mt(px(6.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(11.))
+                                .text_color(palette::text_faint())
+                                .truncate()
+                                .child(format!("Trashed {}", trashed_date(item.updated_at))),
+                        )
+                        .child(
+                            div()
+                                .id(format!("btn-restore-{id}"))
+                                .h(px(28.))
+                                .px(px(10.))
+                                .rounded_md()
+                                .flex_shrink_0()
+                                .bg(palette::button_bg())
+                                .hover(|style| style.bg(palette::button_hover_bg()))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.))
+                                .text_color(palette::text())
+                                .cursor_pointer()
+                                .child("Restore")
+                                .on_click(move |_, _window, cx| {
+                                    restore_entity.update(cx, |this, cx| {
+                                        this.restore_trashed(id.clone(), title.clone(), cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(format!("btn-purge-{purge_id}"))
+                                .h(px(28.))
+                                .px(px(10.))
+                                .rounded_md()
+                                .flex_shrink_0()
+                                .bg(palette::button_bg())
+                                .hover(|style| style.bg(palette::button_hover_bg()))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.))
+                                .text_color(palette::accent())
+                                .cursor_pointer()
+                                .child("Delete permanently")
+                                .on_click(move |_, _window, cx| {
+                                    purge_entity.update(cx, |this, cx| {
+                                        this.confirm_purge(
+                                            purge_id.clone(),
+                                            purge_title.clone(),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
+                )
+        });
+
+        let header = div()
+            .h(px(44.))
+            .px(px(16.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::BOLD)
+                    .min_w(px(0.))
+                    .truncate()
+                    .child(format!("Trash · {} papers", self.trash_count_label)),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(palette::text_faint())
+                    .flex_shrink_0()
+                    .child("Restore brings a paper back; permanent delete cannot be undone."),
+            );
+
+        let mut body = div()
+            .id("trash-scroll")
+            .flex_1()
+            .overflow_y_scroll()
+            .p(px(16.))
+            .child(div().w_full().max_w(px(720.)).children(cards).when(
+                self.trash_next_cursor.is_some(),
+                |this| {
+                    let entity = entity.clone();
+                    this.child(
+                        div()
+                            .id("trash-load-more")
+                            .mt(px(4.))
+                            .px(px(12.))
+                            .h(px(30.))
+                            .rounded_md()
+                            .bg(palette::button_bg())
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(palette::text_muted())
+                            .child("Load more")
+                            .on_click(move |_, _window, cx| {
+                                entity.update(cx, |this, cx| this.load_more_trash(cx));
+                            }),
+                    )
+                },
+            ));
+
+        if self.trash_items.is_empty() {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(12.))
+                    .py(px(48.))
+                    .child(
+                        div()
+                            .size(px(56.))
+                            .rounded_lg()
+                            .bg(palette::logo_badge_bg())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(palette::text_muted())
+                            .child(crate::icons::trash(28.)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(palette::text_muted())
+                            .child("The trash is empty."),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette::text_faint())
+                            .child(
+                                "Papers you delete land here first, so a misclick is never final.",
+                            ),
                     ),
             );
         }
@@ -4660,7 +5163,7 @@ async fn set_favorite(socket: &Path, id: &str, favorite: bool) -> Result<(), Str
     .map(|_| ())
 }
 
-/// Delete a paper.
+/// Delete a paper (move it to the trash).
 async fn delete_item(socket: &Path, id: &str) -> Result<(), String> {
     daemon_request(
         socket,
@@ -4669,6 +5172,57 @@ async fn delete_item(socket: &Path, id: &str) -> Result<(), String> {
     )
     .await
     .map(|_| ())
+}
+
+/// Restore a trashed paper to the library.
+async fn restore_item(socket: &Path, id: &str) -> Result<(), String> {
+    daemon_request(
+        socket,
+        "library.restore",
+        serde_json::json!({ "id": id, "now_millis": now_millis() }),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Permanently delete a trashed paper. Trash-only on the daemon side.
+async fn delete_item_permanent(socket: &Path, id: &str) -> Result<(), String> {
+    daemon_request(
+        socket,
+        "library.delete_permanent",
+        serde_json::json!({ "id": id, "now_millis": now_millis() }),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// The sidebar's trash count: the exact number when the first keyset
+/// page holds the whole trash, otherwise an honest lower bound.
+fn trash_count_label(first_page_len: usize, has_more: bool) -> String {
+    if has_more {
+        format!("{first_page_len}+")
+    } else {
+        first_page_len.to_string()
+    }
+}
+
+/// The UTC date a paper was trashed, `YYYY-MM-DD`, from its
+/// `updated_at` millis. No date crate rides along for one label: the
+/// civil-from-days conversion is a few lines of arithmetic.
+fn trashed_date(now_millis: i64) -> String {
+    let days = now_millis.div_euclid(86_400_000);
+    // Howard Hinnant's civil_from_days, shifted so day 0 is 1970-01-01.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// Create or rename a collection.
@@ -4784,7 +5338,10 @@ fn ulid() -> String {
 
 #[cfg(test)]
 mod citation_tests {
-    use super::{citation_text, palette_list_max_h};
+    use super::{
+        SETTINGS_PANEL_H, citation_text, palette_list_max_h, settings_panel_h, trash_count_label,
+        trashed_date,
+    };
     use scholara_models::{Creator, ItemType};
 
     fn creator(family: &str, given: &str) -> Creator {
@@ -4821,6 +5378,38 @@ mod citation_tests {
         assert!(palette_list_max_h(5, 7) > palette_list_max_h(4, 7));
         // ...but a large library scrolls instead of filling the window.
         assert_eq!(palette_list_max_h(500, 7), 540.);
+    }
+
+    #[test]
+    fn settings_panel_fits_the_default_window_and_shrinks_below_it() {
+        // The default 1440x900 window gets the full panel, which is tall
+        // enough for every section plus Close (the old 560px cap was not).
+        assert_eq!(settings_panel_h(900.), SETTINGS_PANEL_H);
+        // A taller window does not stretch the panel further.
+        assert_eq!(settings_panel_h(1200.), SETTINGS_PANEL_H);
+        // A shorter window shrinks the panel to the space under the top
+        // bar and dialog padding, so the footer stays on-screen and the
+        // body scrolls instead.
+        assert_eq!(settings_panel_h(700.), 700. - 56. - 48.);
+        assert_eq!(settings_panel_h(100.), 0.);
+    }
+
+    #[test]
+    fn trash_count_is_exact_or_an_honest_lower_bound() {
+        assert_eq!(trash_count_label(0, false), "0");
+        assert_eq!(trash_count_label(3, false), "3");
+        assert_eq!(trash_count_label(50, true), "50+");
+    }
+
+    #[test]
+    fn trashed_date_is_the_utc_calendar_date() {
+        assert_eq!(trashed_date(0), "1970-01-01");
+        // 2023-11-14T22:13:20Z, and the last millisecond of that day.
+        assert_eq!(trashed_date(1_700_000_000_000), "2023-11-14");
+        assert_eq!(trashed_date(1_700_006_399_999), "2023-11-14");
+        assert_eq!(trashed_date(1_700_006_400_000), "2023-11-15");
+        // A leap day.
+        assert_eq!(trashed_date(1_709_164_800_000), "2024-02-29");
     }
 
     #[test]

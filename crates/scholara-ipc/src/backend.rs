@@ -58,8 +58,26 @@ pub trait LibraryBackend: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Page<ItemSummary>, BackendError>>;
     /// One item by id, or `None`.
     fn get_item<'a>(&'a self, id: String) -> BoxFuture<'a, Result<Option<Item>, BackendError>>;
-    /// Soft-delete an item.
+    /// Soft-delete an item (move it to the trash).
     fn delete_item<'a>(
+        &'a self,
+        id: String,
+        now_millis: i64,
+    ) -> BoxFuture<'a, Result<OpLogEntry, BackendError>>;
+    /// One keyset page of the trash, most recently trashed first.
+    fn list_trashed_items<'a>(
+        &'a self,
+        cursor: Option<String>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Page<ItemSummary>, BackendError>>;
+    /// Restore a trashed item.
+    fn restore_item<'a>(
+        &'a self,
+        id: String,
+        now_millis: i64,
+    ) -> BoxFuture<'a, Result<OpLogEntry, BackendError>>;
+    /// Permanently delete a trashed item.
+    fn delete_item_permanent<'a>(
         &'a self,
         id: String,
         now_millis: i64,
@@ -137,6 +155,51 @@ impl LibraryBackend for LocalBackend {
             let entry = tokio::task::spawn_blocking(move || engine.delete_item(&id, now_millis))
                 .await
                 .map_err(CoreError::Task)??;
+            Ok(entry)
+        })
+    }
+
+    fn list_trashed_items<'a>(
+        &'a self,
+        cursor: Option<String>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Page<ItemSummary>, BackendError>> {
+        let engine = self.engine.clone();
+        Box::pin(async move {
+            let page = tokio::task::spawn_blocking(move || {
+                engine.list_trashed_items(cursor.as_deref(), limit)
+            })
+            .await
+            .map_err(CoreError::Task)??;
+            Ok(page)
+        })
+    }
+
+    fn restore_item<'a>(
+        &'a self,
+        id: String,
+        now_millis: i64,
+    ) -> BoxFuture<'a, Result<OpLogEntry, BackendError>> {
+        let engine = self.engine.clone();
+        Box::pin(async move {
+            let entry = tokio::task::spawn_blocking(move || engine.restore_item(&id, now_millis))
+                .await
+                .map_err(CoreError::Task)??;
+            Ok(entry)
+        })
+    }
+
+    fn delete_item_permanent<'a>(
+        &'a self,
+        id: String,
+        now_millis: i64,
+    ) -> BoxFuture<'a, Result<OpLogEntry, BackendError>> {
+        let engine = self.engine.clone();
+        Box::pin(async move {
+            let entry =
+                tokio::task::spawn_blocking(move || engine.delete_item_permanent(&id, now_millis))
+                    .await
+                    .map_err(CoreError::Task)??;
             Ok(entry)
         })
     }
@@ -259,6 +322,54 @@ impl LibraryBackend for IpcBackend {
             let v = self
                 .call(
                     "library.delete",
+                    serde_json::json!({ "id": id, "now_millis": now_millis }),
+                )
+                .await?;
+            Ok(serde_json::from_value(v)?)
+        })
+    }
+
+    fn list_trashed_items<'a>(
+        &'a self,
+        cursor: Option<String>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Page<ItemSummary>, BackendError>> {
+        Box::pin(async move {
+            let v = self
+                .call(
+                    "library.trash",
+                    serde_json::json!({ "cursor": cursor, "limit": limit }),
+                )
+                .await?;
+            Ok(serde_json::from_value(v)?)
+        })
+    }
+
+    fn restore_item<'a>(
+        &'a self,
+        id: String,
+        now_millis: i64,
+    ) -> BoxFuture<'a, Result<OpLogEntry, BackendError>> {
+        Box::pin(async move {
+            let v = self
+                .call(
+                    "library.restore",
+                    serde_json::json!({ "id": id, "now_millis": now_millis }),
+                )
+                .await?;
+            Ok(serde_json::from_value(v)?)
+        })
+    }
+
+    fn delete_item_permanent<'a>(
+        &'a self,
+        id: String,
+        now_millis: i64,
+    ) -> BoxFuture<'a, Result<OpLogEntry, BackendError>> {
+        Box::pin(async move {
+            let v = self
+                .call(
+                    "library.delete_permanent",
                     serde_json::json!({ "id": id, "now_millis": now_millis }),
                 )
                 .await?;
@@ -401,7 +512,7 @@ mod tests {
         assert_eq!(got.title, "Over the wire");
         assert_eq!(got.year, Some(2024));
 
-        // delete
+        // delete -> trash
         let del = backend
             .delete_item(item.id.clone(), 1_700_000_001_000)
             .await
@@ -412,6 +523,56 @@ mod tests {
             .await
             .unwrap();
         assert!(page.items.is_empty(), "deleted item must not come back");
+        let trash = backend.list_trashed_items(None, 10).await.unwrap();
+        assert_eq!(trash.items.len(), 1);
+        assert_eq!(trash.items[0].id, item.id);
+
+        // restore brings it back; restoring again errors.
+        backend
+            .restore_item(item.id.clone(), 1_700_000_002_000)
+            .await
+            .unwrap();
+        assert!(
+            backend
+                .list_trashed_items(None, 10)
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        assert!(
+            backend
+                .restore_item(item.id.clone(), 1_700_000_002_001)
+                .await
+                .is_err(),
+            "restoring a live item must error"
+        );
+
+        // permanent delete is trash-only, then gone for good.
+        assert!(
+            backend
+                .delete_item_permanent(item.id.clone(), 1_700_000_003_000)
+                .await
+                .is_err(),
+            "purging a live item must error"
+        );
+        backend
+            .delete_item(item.id.clone(), 1_700_000_003_001)
+            .await
+            .unwrap();
+        backend
+            .delete_item_permanent(item.id.clone(), 1_700_000_003_002)
+            .await
+            .unwrap();
+        assert!(backend.get_item(item.id.clone()).await.unwrap().is_none());
+        assert!(
+            backend
+                .list_trashed_items(None, 10)
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
     }
 
     /// A missing item is `None`, not an error.

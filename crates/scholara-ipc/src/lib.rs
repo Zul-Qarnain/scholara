@@ -5,6 +5,7 @@
 //!
 //! Frame: `u32` little-endian length + UTF-8 JSON (cap 64 MiB). Methods:
 //! `library.list`, `library.upsert`, `library.get_item`, `library.delete`,
+//! `library.trash`, `library.restore`, `library.delete_permanent`,
 //! `library.collections.upsert`, `library.collections.delete`,
 //! `library.duplicates`, `library.annotation.upsert`, `library.annotations.list`, `library.item_chunks`,
 //! `library.favorite.set`, `library.note.upsert`, `library.attachment.add`,
@@ -285,6 +286,9 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         "library.favorite.set" => favorite_set_frame(req, engine).await,
         "library.collections.delete" => collection_delete_frame(req, engine).await,
         "library.duplicates" => duplicates_frame(req, engine).await,
+        "library.trash" | "library.restore" | "library.delete_permanent" => {
+            trash_frame(req, engine).await
+        }
         "library.zotero.import" => zotero_import_frame(req, engine).await,
         "library.note.upsert" => note_upsert_frame(req, engine).await,
         "library.attachment.add" => attachment_add_frame(req, engine).await,
@@ -471,6 +475,62 @@ async fn duplicates_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<V
     let res = tokio::task::spawn_blocking(move || eng.find_duplicates()).await;
     Ok(match res {
         Ok(Ok(groups)) => ok(&req.id, serde_json::to_value(groups)?),
+        Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for the trash methods.
+///
+/// - `library.trash` — params `{cursor?, limit?}`, result is a
+///   `Page<ItemSummary>` of trashed items, most recently trashed first
+///   (same envelope as `library.list`).
+/// - `library.restore` — params `{id, now_millis}`, result is the
+///   `OpLogEntry` of the restore op.
+/// - `library.delete_permanent` — params `{id, now_millis}`, result is
+///   the `OpLogEntry` of the purge op. Trash-only: a live or missing id
+///   is an RPC error (`-32000`), never a silent no-op.
+async fn trash_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
+    let eng = Arc::clone(engine);
+    if req.method == "library.trash" {
+        let cursor: Option<String> = req
+            .params
+            .get("cursor")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let limit: usize = req
+            .params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(50) as usize;
+        let res =
+            tokio::task::spawn_blocking(move || eng.list_trashed_items(cursor.as_deref(), limit))
+                .await;
+        return Ok(match res {
+            Ok(Ok(page)) => ok(&req.id, serde_json::to_value(page)?),
+            Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+            Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+        });
+    }
+    let (Some(id), Some(now)) = (
+        req.params.get("id").and_then(Value::as_str),
+        req.params.get("now_millis").and_then(Value::as_i64),
+    ) else {
+        return Ok(bad_params(&req.id, "need id + now_millis"));
+    };
+    let id = id.to_owned();
+    let restore = req.method == "library.restore";
+    // SQLite on the blocking pool: never block a Tokio worker (AGENTS.md).
+    let res = tokio::task::spawn_blocking(move || {
+        if restore {
+            eng.restore_item(&id, now)
+        } else {
+            eng.delete_item_permanent(&id, now)
+        }
+    })
+    .await;
+    Ok(match res {
+        Ok(Ok(entry)) => ok(&req.id, serde_json::to_value(entry)?),
         Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
         Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
     })
@@ -914,6 +974,92 @@ mod tests {
         assert!(matches!(err, IpcError::Rpc { code: -32602, .. }));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The trash methods over the socket: method names, params and result
+    /// shapes are the contract the desktop app / CLI will wire against.
+    #[tokio::test]
+    async fn trash_methods_round_trip() {
+        let sock = tmp_sock("trash");
+        let engine = Arc::new(AppEngine::open(tmp_db()).unwrap());
+        let item = Item::new(ItemType::Book, "Trash Over IPC", 1_700_000_000_000).unwrap();
+        engine.upsert_item(&item).unwrap();
+        let engine2 = engine.clone();
+        let sock2 = sock.clone();
+        tokio::spawn(async move { serve(&sock2, engine2).await });
+        let mut c = None;
+        for _ in 0..50 {
+            if let Ok(cl) = Client::connect(&sock).await {
+                c = Some(cl);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let mut c = c.expect("server bound");
+
+        // Restoring a live item and purging one are errors, not no-ops.
+        let err = c
+            .request(
+                "library.restore",
+                json!({"id": item.id, "now_millis": 1_700_000_001_000i64}),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IpcError::Rpc { code: -32000, .. }));
+        // Missing params are a params error.
+        let err = c
+            .request("library.restore", json!({"id": item.id}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IpcError::Rpc { code: -32602, .. }));
+
+        c.request(
+            "library.delete",
+            json!({"id": item.id, "now_millis": 1_700_000_001_000i64}),
+        )
+        .await
+        .unwrap();
+        let trash = c
+            .request("library.trash", json!({"limit": 10}))
+            .await
+            .unwrap();
+        let items = trash["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], item.id);
+        assert_eq!(items[0]["title"], "Trash Over IPC");
+        assert_eq!(items[0]["updated_at"], 1_700_000_001_000i64);
+        assert!(trash["next_cursor"].is_null());
+
+        let entry = c
+            .request(
+                "library.restore",
+                json!({"id": item.id, "now_millis": 1_700_000_002_000i64}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(entry["op"]["op"], "restore");
+        let trash = c.request("library.trash", json!({})).await.unwrap();
+        assert!(trash["items"].as_array().unwrap().is_empty());
+
+        c.request(
+            "library.delete",
+            json!({"id": item.id, "now_millis": 1_700_000_003_000i64}),
+        )
+        .await
+        .unwrap();
+        let entry = c
+            .request(
+                "library.delete_permanent",
+                json!({"id": item.id, "now_millis": 1_700_000_004_000i64}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(entry["op"]["op"], "purge");
+        let got = c
+            .request("library.get_item", json!({"id": item.id}))
+            .await
+            .unwrap();
+        assert!(got.is_null());
     }
 
     /// The Zotero import, end to end over the socket.

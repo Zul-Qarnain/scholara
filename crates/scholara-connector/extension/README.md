@@ -2,7 +2,10 @@
 
 One-click save of the current page into your local Scholara library.
 The extension talks only to your own `scholara-connector` on
-`127.0.0.1` — nothing is sent anywhere else.
+`127.0.0.1`. When the page carries a DOI or arXiv id, the connector
+may look that identifier up on CrossRef / arXiv to fill in metadata
+(authors, year, abstract) — if that lookup fails or you are offline,
+the save still lands exactly as submitted.
 
 ## Run the connector
 
@@ -30,11 +33,14 @@ Add-on…** → pick `manifest.json` in this directory.
 ## What it saves
 
 - Title and URL of the active tab (editable before saving).
+- The page's `citation_doi` / `citation_arxiv_id` meta tags, when it
+  has them, so the connector can resolve full metadata.
 - arXiv abs/pdf pages are saved as preprints, with the year taken from
   the arXiv id; doi.org links as journal articles; everything else as
   a web page.
-- The connector resolves metadata it can (identifiers in the URL are
-  passed through as the item's URL).
+- The connector also detects a DOI/arXiv id in the saved URL itself,
+  resolves it, and fills only the fields the save left missing —
+  submitted values always win.
 
 ## Notes
 

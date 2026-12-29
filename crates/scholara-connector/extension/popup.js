@@ -1,7 +1,9 @@
 // Save the active tab to the local scholara-connector (POST /v1/save).
-// The connector contract: {title, url?, item_type?, year?} with
-// `Authorization: Bearer <token>`; item_type uses the library's own
-// spellings (preprint, journal_article, …), omitted means web_page.
+// The connector contract: {title, url?, item_type?, year?, doi?,
+// arxiv_id?} with `Authorization: Bearer <token>`; item_type uses the
+// library's own spellings (preprint, journal_article, …), omitted means
+// web_page. When the page carries citation meta tags, the DOI / arXiv id
+// rides along so the connector can resolve full metadata for the save.
 
 const DEFAULT_SERVER = "http://127.0.0.1:21984";
 
@@ -27,6 +29,31 @@ function detect(url) {
   return {};
 }
 
+// Identifiers harvested from the page's citation meta tags, when present.
+let pageIds = {};
+
+// Read citation_doi / citation_arxiv_id from the active tab. Runs in the
+// page via the scripting API (activeTab grants access for this click);
+// restricted pages (chrome://, the web store, …) simply yield nothing.
+async function readCitationIds(tabId) {
+  try {
+    const [hit] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const meta = (name) =>
+          document
+            .querySelector(`meta[name="${name}" i]`)
+            ?.getAttribute("content")
+            ?.trim() || undefined;
+        return { doi: meta("citation_doi"), arxiv_id: meta("citation_arxiv_id") };
+      },
+    });
+    return hit?.result || {};
+  } catch {
+    return {};
+  }
+}
+
 async function init() {
   const saved = await chrome.storage.local.get(["server", "token"]);
   $("server").value = saved.server || DEFAULT_SERVER;
@@ -37,6 +64,7 @@ async function init() {
     // textContent/value only — page data is never injected as HTML.
     $("title").value = tab.title || "";
     $("url").value = tab.url || "";
+    if (tab.id !== undefined) pageIds = await readCitationIds(tab.id);
   }
   $("title").focus();
   $("title").select();
@@ -52,7 +80,13 @@ $("save").addEventListener("click", async () => {
   if (!token) return setStatus("Bearer token is required (see the connector console).", "err");
 
   await chrome.storage.local.set({ server, token });
-  const body = { title, url: url || undefined, ...detect(url) };
+  const body = {
+    title,
+    url: url || undefined,
+    ...detect(url),
+    doi: pageIds.doi || undefined,
+    arxiv_id: pageIds.arxiv_id || undefined,
+  };
   setStatus("Saving…");
   try {
     const resp = await fetch(`${server}/v1/save`, {

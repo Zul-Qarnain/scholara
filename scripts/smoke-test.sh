@@ -55,6 +55,13 @@ say "Seeding the test library"
   --author "Kuhn, Thomas S." >/dev/null
 "$ROOT/target/release/scholara" --db "$LIB" --standalone collection \
   "Machine Learning" >/dev/null
+# One paper in the trash, so the Trash view shows a real card with its
+# Restore / Delete permanently actions instead of the empty state. The
+# add reply is compact JSON; the id is its first field.
+TRASHED_ID="$("$ROOT/target/release/scholara" --db "$LIB" --standalone add \
+  "A Trashed Paper About Widgets" --kind preprint --year 2020 \
+  --author "Doe, Jane" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+"$ROOT/target/release/scholara" --db "$LIB" --standalone delete "$TRASHED_ID" >/dev/null
 
 # ------------------------------------------------------------------- window --
 say "Starting the display"
@@ -136,6 +143,19 @@ xdotool mousemove "$CARD_X" "$CARD_Y" click 1 2>/dev/null || true
 sleep 2
 shot 02-inspector
 
+# The Trash row in the sidebar's Library section. Derived from app.rs:
+# the 56 px top bar (no status line yet), the sidebar's 12 px padding,
+# the "LIBRARY" label (8 px margin, ~14 px line, 4 px margin, 2 px gap),
+# then 30 px scope rows with 2 px gaps — All Papers, Favorites, Unfiled,
+# Trash. The Trash row's centre is therefore about 56 + 40 + 3*32 + 15
+# = 207 px below the window top, and the sidebar is 248 px wide.
+TRASH_X=$((X + 124))
+TRASH_Y=$((Y + 207))
+echo "    the Trash row is at ${TRASH_X},${TRASH_Y}"
+xdotool mousemove "$TRASH_X" "$TRASH_Y" click 1 2>/dev/null || true
+sleep 2
+shot 03-trash
+
 # The gear is the last thing in the top bar, so it sits against the right
 # edge: 32 px wide, with 16 px of bar padding around it.
 GEAR_X=$((X + WIDTH - 32))
@@ -152,18 +172,29 @@ IMPORT_Y=$((Y + 28))
 PALETTE_X=$((X + WIDTH - 280))
 PALETTE_Y=$((Y + 28))
 
-# The settings dialog is a 560 px panel centred in the workspace below the
-# top bar, and the Parchment row is 185 px below the top of that panel.
-# The "Use" label of the row is 498 px from the left edge of the panel.
-PANEL_W=560
-PANEL_H=492
-PARCHMENT_X=$((X + (WIDTH - PANEL_W) / 2 + 498))
-PARCHMENT_Y=$((Y + 56 + (HEIGHT - 56 - PANEL_H) / 2 + 185))
+# The settings panel is SETTINGS_PANEL_W x SETTINGS_PANEL_H (520x740, in
+# crates/scholara-ui/src/app.rs), centred in the workspace below the 56 px
+# top bar with 24 px of dialog padding around it. At the default 1440x900
+# window its top-left corner is therefore (460, 108). The old constants
+# here (560x492) put the Parchment click 33 px too low, on the Ink row.
+TOP_BAR_H=56
+DIALOG_PAD=24
+PANEL_W=520
+PANEL_H=740
+PANEL_LEFT=$((X + (WIDTH - PANEL_W) / 2))
+PANEL_TOP=$((Y + TOP_BAR_H + DIALOG_PAD + (HEIGHT - TOP_BAR_H - 2 * DIALOG_PAD - PANEL_H) / 2))
+# The Parchment row's centre is 186 px below the panel top: 20 px panel
+# padding + 44 px header + 10 px gap + ~17 px "APPEARANCE" label + 10 px
+# gap + the 53 px Midnight row + 6 px gap + half the 53 px Parchment row.
+# Clicking the row's horizontal centre selects the theme just as the
+# "Use" label at its right edge does.
+PARCHMENT_X=$((PANEL_LEFT + PANEL_W / 2))
+PARCHMENT_Y=$((PANEL_TOP + 186))
 
 # The Zotero import dialog.
 xdotool mousemove "$IMPORT_X" "$IMPORT_Y" click 1 2>/dev/null || true
 sleep 2
-shot 03-import
+shot 04-import
 
 # The import dialog is closed again, so the command palette can open: the
 # "Close" button sits at the bottom of the panel, measured from the rendered
@@ -179,18 +210,25 @@ sleep 1
 # dialog has to be on the screen.
 xdotool mousemove "$GEAR_X" "$GEAR_Y" click 1 2>/dev/null || true
 sleep 2
-shot 04-settings
+shot 05-settings
 
 # The light scheme, to prove the picker really repaints the app.
+echo "    the Parchment row is at ${PARCHMENT_X},${PARCHMENT_Y}"
 xdotool mousemove "$PARCHMENT_X" "$PARCHMENT_Y" click 1 2>/dev/null || true
 sleep 2
-shot 05-parchment
+shot 06-parchment
 
-# The settings dialog is closed again, so the command palette can open: the
-# "Close" button sits at the bottom of the panel, measured from the rendered
-# window.
-SETTINGS_CLOSE_X=$((X + 905))
-SETTINGS_CLOSE_Y=$((Y + 698))
+# The settings dialog is closed again, so the command palette can open.
+# "Close" is the rightmost button in the panel's fixed footer: its centre
+# is 49 px from the panel's right edge (20 px panel padding + half the
+# 55 px button) and 36 px above the panel's bottom edge (20 px padding +
+# half the 32 px button). Picking Parchment first adds a 24 px status
+# line under the top bar ("Theme: Parchment"), which shrinks the
+# workspace and moves the centred panel 12 px down, so the click is
+# derived from the shifted panel top. The old fixed (905, 698) landed on
+# the "Check for updates" toggle instead of closing the dialog.
+SETTINGS_CLOSE_X=$((PANEL_LEFT + PANEL_W - 49))
+SETTINGS_CLOSE_Y=$((PANEL_TOP + 12 + PANEL_H - 36))
 echo "    the settings dialog closes at ${SETTINGS_CLOSE_X},${SETTINGS_CLOSE_Y}"
 xdotool mousemove "$SETTINGS_CLOSE_X" "$SETTINGS_CLOSE_Y" click 1 2>/dev/null || true
 sleep 1
@@ -201,9 +239,9 @@ sleep 1
 echo "    the palette button is at ${PALETTE_X},${PALETTE_Y}"
 xdotool mousemove "$PALETTE_X" "$PALETTE_Y" click 1 2>/dev/null || true
 sleep 2
-shot 06-palette
+shot 07-palette
 
-if cmp -s "$OUT_DIR/01-library.png" "$OUT_DIR/04-settings.png"; then
+if cmp -s "$OUT_DIR/01-library.png" "$OUT_DIR/05-settings.png"; then
   echo "the settings dialog did not open -- the click on the gear missed" >&2
   exit 1
 fi

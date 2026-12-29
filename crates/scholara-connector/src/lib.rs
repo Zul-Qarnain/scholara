@@ -5,7 +5,13 @@
 //! Everything under `/v1/*` needs `Authorization: Bearer <token>` (or
 //! `?token=` for `EventSource`, which cannot set headers).
 //!
-//! - `POST /v1/save` — one-click paper save `{title, url?, item_type?, year?}`
+//! - `POST /v1/save` — one-click paper save
+//!   `{title?, url?, item_type?, year?, doi?, arxiv_id?}`. When a DOI or
+//!   arXiv id is supplied — or detected in the URL/title — metadata is
+//!   resolved through `scholara-ingest` (CrossRef / arXiv) and fills the
+//!   fields the payload left missing; a resolver failure or offline
+//!   network saves the payload exactly as submitted. The response adds
+//!   `enriched: bool` and the stored `doi`.
 //! - `GET /v1/search?query=&limit=` — keyset page as JSON
 //! - `GET /v1/items/:id` / `DELETE /v1/items/:id` — fetch / tombstone one item
 //! - `POST /v1/export` — `{ids: [...]}` → BibLaTeX download
@@ -27,6 +33,10 @@ use axum::{
     routing::{get, post},
 };
 use scholara_core::AppEngine;
+use scholara_ingest::resolvers::{
+    Identifier, MetadataEnricher, ResolverBases, extract_identifier, normalize_arxiv_id,
+    normalize_doi,
+};
 use scholara_ipc::backend::{BackendError, LibraryBackend, LocalBackend};
 use scholara_models::{Item, ItemFilter, ItemType, deep_link};
 use serde::Deserialize;
@@ -56,6 +66,7 @@ const LOGO_SVG: &str = include_str!("../../../assets/logo.svg");
 pub struct ApiState {
     backend: Arc<dyn LibraryBackend>,
     bearer: String,
+    enricher: MetadataEnricher,
 }
 
 struct AppErr {
@@ -113,9 +124,24 @@ pub fn app(engine: Arc<AppEngine>, bearer: String) -> Router {
 }
 
 /// Build the router over any backend. `bearer` is the exact token clients
-/// must present.
+/// must present. Metadata enrichment resolves against the production
+/// CrossRef / arXiv endpoints.
 pub fn app_with_backend(backend: Arc<dyn LibraryBackend>, bearer: String) -> Router {
-    let state = Arc::new(ApiState { backend, bearer });
+    app_with_backend_and_resolvers(backend, bearer, ResolverBases::default())
+}
+
+/// Like [`app_with_backend`], with explicit resolver endpoints — tests
+/// point these at a mock server so no live network is ever touched.
+pub fn app_with_backend_and_resolvers(
+    backend: Arc<dyn LibraryBackend>,
+    bearer: String,
+    bases: ResolverBases,
+) -> Router {
+    let state = Arc::new(ApiState {
+        backend,
+        bearer,
+        enricher: MetadataEnricher::new(bases),
+    });
     let protected = Router::new()
         .route("/v1/save", post(save))
         .route("/v1/search", get(search))
@@ -183,36 +209,98 @@ async fn health() -> Json<Value> {
 
 #[derive(Debug, Deserialize)]
 struct SaveBody {
-    title: String,
+    /// Optional only when `doi`/`arxiv_id` (or an identifier in the URL)
+    /// resolves to a title; otherwise a blank title is a 400, as before.
+    #[serde(default)]
+    title: Option<String>,
     url: Option<String>,
     item_type: Option<String>,
     year: Option<i32>,
+    /// Explicit DOI (bare, `doi:`-prefixed, or a doi.org URL).
+    doi: Option<String>,
+    /// Explicit arXiv id (bare, `arxiv:`-prefixed, or an arxiv.org URL).
+    arxiv_id: Option<String>,
+}
+
+/// The identifier a save payload carries: explicit fields first, then
+/// whatever the URL or title text contains.
+fn payload_identifier(b: &SaveBody) -> Option<Identifier> {
+    if let Some(doi) = b.doi.as_deref().and_then(normalize_doi) {
+        return Some(Identifier::Doi(doi));
+    }
+    if let Some(id) = b.arxiv_id.as_deref().and_then(normalize_arxiv_id) {
+        return Some(Identifier::Arxiv(id));
+    }
+    b.url
+        .as_deref()
+        .and_then(extract_identifier)
+        .or_else(|| b.title.as_deref().and_then(extract_identifier))
 }
 
 async fn save(
     State(st): State<Arc<ApiState>>,
     Json(b): Json<SaveBody>,
 ) -> Result<Json<Value>, AppErr> {
-    let title = b.title.trim().to_owned();
-    if title.is_empty() {
-        return Err(AppErr::bad("title must not be empty"));
+    let title = b.title.as_deref().unwrap_or("").trim().to_owned();
+    let identifier = payload_identifier(&b);
+    let explicit_type = b.item_type.as_deref().map(|s| {
+        s.parse()
+            .unwrap_or(ItemType::Other(format!("connector:{s}")))
+    });
+
+    let (mut item, enriched) = if title.is_empty() {
+        // Title-less save: only an identifier that actually resolves can
+        // supply the title. Anything else keeps the old 400.
+        let Some(identifier) = &identifier else {
+            return Err(AppErr::bad("title must not be empty"));
+        };
+        let Some(mut resolved) = st.enricher.resolve(identifier, now_ms()).await else {
+            return Err(AppErr::bad(
+                "title must not be empty and the identifier could not be resolved",
+            ));
+        };
+        if b.url.is_some() {
+            resolved.url = b.url.clone();
+        }
+        if b.year.is_some() {
+            resolved.year = b.year;
+        }
+        if let Some(item_type) = explicit_type {
+            resolved.item_type = item_type;
+        }
+        (resolved, true)
+    } else {
+        let item_type = explicit_type.unwrap_or(ItemType::WebPage);
+        let mut item =
+            Item::new(item_type, title, now_ms()).map_err(|e| AppErr::bad(e.to_string()))?;
+        item.url = b.url.clone();
+        item.year = b.year;
+        // The identifier itself is part of the submission: keep the DOI
+        // even when resolution fails or the network is down.
+        if let Some(doi) = identifier.as_ref().and_then(Identifier::doi) {
+            item.doi = Some(doi.to_owned());
+        }
+        // Enrichment fills only missing fields and never fails the save:
+        // offline/404 leaves the payload exactly as submitted.
+        let enriched = match &identifier {
+            Some(identifier) => st.enricher.enrich(&mut item, identifier).await,
+            None => false,
+        };
+        (item, enriched)
+    };
+    if item.doi.is_none()
+        && let Some(doi) = identifier.as_ref().and_then(Identifier::doi)
+    {
+        item.doi = Some(doi.to_owned());
     }
-    let item_type = b
-        .item_type
-        .as_deref()
-        .map(|s| {
-            s.parse()
-                .unwrap_or(ItemType::Other(format!("connector:{s}")))
-        })
-        .unwrap_or(ItemType::WebPage);
-    let mut item = Item::new(item_type, title, now_ms()).map_err(|e| AppErr::bad(e.to_string()))?;
-    item.url = b.url;
-    item.year = b.year;
     let id = item.id.clone();
+    let doi = item.doi.clone();
     let entry = st.backend.upsert_item(item).await?;
     Ok(Json(json!({
         "id": id, "hlc": entry.hlc,
         "deep_link": deep_link(&id),
+        "enriched": enriched,
+        "doi": doi,
     })))
 }
 
@@ -348,6 +436,185 @@ mod tests {
         reqwest::Client::new()
     }
 
+    /// Minimal canned HTTP server for the metadata resolvers: first
+    /// path-prefix match wins, else 404. Keeps tests off live network.
+    async fn mock_resolver(routes: Vec<(String, String)>) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                let found = routes.iter().find(|(p, _)| path.starts_with(p));
+                let (status, body) = match found {
+                    Some((_, b)) => ("200 OK".to_owned(), b.clone()),
+                    None => ("404 Not Found".to_owned(), r#"{"error":"nope"}"#.into()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).await.ok();
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    async fn spawn_app_with_resolvers(routes: Vec<(String, String)>) -> (String, String) {
+        let mock = mock_resolver(routes).await;
+        let db = std::env::temp_dir().join(format!(
+            "scholara-connector-test-{}.sqlite",
+            ulid::Ulid::new()
+        ));
+        let _ = std::fs::remove_file(&db);
+        let engine = Arc::new(AppEngine::open(&db).unwrap());
+        let bearer = "test-token".to_owned();
+        let app = crate::app_with_backend_and_resolvers(
+            Arc::new(LocalBackend::new(engine)),
+            bearer.clone(),
+            ResolverBases {
+                crossref: mock.clone(),
+                arxiv: mock,
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), bearer)
+    }
+
+    async fn save_and_get(base: &str, bearer: &str, body: Value) -> (Value, Value) {
+        let c = client();
+        let saved: Value = c
+            .post(format!("{base}/v1/save"))
+            .bearer_auth(bearer)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = saved["id"].as_str().expect("save must return an id");
+        let got: Value = c
+            .get(format!("{base}/v1/items/{id}"))
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        (saved, got["item"].clone())
+    }
+
+    const CROSSREF_FAKE: &str = r#"{"message":{"title":["Resolved Fake Paper"],"author":[{"given":"Jane","family":"Doe"},{"given":"John","family":"Roe"}],"type":"journal-article","DOI":"10.1000/fake","URL":"https://doi.org/10.1000/fake","published":{"date-parts":[[2020]]},"abstract":"<jats:p>Fake abstract.</jats:p>"}}"#;
+
+    #[tokio::test]
+    async fn save_with_explicit_doi_enriches_missing_fields() {
+        let (base, bearer) =
+            spawn_app_with_resolvers(vec![("/works/10.1000/fake".into(), CROSSREF_FAKE.into())])
+                .await;
+        let (saved, item) = save_and_get(
+            &base,
+            &bearer,
+            json!({"title": "Tab Title", "url": "https://example.com/post", "doi": "10.1000/fake"}),
+        )
+        .await;
+        assert_eq!(saved["enriched"], true);
+        assert_eq!(saved["doi"], "10.1000/fake");
+        assert_eq!(item["title"], "Tab Title", "submitted title wins");
+        assert_eq!(item["year"], 2020);
+        assert_eq!(item["doi"], "10.1000/fake");
+        assert_eq!(item["abstract_text"], "Fake abstract.");
+        assert_eq!(item["creators"].as_array().unwrap().len(), 2);
+        assert_eq!(item["creators"][0]["family_name"], "Doe");
+    }
+
+    #[tokio::test]
+    async fn save_detects_doi_and_arxiv_in_url() {
+        let arxiv_xml = r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>http://arxiv.org/abs/2101.00001v1</id><published>2021-01-04T00:00:00Z</published><title>Quantum Widgets</title><author><name>Marie Curie</name></author><summary>Widget abstract.</summary></entry></feed>"#;
+        let (base, bearer) = spawn_app_with_resolvers(vec![
+            ("/works/10.1000/fake".into(), CROSSREF_FAKE.into()),
+            ("/query".into(), arxiv_xml.into()),
+        ])
+        .await;
+
+        let (saved, item) = save_and_get(
+            &base,
+            &bearer,
+            json!({"title": "Whatever", "url": "https://doi.org/10.1000/fake"}),
+        )
+        .await;
+        assert_eq!(saved["enriched"], true);
+        assert_eq!(item["doi"], "10.1000/fake");
+        assert_eq!(item["year"], 2020);
+
+        let (saved, item) = save_and_get(
+            &base,
+            &bearer,
+            json!({"title": "[2101.00001] Quantum Widgets", "url": "https://arxiv.org/abs/2101.00001"}),
+        )
+        .await;
+        assert_eq!(saved["enriched"], true);
+        assert_eq!(item["year"], 2021);
+        assert_eq!(item["abstract_text"], "Widget abstract.");
+        assert_eq!(item["creators"][0]["family_name"], "Curie");
+    }
+
+    #[tokio::test]
+    async fn save_survives_resolver_failure_unchanged() {
+        // No mock routes: every resolver call 404s (offline equivalent).
+        let (base, bearer) = spawn_app_with_resolvers(vec![]).await;
+        let (saved, item) = save_and_get(
+            &base,
+            &bearer,
+            json!({"title": "Offline Paper", "url": "https://doi.org/10.9999/nope", "year": 2019}),
+        )
+        .await;
+        assert_eq!(saved["enriched"], false);
+        assert_eq!(item["title"], "Offline Paper");
+        assert_eq!(item["url"], "https://doi.org/10.9999/nope");
+        assert_eq!(item["year"], 2019);
+        assert_eq!(item["doi"], "10.9999/nope", "submitted identifier is kept");
+        assert!(item["creators"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn title_less_save_resolves_from_doi_only() {
+        let (base, bearer) =
+            spawn_app_with_resolvers(vec![("/works/10.1000/fake".into(), CROSSREF_FAKE.into())])
+                .await;
+        let (saved, item) = save_and_get(
+            &base,
+            &bearer,
+            json!({"doi": "https://doi.org/10.1000/fake"}),
+        )
+        .await;
+        assert_eq!(saved["enriched"], true);
+        assert_eq!(item["title"], "Resolved Fake Paper");
+        assert_eq!(item["year"], 2020);
+
+        // No title and nothing resolvable is still a 400, never a junk save.
+        let c = client();
+        for body in [json!({}), json!({"doi": "10.9999/nope"})] {
+            let r = c
+                .post(format!("{base}/v1/save"))
+                .bearer_auth(&bearer)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "body {body}");
+        }
+    }
+
     #[tokio::test]
     async fn cors_preflight_is_answered_without_bearer() {
         let (base, _bearer) = spawn_app().await;
@@ -407,6 +674,18 @@ mod tests {
         // The popup must post to the connector's save route, bearer-first.
         assert!(_popup_js.contains("/v1/save"));
         assert!(_popup_js.contains("Authorization"));
+        // …and forward the page's citation identifiers for enrichment,
+        // which needs the scripting permission to read meta tags.
+        assert!(_popup_js.contains("citation_doi"));
+        assert!(_popup_js.contains("citation_arxiv_id"));
+        assert!(
+            manifest["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p == "scripting"),
+            "popup meta-tag reads need the scripting permission"
+        );
     }
 
     #[tokio::test]

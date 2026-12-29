@@ -1,7 +1,16 @@
-//! Bibliography import/export (`hayagriva` import, `biblatex` export).
+//! Bibliographic interchange: export and import for the formats other
+//! reference managers speak.
 //!
-//! v0: `Item` → BibLaTeX string for `export_bibliography`. CSL import
-//! (`hayagriva`) lands with the connector Word add-in.
+//! Export: BibLaTeX ([`export_biblatex`]), BibTeX, RIS, CSL-JSON and CSV.
+//! Import: BibTeX and RIS. Every format carries only what the `Item`
+//! model holds — title, date/year, DOI, URL, abstract, creators, tags —
+//! because there is no venue, volume or publisher field to export.
+
+mod export;
+mod import;
+
+pub use export::{export_bibtex, export_csl_json, export_csv, export_ris};
+pub use import::{import_bibtex, import_ris};
 
 use biblatex::{Bibliography, Entry, EntryType, Person};
 use scholara_models::{Item, ItemType};
@@ -13,6 +22,9 @@ pub enum BibError {
     /// Unsupported item shape for export.
     #[error("unsupported: {0}")]
     Unsupported(String),
+    /// Malformed BibTeX/RIS input.
+    #[error("parse error: {0}")]
+    Parse(String),
 }
 
 fn entry_type(t: &ItemType) -> EntryType {
@@ -33,7 +45,7 @@ fn entry_type(t: &ItemType) -> EntryType {
 
 /// Stable citation key: `<family><year><first-word>`, ASCII alnum only,
 /// falling back to the item id prefix.
-fn cite_key(item: &Item) -> String {
+pub(crate) fn cite_key(item: &Item) -> String {
     let alnum = |s: &str| {
         s.chars()
             .filter(|c| c.is_ascii_alphanumeric())
@@ -125,5 +137,222 @@ mod tests {
     #[test]
     fn empty_exports_empty() {
         assert!(export_biblatex(&[]).unwrap().trim().is_empty());
+        assert!(export_bibtex(&[]).unwrap().is_empty());
+        assert!(export_ris(&[]).unwrap().is_empty());
+        assert_eq!(export_csl_json(&[]).unwrap(), "[]");
+        assert!(export_csv(&[]).unwrap().starts_with("id,type,title"));
+    }
+
+    /// A fake item with every field the model holds, plus characters
+    /// each format must escape.
+    fn full_sample() -> Item {
+        let mut it = Item::new(
+            ItemType::JournalArticle,
+            "Widgets & Gadgets: 100% {Reproducible}",
+            1_700_000_000_000,
+        )
+        .unwrap();
+        it.year = Some(2024);
+        it.date = Some("2024-03-15".into());
+        it.doi = Some("10.1000/example.1".into());
+        it.url = Some("https://example.org/widgets".into());
+        it.abstract_text = Some("A study, with \"quotes\" and\na newline.".into());
+        it.tags = vec!["widgets".into(), "gadgets".into()];
+        it.creators = vec![
+            Creator {
+                id: "a".into(),
+                given_name: "Jane".into(),
+                family_name: "Doe".into(),
+                role: "author".into(),
+            },
+            Creator {
+                id: "b".into(),
+                given_name: "John Q.".into(),
+                family_name: "Smith".into(),
+                role: "author".into(),
+            },
+        ];
+        it
+    }
+
+    fn assert_same_core(original: &Item, back: &Item) {
+        assert_eq!(back.title, original.title);
+        assert_eq!(back.year, original.year);
+        assert_eq!(back.doi, original.doi);
+        assert_eq!(back.url, original.url);
+        let names = |it: &Item| {
+            it.creators
+                .iter()
+                .map(|c| (c.family_name.clone(), c.given_name.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(back), names(original));
+    }
+
+    #[test]
+    fn bibtex_round_trip() {
+        let item = full_sample();
+        let text = export_bibtex(std::slice::from_ref(&item)).unwrap();
+        assert!(text.contains("@article{doe2024widgets"), "got:\n{text}");
+        assert!(text.contains(r"Widgets \& Gadgets: 100\% \{Reproducible\}"));
+        assert!(text.contains("Doe, Jane and Smith, John Q."));
+        let back = import_bibtex(&text, 0).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_same_core(&item, &back[0]);
+        assert_eq!(back[0].item_type, ItemType::JournalArticle);
+        assert_eq!(back[0].tags, item.tags);
+    }
+
+    #[test]
+    fn ris_round_trip() {
+        let item = full_sample();
+        let text = export_ris(std::slice::from_ref(&item)).unwrap();
+        assert!(text.starts_with("TY  - JOUR\n"), "got:\n{text}");
+        assert!(text.contains("AU  - Doe, Jane\n"));
+        assert!(text.contains("PY  - 2024\n"));
+        assert!(text.contains("DO  - 10.1000/example.1\n"));
+        assert!(text.trim_end().ends_with("ER  -"));
+        // No raw newline may leak into a field value.
+        assert!(text.contains("AB  - A study, with \"quotes\" and a newline.\n"));
+        let back = import_ris(&text, 0).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_same_core(&item, &back[0]);
+        assert_eq!(back[0].tags, item.tags);
+    }
+
+    #[test]
+    fn csl_json_structure() {
+        let text = export_csl_json(&[full_sample()]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let rec = &v[0];
+        assert_eq!(rec["type"], "article-journal");
+        assert_eq!(rec["title"], "Widgets & Gadgets: 100% {Reproducible}");
+        assert_eq!(rec["author"][0]["family"], "Doe");
+        assert_eq!(rec["author"][0]["given"], "Jane");
+        assert_eq!(rec["author"][1]["family"], "Smith");
+        assert_eq!(
+            rec["issued"]["date-parts"][0],
+            serde_json::json!([2024, 3, 15])
+        );
+        assert_eq!(rec["DOI"], "10.1000/example.1");
+        assert_eq!(rec["URL"], "https://example.org/widgets");
+    }
+
+    #[test]
+    fn csv_rfc4180_quoting() {
+        let text = export_csv(&[full_sample()]).unwrap();
+        let mut lines = text.split("\r\n");
+        assert_eq!(
+            lines.next().unwrap(),
+            "id,type,title,authors,year,date,doi,url,abstract,tags,collections"
+        );
+        let row = lines.next().unwrap();
+        // Title has a comma-free but brace/ampersand text: unquoted is fine.
+        assert!(
+            row.contains("Widgets & Gadgets: 100% {Reproducible}"),
+            "{row}"
+        );
+        // Authors contain commas, abstract has quotes + newline: quoted,
+        // inner quotes doubled, newline kept inside the quoted field.
+        assert!(text.contains("\"Doe, Jane; Smith, John Q.\""), "{text}");
+        assert!(
+            text.contains("\"A study, with \"\"quotes\"\" and\na newline.\""),
+            "{text}"
+        );
+        assert!(text.ends_with("\r\n"));
+    }
+
+    #[test]
+    fn bibtex_import_shapes() {
+        let text = r#"
+@book{doe2020,
+  title = {A {Nested} Title},
+  author = {Doe, Jane and John Q. Smith and Plato},
+  year = 2020,
+  doi = "10.1000/book.1",
+}
+@inproceedings{smith21,
+  title = "On Widgets",
+  author = {Smith, John},
+  year = {2021},
+  url = {https://example.org/conf},
+  abstract = {We study widgets.},
+}
+@misc{note,
+  title = {A Note},
+  date = {2023-05-01},
+}
+@comment{ignored}
+"#;
+        let items = import_bibtex(text, 0).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].item_type, ItemType::Book);
+        assert_eq!(items[0].title, "A Nested Title");
+        assert_eq!(items[0].creators.len(), 3);
+        assert_eq!(items[0].creators[1].family_name, "Smith");
+        assert_eq!(items[0].creators[1].given_name, "John Q.");
+        assert_eq!(items[0].creators[2].family_name, "Plato");
+        assert_eq!(items[0].year, Some(2020));
+        assert_eq!(items[1].item_type, ItemType::ConferencePaper);
+        assert_eq!(items[1].abstract_text.as_deref(), Some("We study widgets."));
+        // Year derived from the date when no year field exists.
+        assert_eq!(items[2].year, Some(2023));
+    }
+
+    #[test]
+    fn ris_import_shapes() {
+        let text = "TY  - CONF\n\
+                    TI  - On Widgets\n\
+                    AU  - Doe, Jane\n\
+                    AU  - John Q. Smith\n\
+                    PY  - 2021\n\
+                    DO  - 10.1000/conf.1\n\
+                    UR  - https://example.org/conf\n\
+                    AB  - We study\n\
+                    widgets at length.\n\
+                    KW  - widgets\n\
+                    ER  - \n\
+                    \n\
+                    TY  - BOOK\n\
+                    T1  - The Widget Book\n\
+                    A1  - Doe, Jane\n\
+                    Y1  - 2020/01/02\n\
+                    ER  - \n";
+        let items = import_ris(text, 0).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].item_type, ItemType::ConferencePaper);
+        assert_eq!(items[0].creators.len(), 2);
+        assert_eq!(items[0].creators[1].family_name, "Smith");
+        assert_eq!(
+            items[0].abstract_text.as_deref(),
+            Some("We study widgets at length.")
+        );
+        assert_eq!(items[1].item_type, ItemType::Book);
+        assert_eq!(items[1].title, "The Widget Book");
+        assert_eq!(items[1].year, Some(2020));
+    }
+
+    #[test]
+    fn malformed_input_errors_not_panics() {
+        for bad in [
+            "@article{key, title = {Unclosed",
+            "@article{key, author = {Doe, Jane}}",
+            "@article key, title = {No braces}}",
+            "just some prose, no entries",
+            "@article{key, title}",
+        ] {
+            assert!(import_bibtex(bad, 0).is_err(), "bibtex accepted: {bad}");
+        }
+        for bad in [
+            "TI  - No type first\nER  - \n",
+            "TY  - JOUR\nAU  - Doe, Jane\nER  - \n",
+            "ER  - \n",
+            "just some prose",
+        ] {
+            assert!(import_ris(bad, 0).is_err(), "ris accepted: {bad}");
+        }
+        // Empty input is an empty import, not an error.
+        assert!(import_bibtex("", 0).unwrap().is_empty());
+        assert!(import_ris("  \n", 0).unwrap().is_empty());
     }
 }

@@ -185,7 +185,9 @@ impl AppEngine {
         Ok(entry)
     }
 
-    /// Soft-delete an item; broadcasts `item.deleted`.
+    /// Soft-delete an item (move it to the trash); broadcasts
+    /// `item.deleted`. Relations, notes, attachments and chunks are
+    /// preserved for restore.
     pub fn delete_item(&self, id: &str, now_millis: i64) -> Result<OpLogEntry, CoreError> {
         let entry = self
             .db
@@ -194,6 +196,54 @@ impl AppEngine {
             .delete_item(id, now_millis)?;
         let _ = self.events.send(DomainEvent {
             kind: "item.deleted".into(),
+            entity_id: entry.entity_id.clone(),
+            hlc: entry.hlc.clone(),
+        });
+        Ok(entry)
+    }
+
+    /// One keyset page of the trash, most recently trashed first.
+    pub fn list_trashed_items(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<Page<ItemSummary>, CoreError> {
+        Ok(self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .list_trashed_items(cursor, limit)?)
+    }
+
+    /// Restore a trashed item; broadcasts `item.restored`.
+    pub fn restore_item(&self, id: &str, now_millis: i64) -> Result<OpLogEntry, CoreError> {
+        let entry = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .restore_item(id, now_millis)?;
+        let _ = self.events.send(DomainEvent {
+            kind: "item.restored".into(),
+            entity_id: entry.entity_id.clone(),
+            hlc: entry.hlc.clone(),
+        });
+        Ok(entry)
+    }
+
+    /// Permanently delete a trashed item; broadcasts
+    /// `item.deleted_permanent`. Live items are refused — trash first.
+    pub fn delete_item_permanent(
+        &self,
+        id: &str,
+        now_millis: i64,
+    ) -> Result<OpLogEntry, CoreError> {
+        let entry = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .delete_item_permanent(id, now_millis)?;
+        let _ = self.events.send(DomainEvent {
+            kind: "item.deleted_permanent".into(),
             entity_id: entry.entity_id.clone(),
             hlc: entry.hlc.clone(),
         });
@@ -555,6 +605,45 @@ mod tests {
         let _ = rx.try_recv().unwrap(); // upsert
         let ev = rx.try_recv().unwrap(); // delete
         assert_eq!(ev.kind, "item.deleted");
+    }
+
+    #[test]
+    fn trash_restore_and_purge_broadcast_events() {
+        let (eng, _p) = tmp_db();
+        let mut rx = eng.subscribe();
+        let item = Item::new(ItemType::Note, "Trash Me", 1_700_000_000_000).unwrap();
+        eng.upsert_item(&item).unwrap();
+        eng.delete_item(&item.id, 1_700_000_000_001).unwrap();
+        let trash = eng.list_trashed_items(None, 10).unwrap();
+        assert_eq!(trash.items.len(), 1);
+        assert_eq!(trash.items[0].id, item.id);
+
+        eng.restore_item(&item.id, 1_700_000_000_002).unwrap();
+        assert!(eng.list_trashed_items(None, 10).unwrap().items.is_empty());
+        // A live item cannot be purged.
+        assert!(
+            eng.delete_item_permanent(&item.id, 1_700_000_000_003)
+                .is_err()
+        );
+
+        eng.delete_item(&item.id, 1_700_000_000_004).unwrap();
+        eng.delete_item_permanent(&item.id, 1_700_000_000_005)
+            .unwrap();
+        assert!(eng.get_item(&item.id).unwrap().is_none());
+
+        let kinds: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|ev| ev.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "item.upserted",
+                "item.deleted",
+                "item.restored",
+                "item.deleted",
+                "item.deleted_permanent",
+            ]
+        );
     }
 
     #[tokio::test]

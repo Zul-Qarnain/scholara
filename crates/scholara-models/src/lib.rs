@@ -169,6 +169,10 @@ pub struct ItemSummary {
     pub is_favorite: bool,
     /// Tags carried by the item, for the coloured pills in the library list.
     pub tags: Vec<String>,
+    /// Unix millis of the last mutation. For a trashed item this is when it
+    /// was moved to the trash (the trash list is ordered by it).
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 /// Outcome of one import run.
@@ -421,6 +425,7 @@ mod tests {
                 year: Some(2024),
                 creators: "Doe, Jane".into(),
                 is_favorite: false,
+                updated_at: 1_700_000_000_000,
             }],
             next_cursor: None,
         };

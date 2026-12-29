@@ -19,6 +19,7 @@ scholara-ai = { path = "../scholara-ai" }
 # The transports a group library can use: a shared folder, a Git repo.
 scholara-sync = { path = "../scholara-sync" }
 scholara-models = { path = "../scholara-models" }
+scholara-bib = { path = "../scholara-bib" }
 scholara-ipc = { path = "../scholara-ipc" }
 clap = { workspace = true }
 tokio = { workspace = true }
