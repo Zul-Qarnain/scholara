@@ -23,6 +23,25 @@ How the gate works:
   Dependabot) are exempt. Issues are never gated — only PR merges are.
   PRs are never auto-closed for this; star the repo and the same PR
   becomes mergeable.
+- First-time contributors: GitHub may hold the workflow runs on your
+  first PR until a maintainer approves them, so the check might not
+  appear right away. That does not block you — the scheduled refresh
+  still re-checks open PRs and applies the gate, so once you have
+  starred publicly the check turns green within about 15 minutes even
+  if the PR-triggered run was never approved. (GitHub can delay
+  scheduled runs, so treat 15 minutes as typical, not a promise.)
+
+## Finding something to work on
+
+[`docs/FEATURE_GAP.md`](docs/FEATURE_GAP.md) maps where Scholara stands
+compared with Zotero — what is done, what is half-built, and what is
+missing, with rough impact and effort for each gap. Its "good first
+areas" (coloured tags, reading status, the subcollection tree, notes
+from annotations, standalone notes, CSL-JSON/CSV import) are small and
+self-contained. For anything bigger, open an issue first so we can
+agree the shape before you write code. One hard rule from that file:
+clean-room only — implement from behaviour and public format specs,
+never by copying Zotero or Rotero code, assets, text, or translators.
 
 ## Before you code
 

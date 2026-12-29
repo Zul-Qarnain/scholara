@@ -6,6 +6,36 @@ All notable changes to Scholara are documented here, following
 
 ## [Unreleased]
 
+### Added
+- Trash with restore and permanent delete. Deleting a paper now moves
+  it to the trash and keeps its tags, authors, and collection
+  memberships, so it can be brought back exactly as it was; permanent
+  delete removes it for good. There is no bulk "empty trash" yet.
+- More ways to move your library in and out: export to BibTeX, RIS,
+  CSL-JSON, and CSV alongside BibLaTeX, and import BibTeX and RIS files
+  from the command line (`scholara export --format …`,
+  `scholara import file.bib`). These formats carry the fields Scholara
+  stores today; journal, volume, and page details are not stored yet,
+  so they cannot be exported or kept on import.
+- Smarter browser capture: when a saved page carries a DOI or arXiv
+  identifier, the connector looks it up on CrossRef or arXiv and fills
+  in the missing title, authors, year, and abstract. Offline or when
+  the lookup fails, the page is still saved as before.
+- Issue and pull-request templates, and a feature-gap map
+  (`docs/FEATURE_GAP.md`) comparing Scholara with Zotero honestly,
+  including good first areas for contributors.
+
+### Changed
+- The MCP server now runs on `rmcp` 2.1 and speaks MCP protocol
+  `2025-11-25`. It is still stdio only.
+
+### Fixed
+- The Settings panel opens where it should, and the desktop smoke test
+  now checks the right coordinates.
+- The Star Requirement check for pull requests: the fallback path that
+  could leave a starred contributor blocked now works, covered by
+  tests. See `CONTRIBUTING.md` for how the gate behaves.
+
 ## [0.1.0-alpha.2] — 2026-12-26
 
 ### Added

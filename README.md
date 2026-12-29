@@ -32,13 +32,20 @@
 
 ## Features
 
-- **Library:** collections, tags, favorites, notes, attachments and duplicate detection
+- **Library:** collections, tags, favorites, notes, attachments, duplicate detection, and a trash with restore and permanent delete
 - **Search:** title, authors, DOI, abstract and tags; local similarity ranking with `search --semantic`
 - **Reading:** built-in PDFium reader with zoom, page jump and highlights
-- **Citing:** BibLaTeX export with stable keys; CrossRef, arXiv and OpenAlex metadata
-- **Migration:** Zotero import (items, creators, tags, PDFs)
+- **Citing:** BibLaTeX, BibTeX, RIS, CSL-JSON and CSV export with stable keys (within the fields the item model holds — no journal/volume/pages yet)
+- **Migration:** Zotero import (items, creators, tags, PDFs); BibTeX and RIS import from the CLI
+- **Capture:** browser extension save enriched from CrossRef (DOI) or arXiv metadata when the page carries a `citation_doi` / `citation_arxiv_id` identifier, with an offline fallback that still saves the page
 - **Group sync:** shared file, folder, Git repository or WebDAV
 - **Automation:** CLI, single-writer daemon, MCP server (8 tools) and a browser extension
+
+What is missing compared with Zotero — saved searches, duplicate merge,
+full-text search inside PDFs, citation styles, RSS, retraction alerts,
+related items, reading status and more — is mapped honestly in
+[`docs/FEATURE_GAP.md`](docs/FEATURE_GAP.md), including good first areas
+for contributors.
 
 | Platform | Desktop app | CLI, daemon, MCP |
 |---|---|---|
@@ -135,7 +142,8 @@ To build the same image yourself:
 
 ```bash
 sudo apt install squashfs-tools        # provides mksquashfs
-# plus appimagetool from https://github.com/AppImage/AppImageKit/releases
+# plus either appimagetool on your PATH, or APPIMAGE_RUNTIME pointing at a
+# type-2 runtime file — the desktop workflow fetches one and passes it in
 SCHOLARA_PDFIUM_LIB=/path/to/pdfium/lib scripts/package-appimage.sh
 ```
 
@@ -248,7 +256,9 @@ or `$SCHOLARA_DB`.
 |---|---|
 | `scholara add "TITLE" [--kind preprint\|journal_article\|book] [--year Y]` | Adds a paper |
 | `scholara list [--query Q] [--limit N]` | Lists papers as JSON (keyset pages) |
-| `scholara delete <id>` | Soft-deletes a paper (tombstone + op-log) |
+| `scholara delete <id>` | Moves a paper to the trash (tombstone + op-log; restorable) |
+| `scholara export [--format biblatex\|bibtex\|ris\|csl-json\|csv] [--output FILE]` | Exports the library in an interchange format |
+| `scholara import <file.bib\|file.ris> [--format bibtex\|ris]` | Imports items from a BibTeX or RIS file |
 | `scholara collection "NAME" [--parent ID]` | Creates or updates a collection |
 | `scholara serve [--socket PATH]` | Runs the IPC daemon in the foreground |
 | `scholara search "TEXT" [--semantic] [--limit N]` | Searches the library; `--semantic` ranks by embedding similarity |
@@ -361,6 +371,13 @@ screenshots, then packages the AppImage.
 
 ## Contributing
 
+⭐ **Star this repository before your pull request can merge.** The
+Star Requirement check verifies a public star from the PR author; see
+[`CONTRIBUTING.md`](CONTRIBUTING.md) for how the gate works and when it
+turns green. Looking for something to work on?
+[`docs/FEATURE_GAP.md`](docs/FEATURE_GAP.md) maps what is missing
+compared with Zotero, with good first areas marked.
+
 1. Read [`AGENTS.md`](AGENTS.md) — crate boundaries, RAM discipline,
    and the verification gate are non-negotiable.
 2. Read the relevant spec in [`docs/specs/`](docs/specs/) *before* touching a crate.
@@ -390,15 +407,12 @@ This is an **alpha**, not production software:
   sync yet.
 - Sync moves over the file, folder, Git and WebDAV transports; S3/R2 object
   transports are still to come.
-- MCP transport is stdio only (Streamable HTTP after the `rmcp` upgrade).
-- `rmcp` is still on `0.1.5`, so Dependabot reports five advisories against
-  it. All five are in the Streamable HTTP server transport and in the OAuth
-  client, and neither is enabled here — the MCP server is stdio only
-  (`features = ["server", "transport-io"]`). The upgrade to the current
-  `rmcp` is a real API migration (the `tool_router` macros replaced the
-  hand-written handler), and it is on the roadmap rather than done here.
+- MCP transport is stdio only; there is no Streamable HTTP transport yet.
+  The server runs on `rmcp` 2.1 (MCP protocol `2025-11-25`).
 - No RSS feeds, saved searches or plugin support yet — the
-  parts of Zotero that are not a local-first library.
+  parts of Zotero that are not a local-first library. The full gap list,
+  with impact and effort for contributors, is in
+  [`docs/FEATURE_GAP.md`](docs/FEATURE_GAP.md).
 
 Roadmap order: neural embeddings → S3/R2 transports →
 plugin support. GitHub Releases publishing is done: a tagged build attaches
