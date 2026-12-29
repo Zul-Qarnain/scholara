@@ -6,6 +6,8 @@ All notable changes to Scholara are documented here, following
 
 ## [Unreleased]
 
+## [0.1.0-alpha.3] — 2026-12-30
+
 ### Added
 - Trash with restore and permanent delete. Deleting a paper now moves
   it to the trash and keeps its tags, authors, and collection

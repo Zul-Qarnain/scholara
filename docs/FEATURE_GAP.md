@@ -7,8 +7,8 @@ half-built, and where help would matter most — without having to reverse
 engineer the codebase first. If a row here disagrees with the code, the
 code wins and this file has a bug; please fix it in your PR.
 
-- Last audited: 2026-12-29, against Scholara `0.1.0-alpha.2` plus the
-  unreleased work listed under [Recently landed](#recently-landed-unreleased).
+- Last audited: 2026-12-29, against Scholara `0.1.0-alpha.3`, including the work listed under
+  [Recently landed](#recently-landed-in-010-alpha3).
 - Clean-room rule: feature ideas only, described in our own words. No
   Zotero or Rotero code, assets, or text is copied anywhere in this
   project. Zotero is AGPL-3.0; Scholara is Apache-2.0. Please keep it
@@ -28,11 +28,10 @@ code wins and this file has a bug; please fix it in your PR.
   effort means reaching a tested, wired first version, not full parity
   with Zotero.
 
-## Recently landed (unreleased)
+## Recently landed in 0.1.0-alpha.3
 
-These were gaps in the audit and have since been implemented; they are
-in the Unreleased section of the [changelog](../CHANGELOG.md), not in a
-tagged release yet.
+These were gaps in the audit and have since been implemented and
+released in 0.1.0-alpha.3; see the [changelog](../CHANGELOG.md).
 
 - **Trash, restore, permanent delete.** Deleting an item now only
   tombstones it — tags, creators, and collection memberships are kept —
