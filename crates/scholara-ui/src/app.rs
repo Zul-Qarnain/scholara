@@ -3128,6 +3128,7 @@ impl ScholaraApp {
             commands = commands.item(CommandItem::new().label(format!("Theme: {}", id.label())));
         }
 
+        let command_count = actions.len() - paper_count;
         self.palette_actions = actions;
         self.palette_paper_count = paper_count;
 
@@ -3139,7 +3140,7 @@ impl ScholaraApp {
             .group(papers)
             .group(commands)
             .placeholder("Search papers and commands…")
-            .max_h(px(360.))
+            .max_h(px(palette_list_max_h(paper_count, command_count)))
             // The frame around the palette is drawn by the panel below.
             .bordered(false)
             .bg(palette::panel_bg())
@@ -4490,6 +4491,27 @@ impl ScholaraApp {
     }
 }
 
+/// The command palette list's max height, in pixels.
+///
+/// `gpui-component`'s `Command::max_h` caps the scrollable list only (the
+/// search input sits above it). A fixed cap that lands mid-row leaves the
+/// bottom row half-clipped with no visible scrollbar, which is what the
+/// old fixed 360px did once the theme commands were added: with four
+/// papers the "Theme: Midnight" row was cut in half. Size the cap to the
+/// rows actually present — two group headings, one separator, the list's
+/// own padding, and one row per paper/command, estimated generously from
+/// the component's row padding (`py_1p5` + `text_sm`) — and cap it so a
+/// large library still scrolls instead of filling the window.
+fn palette_list_max_h(paper_count: usize, command_count: usize) -> f32 {
+    const HEADING_H: f32 = 30.;
+    const SEPARATOR_H: f32 = 10.;
+    const LIST_PADDING_H: f32 = 8.;
+    const ROW_H: f32 = 36.;
+    const MAX_H: f32 = 540.;
+    let rows = (paper_count + command_count) as f32;
+    (LIST_PADDING_H + 2. * HEADING_H + SEPARATOR_H + rows * ROW_H).min(MAX_H)
+}
+
 /// "Authors · 2023 · Venue, 211" — the mockup's metadata line.
 fn item_meta(item: &ItemSummary) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -4762,7 +4784,7 @@ fn ulid() -> String {
 
 #[cfg(test)]
 mod citation_tests {
-    use super::citation_text;
+    use super::{citation_text, palette_list_max_h};
     use scholara_models::{Creator, ItemType};
 
     fn creator(family: &str, given: &str) -> Creator {
@@ -4788,6 +4810,17 @@ mod citation_tests {
         assert!(out.contains(" and "), "authors not `and`-joined:\n{out}");
         assert!(out.contains("10.1000/sicp"), "doi dropped:\n{out}");
         assert!(out.contains("1996"), "year dropped:\n{out}");
+    }
+
+    #[test]
+    fn palette_list_fits_a_small_library_without_clipping_a_row() {
+        // The smoke library: 4 papers, 4 commands + 3 theme commands.
+        // The old fixed 360px cap cut the first theme row in half.
+        assert!(palette_list_max_h(4, 7) > 360.);
+        // Every row fits: the cap grows with the row count...
+        assert!(palette_list_max_h(5, 7) > palette_list_max_h(4, 7));
+        // ...but a large library scrolls instead of filling the window.
+        assert_eq!(palette_list_max_h(500, 7), 540.);
     }
 
     #[test]
