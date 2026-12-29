@@ -111,6 +111,31 @@ pub struct Item {
     pub year: Option<i32>,
     pub doi: Option<String>,
     pub url: Option<String>,
+    /// Journal, book, proceedings or other container the item appeared in.
+    #[serde(default)]
+    pub container_title: Option<String>,
+    #[serde(default)]
+    pub volume: Option<String>,
+    #[serde(default)]
+    pub issue: Option<String>,
+    /// Page range as printed, e.g. `123-145` or an article number.
+    #[serde(default)]
+    pub pages: Option<String>,
+    #[serde(default)]
+    pub publisher: Option<String>,
+    /// Normalised ISBN-13 when known (ISBN-10 inputs are converted).
+    #[serde(default)]
+    pub isbn: Option<String>,
+    #[serde(default)]
+    pub issn: Option<String>,
+    #[serde(default)]
+    pub edition: Option<String>,
+    /// arXiv identifier without version, e.g. `1706.03762`.
+    #[serde(default)]
+    pub arxiv_id: Option<String>,
+    /// PubMed identifier, digits only.
+    #[serde(default)]
+    pub pmid: Option<String>,
     /// The paper's abstract, when the source provided one.
     #[serde(default)]
     pub abstract_text: Option<String>,
@@ -145,6 +170,16 @@ impl Item {
             year: None,
             doi: None,
             url: None,
+            container_title: None,
+            volume: None,
+            issue: None,
+            pages: None,
+            publisher: None,
+            isbn: None,
+            issn: None,
+            edition: None,
+            arxiv_id: None,
+            pmid: None,
             abstract_text: None,
             creators: Vec::new(),
             tags: Vec::new(),
@@ -173,6 +208,50 @@ pub struct ItemSummary {
     /// was moved to the trash (the trash list is ordered by it).
     #[serde(default)]
     pub updated_at: i64,
+    /// Journal/proceedings/series, for the list venue line.
+    #[serde(default)]
+    pub container_title: Option<String>,
+}
+
+/// What happened to the open-access PDF during an identifier add.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PdfStatus {
+    /// A legal open-access PDF was downloaded and attached.
+    Downloaded {
+        /// Stored attachment filename.
+        filename: String,
+        /// Where it came from (`arXiv`, `Unpaywall`, `OpenAlex`).
+        source: String,
+    },
+    /// No legal open-access copy was found.
+    NoOpenAccess,
+    /// An OA copy was known but the download/validation failed.
+    Failed {
+        /// Human-readable reason.
+        reason: String,
+    },
+    /// The caller asked not to download.
+    Skipped,
+}
+
+/// Outcome of one magic-wand add-by-identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddIdentifierOutcome {
+    /// Id of the added (or already-present) item.
+    pub item_id: String,
+    /// Title of the added (or already-present) item.
+    pub title: String,
+    /// True when the item was already in the library and nothing new
+    /// was inserted.
+    pub duplicate: bool,
+    /// Which field matched for a duplicate (`doi`, `isbn`, `arxiv`,
+    /// `pmid`, `title`).
+    pub matched_on: Option<String>,
+    /// Human label of the parsed identifier, e.g. `DOI 10.1000/xyz`.
+    pub identifier_label: String,
+    /// Open-access PDF outcome.
+    pub pdf: PdfStatus,
 }
 
 /// Outcome of one import run.
@@ -205,6 +284,8 @@ pub struct Page<T> {
 pub enum DuplicateMatch {
     /// Both records carry the same DOI — the strongest signal there is.
     Doi,
+    /// Both records carry the same ISBN.
+    Isbn,
     /// The titles are the same once case and punctuation are ignored.
     Title,
 }
@@ -415,6 +496,21 @@ mod tests {
     }
 
     #[test]
+    fn item_without_rich_fields_still_deserializes() {
+        // An op-log snapshot written before the rich fields existed.
+        let old = r#"{"id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","item_type":"book",
+            "title":"Old Book","date":null,"year":2001,"doi":null,"url":null,
+            "creators":[],"tags":[],"collections":[],
+            "created_at":1,"updated_at":1,"deleted":false}"#;
+        let item: Item = serde_json::from_str(old).unwrap();
+        assert_eq!(item.title, "Old Book");
+        assert!(item.container_title.is_none());
+        assert!(item.isbn.is_none());
+        assert!(item.arxiv_id.is_none());
+        assert!(item.pmid.is_none());
+    }
+
+    #[test]
     fn page_serde_round_trip() {
         let p = Page {
             items: vec![ItemSummary {
@@ -426,6 +522,7 @@ mod tests {
                 creators: "Doe, Jane".into(),
                 is_favorite: false,
                 updated_at: 1_700_000_000_000,
+                container_title: None,
             }],
             next_cursor: None,
         };

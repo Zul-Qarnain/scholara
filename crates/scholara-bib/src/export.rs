@@ -1,9 +1,9 @@
 //! Exporters for the interchange formats: BibTeX, RIS, CSL-JSON and CSV.
 //!
-//! Every exporter writes only fields the [`Item`] model actually holds
-//! (title, date/year, DOI, URL, abstract, creators, tags, collection ids).
-//! There is no venue, volume, pages or publisher in the model, so none is
-//! invented here.
+//! Every exporter writes the fields the [`Item`] model holds, including
+//! the rich bibliographic fields (container, volume/issue/pages,
+//! publisher, ISBN/ISSN/edition, arXiv/PMID). Nothing is invented: a
+//! field the model does not hold is simply absent from the output.
 
 use scholara_models::{Creator, Item, ItemType};
 
@@ -108,8 +108,45 @@ pub fn export_bibtex(items: &[Item]) -> Result<String, BibError> {
         if let Some(date) = &item.date {
             field("date", date);
         }
+        if let Some(container) = &item.container_title {
+            // BibTeX names the container by entry kind.
+            let name = match item.item_type {
+                ItemType::JournalArticle => "journal",
+                ItemType::ConferencePaper | ItemType::BookSection => "booktitle",
+                _ => "series",
+            };
+            field(name, container);
+        }
+        if let Some(v) = &item.volume {
+            field("volume", v);
+        }
+        if let Some(v) = &item.issue {
+            field("number", v);
+        }
+        if let Some(v) = &item.pages {
+            field("pages", v);
+        }
+        if let Some(v) = &item.publisher {
+            field("publisher", v);
+        }
+        if let Some(v) = &item.edition {
+            field("edition", v);
+        }
+        if let Some(v) = &item.isbn {
+            field("isbn", v);
+        }
+        if let Some(v) = &item.issn {
+            field("issn", v);
+        }
         if let Some(doi) = &item.doi {
             field("doi", doi);
+        }
+        if let Some(arxiv) = &item.arxiv_id {
+            field("eprint", arxiv);
+            field("archiveprefix", "arXiv");
+        }
+        if let Some(pmid) = &item.pmid {
+            field("pmid", pmid);
         }
         if let Some(url) = &item.url {
             field("url", url);
@@ -161,8 +198,41 @@ pub fn export_ris(items: &[Item]) -> Result<String, BibError> {
         if let Some(date) = &item.date {
             out.push_str(&format!("Y1  - {}\n", ris_value(date)));
         }
+        if let Some(container) = &item.container_title {
+            out.push_str(&format!("JO  - {}\n", ris_value(container)));
+        }
+        if let Some(v) = &item.volume {
+            out.push_str(&format!("VL  - {}\n", ris_value(v)));
+        }
+        if let Some(v) = &item.issue {
+            out.push_str(&format!("IS  - {}\n", ris_value(v)));
+        }
+        if let Some(pages) = &item.pages {
+            // RIS splits the range into start/end page tags.
+            match pages.split_once('-') {
+                Some((start, end)) if !start.trim().is_empty() && !end.trim().is_empty() => {
+                    out.push_str(&format!("SP  - {}\n", ris_value(start)));
+                    out.push_str(&format!("EP  - {}\n", ris_value(end)));
+                }
+                _ => out.push_str(&format!("SP  - {}\n", ris_value(pages))),
+            }
+        }
+        if let Some(v) = &item.publisher {
+            out.push_str(&format!("PB  - {}\n", ris_value(v)));
+        }
+        if let Some(v) = &item.edition {
+            out.push_str(&format!("ET  - {}\n", ris_value(v)));
+        }
+        if let Some(v) = &item.isbn {
+            out.push_str(&format!("SN  - {}\n", ris_value(v)));
+        } else if let Some(v) = &item.issn {
+            out.push_str(&format!("SN  - {}\n", ris_value(v)));
+        }
         if let Some(doi) = &item.doi {
             out.push_str(&format!("DO  - {}\n", ris_value(doi)));
+        }
+        if let Some(pmid) = &item.pmid {
+            out.push_str(&format!("AN  - {}\n", ris_value(pmid)));
         }
         if let Some(url) = &item.url {
             out.push_str(&format!("UR  - {}\n", ris_value(url)));
@@ -254,8 +324,39 @@ pub fn export_csl_json(items: &[Item]) -> Result<String, BibError> {
             if let Some(issued) = csl_issued(item) {
                 obj.insert("issued".into(), issued);
             }
+            if let Some(v) = &item.container_title {
+                obj.insert("container-title".into(), v.clone().into());
+            }
+            if let Some(v) = &item.volume {
+                obj.insert("volume".into(), v.clone().into());
+            }
+            if let Some(v) = &item.issue {
+                obj.insert("issue".into(), v.clone().into());
+            }
+            if let Some(v) = &item.pages {
+                obj.insert("page".into(), v.clone().into());
+            }
+            if let Some(v) = &item.publisher {
+                obj.insert("publisher".into(), v.clone().into());
+            }
+            if let Some(v) = &item.edition {
+                obj.insert("edition".into(), v.clone().into());
+            }
+            if let Some(v) = &item.isbn {
+                obj.insert("ISBN".into(), v.clone().into());
+            }
+            if let Some(v) = &item.issn {
+                obj.insert("ISSN".into(), v.clone().into());
+            }
             if let Some(doi) = &item.doi {
                 obj.insert("DOI".into(), doi.clone().into());
+            }
+            if let Some(arxiv) = &item.arxiv_id {
+                obj.insert("archive".into(), "arXiv".into());
+                obj.insert("archive_location".into(), arxiv.clone().into());
+            }
+            if let Some(pmid) = &item.pmid {
+                obj.insert("PMID".into(), pmid.clone().into());
             }
             if let Some(url) = &item.url {
                 obj.insert("URL".into(), url.clone().into());
@@ -287,8 +388,9 @@ fn csv_field(s: &str) -> String {
 /// Authors are `Family, Given` joined with `; `, tags and collection ids
 /// likewise `; `-joined, so a row stays one record.
 pub fn export_csv(items: &[Item]) -> Result<String, BibError> {
-    let mut out =
-        String::from("id,type,title,authors,year,date,doi,url,abstract,tags,collections\r\n");
+    let mut out = String::from(
+        "id,type,title,authors,year,date,container_title,volume,issue,pages,publisher,isbn,issn,edition,doi,arxiv_id,pmid,url,abstract,tags,collections\r\n",
+    );
     for item in items {
         let row = [
             item.id.clone(),
@@ -301,7 +403,17 @@ pub fn export_csv(items: &[Item]) -> Result<String, BibError> {
                 .join("; "),
             item.year.map(|y| y.to_string()).unwrap_or_default(),
             item.date.clone().unwrap_or_default(),
+            item.container_title.clone().unwrap_or_default(),
+            item.volume.clone().unwrap_or_default(),
+            item.issue.clone().unwrap_or_default(),
+            item.pages.clone().unwrap_or_default(),
+            item.publisher.clone().unwrap_or_default(),
+            item.isbn.clone().unwrap_or_default(),
+            item.issn.clone().unwrap_or_default(),
+            item.edition.clone().unwrap_or_default(),
             item.doi.clone().unwrap_or_default(),
+            item.arxiv_id.clone().unwrap_or_default(),
+            item.pmid.clone().unwrap_or_default(),
             item.url.clone().unwrap_or_default(),
             item.abstract_text.clone().unwrap_or_default(),
             item.tags.join("; "),

@@ -2,9 +2,9 @@
 //! reference managers speak.
 //!
 //! Export: BibLaTeX ([`export_biblatex`]), BibTeX, RIS, CSL-JSON and CSV.
-//! Import: BibTeX and RIS. Every format carries only what the `Item`
-//! model holds — title, date/year, DOI, URL, abstract, creators, tags —
-//! because there is no venue, volume or publisher field to export.
+//! Import: BibTeX and RIS. Every format carries what the `Item` model
+//! holds, including container, volume/issue/pages, publisher,
+//! ISBN/ISSN/edition and arXiv/PMID identifiers.
 
 mod export;
 mod import;
@@ -96,11 +96,50 @@ pub fn export_biblatex(items: &[Item]) -> Result<String, BibError> {
         if let Some(date) = &item.date {
             entry.set_as("date", date);
         }
+        if let Some(container) = &item.container_title {
+            let field = match item.item_type {
+                ItemType::JournalArticle => "journaltitle",
+                ItemType::ConferencePaper | ItemType::BookSection => "booktitle",
+                _ => "series",
+            };
+            entry.set_as(field, container);
+        }
+        if let Some(v) = &item.volume {
+            entry.set_as("volume", v);
+        }
+        if let Some(v) = &item.issue {
+            entry.set_as("number", v);
+        }
+        if let Some(v) = &item.pages {
+            entry.set_as("pages", v);
+        }
+        if let Some(v) = &item.publisher {
+            entry.set_as("publisher", v);
+        }
+        if let Some(v) = &item.edition {
+            entry.set_as("edition", v);
+        }
+        if let Some(v) = &item.isbn {
+            entry.set_as("isbn", v);
+        }
+        if let Some(v) = &item.issn {
+            entry.set_as("issn", v);
+        }
         if let Some(doi) = &item.doi {
             entry.set_as("doi", doi);
         }
+        if let Some(arxiv) = &item.arxiv_id {
+            entry.set_as("eprint", arxiv);
+            entry.set_as("eprinttype", &"arxiv".to_string());
+        }
         if let Some(url) = &item.url {
             entry.set_as("url", url);
+        }
+        if let Some(abs) = &item.abstract_text {
+            entry.set_as("abstract", abs);
+        }
+        if !item.tags.is_empty() {
+            entry.set_as("keywords", &item.tags.join(", "));
         }
         bib.insert(entry);
     }
@@ -157,6 +196,16 @@ mod tests {
         it.doi = Some("10.1000/example.1".into());
         it.url = Some("https://example.org/widgets".into());
         it.abstract_text = Some("A study, with \"quotes\" and\na newline.".into());
+        it.container_title = Some("Journal of Examples".into());
+        it.volume = Some("12".into());
+        it.issue = Some("3".into());
+        it.pages = Some("123-145".into());
+        it.publisher = Some("Example Press".into());
+        it.isbn = Some("9780306406157".into());
+        it.issn = Some("2049-3630".into());
+        it.edition = Some("2nd".into());
+        it.arxiv_id = Some("2401.00001".into());
+        it.pmid = Some("12345678".into());
         it.tags = vec!["widgets".into(), "gadgets".into()];
         it.creators = vec![
             Creator {
@@ -180,6 +229,13 @@ mod tests {
         assert_eq!(back.year, original.year);
         assert_eq!(back.doi, original.doi);
         assert_eq!(back.url, original.url);
+        assert_eq!(back.container_title, original.container_title);
+        assert_eq!(back.volume, original.volume);
+        assert_eq!(back.issue, original.issue);
+        assert_eq!(back.pages, original.pages);
+        assert_eq!(back.publisher, original.publisher);
+        assert_eq!(back.edition, original.edition);
+        assert_eq!(back.pmid, original.pmid);
         let names = |it: &Item| {
             it.creators
                 .iter()
@@ -201,6 +257,9 @@ mod tests {
         assert_same_core(&item, &back[0]);
         assert_eq!(back[0].item_type, ItemType::JournalArticle);
         assert_eq!(back[0].tags, item.tags);
+        assert_eq!(back[0].isbn, item.isbn);
+        assert_eq!(back[0].issn, item.issn);
+        assert_eq!(back[0].arxiv_id, item.arxiv_id);
     }
 
     #[test]
@@ -218,6 +277,7 @@ mod tests {
         assert_eq!(back.len(), 1);
         assert_same_core(&item, &back[0]);
         assert_eq!(back[0].tags, item.tags);
+        assert_eq!(back[0].isbn, item.isbn);
     }
 
     #[test]
@@ -234,6 +294,14 @@ mod tests {
             rec["issued"]["date-parts"][0],
             serde_json::json!([2024, 3, 15])
         );
+        assert_eq!(rec["container-title"], "Journal of Examples");
+        assert_eq!(rec["volume"], "12");
+        assert_eq!(rec["issue"], "3");
+        assert_eq!(rec["page"], "123-145");
+        assert_eq!(rec["publisher"], "Example Press");
+        assert_eq!(rec["ISBN"], "9780306406157");
+        assert_eq!(rec["ISSN"], "2049-3630");
+        assert_eq!(rec["PMID"], "12345678");
         assert_eq!(rec["DOI"], "10.1000/example.1");
         assert_eq!(rec["URL"], "https://example.org/widgets");
     }
@@ -244,7 +312,7 @@ mod tests {
         let mut lines = text.split("\r\n");
         assert_eq!(
             lines.next().unwrap(),
-            "id,type,title,authors,year,date,doi,url,abstract,tags,collections"
+            "id,type,title,authors,year,date,container_title,volume,issue,pages,publisher,isbn,issn,edition,doi,arxiv_id,pmid,url,abstract,tags,collections"
         );
         let row = lines.next().unwrap();
         // Title has a comma-free but brace/ampersand text: unquoted is fine.

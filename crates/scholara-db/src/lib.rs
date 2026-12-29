@@ -88,6 +88,16 @@ CREATE TABLE IF NOT EXISTS items (
     year INTEGER,
     doi TEXT,
     url TEXT,
+    container_title TEXT,
+    volume TEXT,
+    issue TEXT,
+    pages TEXT,
+    publisher TEXT,
+    isbn TEXT,
+    issn TEXT,
+    edition TEXT,
+    arxiv_id TEXT,
+    pmid TEXT,
     abstract_text TEXT,
     deleted INTEGER NOT NULL DEFAULT 0,
     is_favorite INTEGER NOT NULL DEFAULT 0,
@@ -391,6 +401,15 @@ fn normalise_doi(doi: &str) -> String {
     out.trim().to_string()
 }
 
+/// Normalise an ISBN for comparison: hyphens/spaces dropped, upper-case
+/// (the ISBN-10 check digit may be `X`).
+fn normalise_isbn(isbn: &str) -> String {
+    isbn.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
 /// Normalise a title so two records of the same paper produce the same key.
 ///
 /// Case, punctuation and spacing are all noise here: "Attention Is All You
@@ -551,6 +570,30 @@ impl LibraryDb {
         )?;
         // v2 migration: item abstract (same pattern as above).
         add_column(&conn, "ALTER TABLE items ADD COLUMN abstract_text TEXT")?;
+        // v4 migration: rich bibliographic fields (journal/container,
+        // volume/issue/pages, publisher, ISBN/ISSN/edition, arXiv/PMID).
+        // Nullable TEXT columns: existing alpha.3 libraries upgrade in
+        // place, old rows read back with `None` for every new field.
+        for ddl in [
+            "ALTER TABLE items ADD COLUMN container_title TEXT",
+            "ALTER TABLE items ADD COLUMN volume TEXT",
+            "ALTER TABLE items ADD COLUMN issue TEXT",
+            "ALTER TABLE items ADD COLUMN pages TEXT",
+            "ALTER TABLE items ADD COLUMN publisher TEXT",
+            "ALTER TABLE items ADD COLUMN isbn TEXT",
+            "ALTER TABLE items ADD COLUMN issn TEXT",
+            "ALTER TABLE items ADD COLUMN edition TEXT",
+            "ALTER TABLE items ADD COLUMN arxiv_id TEXT",
+            "ALTER TABLE items ADD COLUMN pmid TEXT",
+        ] {
+            add_column(&conn, ddl)?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_items_doi ON items(doi);
+             CREATE INDEX IF NOT EXISTS idx_items_isbn ON items(isbn);
+             CREATE INDEX IF NOT EXISTS idx_items_arxiv ON items(arxiv_id);
+             CREATE INDEX IF NOT EXISTS idx_items_pmid ON items(pmid);",
+        )?;
         // v3 migration: the trash. Before it, soft-delete removed the FTS
         // entry with a value-less 'delete' command, which FTS5 ignores —
         // trashed papers kept stale index entries. Rebuild the index from
@@ -760,13 +803,13 @@ impl LibraryDb {
                     COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators,
                     i.is_favorite,
                     COALESCE((SELECT GROUP_CONCAT(t.tag, ', ') FROM item_tags t WHERE t.item_id = i.id), '') AS tags,
-                    i.updated_at
+                    i.updated_at, i.container_title
              FROM items i
              LEFT JOIN item_creators ic ON ic.item_id = i.id
              LEFT JOIN creators c ON c.id = ic.creator_id
              WHERE i.deleted = 1
                AND (?1 IS NULL OR i.updated_at < ?1 OR (i.updated_at = ?1 AND i.id < ?2))
-             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite, i.updated_at
+             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite, i.updated_at, i.container_title
              ORDER BY i.updated_at DESC, i.id DESC LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![cursor_at, cursor_id, (limit + 1) as i64], |r| {
@@ -785,6 +828,7 @@ impl LibraryDb {
                     .map(str::to_string)
                     .collect(),
                 updated_at: r.get(7)?,
+                container_title: r.get(8)?,
             })
         })?;
         let mut items = rows.collect::<Result<Vec<_>, _>>()?;
@@ -1032,10 +1076,14 @@ impl LibraryDb {
         item: &Item,
     ) -> Result<(), DbError> {
         tx.execute(
-        "INSERT INTO items (id, item_type, title, date, year, doi, url, abstract_text, deleted, created_at, updated_at, hlc)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+        "INSERT INTO items (id, item_type, title, date, year, doi, url, container_title, volume, issue, pages, publisher, isbn, issn, edition, arxiv_id, pmid, abstract_text, deleted, created_at, updated_at, hlc)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
          ON CONFLICT(id) DO UPDATE SET item_type=excluded.item_type, title=excluded.title,
            date=excluded.date, year=excluded.year, doi=excluded.doi, url=excluded.url,
+           container_title=excluded.container_title, volume=excluded.volume,
+           issue=excluded.issue, pages=excluded.pages, publisher=excluded.publisher,
+           isbn=excluded.isbn, issn=excluded.issn, edition=excluded.edition,
+           arxiv_id=excluded.arxiv_id, pmid=excluded.pmid,
            abstract_text=excluded.abstract_text,
            deleted=excluded.deleted, updated_at=excluded.updated_at, hlc=excluded.hlc",
         params![
@@ -1046,6 +1094,16 @@ impl LibraryDb {
             item.year,
             item.doi,
             item.url,
+            item.container_title,
+            item.volume,
+            item.issue,
+            item.pages,
+            item.publisher,
+            item.isbn,
+            item.issn,
+            item.edition,
+            item.arxiv_id,
+            item.pmid,
             item.abstract_text,
             item.deleted,
             item.created_at,
@@ -1269,6 +1327,19 @@ impl LibraryDb {
             args.push(Box::new(like.clone()));
             next_idx += 1;
 
+            // Rich fields: journal, publisher and the identifiers a user
+            // might paste into the search box.
+            branches.push(format!(
+                "(i.container_title LIKE ?{next_idx} ESCAPE '\\' COLLATE NOCASE \
+                  OR i.publisher LIKE ?{next_idx} ESCAPE '\\' COLLATE NOCASE \
+                  OR i.isbn LIKE ?{next_idx} ESCAPE '\\' COLLATE NOCASE \
+                  OR i.issn LIKE ?{next_idx} ESCAPE '\\' COLLATE NOCASE \
+                  OR i.arxiv_id LIKE ?{next_idx} ESCAPE '\\' COLLATE NOCASE \
+                  OR i.pmid LIKE ?{next_idx} ESCAPE '\\' COLLATE NOCASE)"
+            ));
+            args.push(Box::new(like.clone()));
+            next_idx += 1;
+
             branches.push(format!(
                 "EXISTS (SELECT 1 FROM item_creators ic \
                  JOIN creators c ON c.id = ic.creator_id \
@@ -1328,12 +1399,12 @@ impl LibraryDb {
                     COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators,
                     i.is_favorite,
                     COALESCE((SELECT GROUP_CONCAT(t.tag, ', ') FROM item_tags t WHERE t.item_id = i.id), '') AS tags,
-                    i.updated_at
+                    i.updated_at, i.container_title
              FROM items i
              LEFT JOIN item_creators ic ON ic.item_id = i.id
              LEFT JOIN creators c ON c.id = ic.creator_id
              WHERE {cursor_cond}{conds}
-             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite, i.updated_at
+             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite, i.updated_at, i.container_title
              ORDER BY {order_by} LIMIT ?{next_idx}"
         );
         let fetch_n = (limit + 1) as i64;
@@ -1359,6 +1430,7 @@ impl LibraryDb {
                     .map(str::to_string)
                     .collect(),
                 updated_at: r.get(7)?,
+                container_title: r.get(8)?,
             });
         }
         let next_cursor = if items.len() > limit {
@@ -1380,7 +1452,7 @@ impl LibraryDb {
         let row = self
             .conn
             .query_row(
-                "SELECT id, item_type, title, date, year, doi, url, abstract_text, deleted, created_at, updated_at FROM items WHERE id = ?1",
+                "SELECT id, item_type, title, date, year, doi, url, container_title, volume, issue, pages, publisher, isbn, issn, edition, arxiv_id, pmid, abstract_text, deleted, created_at, updated_at FROM items WHERE id = ?1",
                 params![id],
                 |r| {
                     Ok((
@@ -1392,9 +1464,19 @@ impl LibraryDb {
                         r.get::<_, Option<String>>(5)?,
                         r.get::<_, Option<String>>(6)?,
                         r.get::<_, Option<String>>(7)?,
-                        r.get::<_, bool>(8)?,
-                        r.get::<_, i64>(9)?,
-                        r.get::<_, i64>(10)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, Option<String>>(12)?,
+                        r.get::<_, Option<String>>(13)?,
+                        r.get::<_, Option<String>>(14)?,
+                        r.get::<_, Option<String>>(15)?,
+                        r.get::<_, Option<String>>(16)?,
+                        r.get::<_, Option<String>>(17)?,
+                        r.get::<_, bool>(18)?,
+                        r.get::<_, i64>(19)?,
+                        r.get::<_, i64>(20)?,
                     ))
                 },
             )
@@ -1407,6 +1489,16 @@ impl LibraryDb {
             year,
             doi,
             url,
+            container_title,
+            volume,
+            issue,
+            pages,
+            publisher,
+            isbn,
+            issn,
+            edition,
+            arxiv_id,
+            pmid,
             abstract_text,
             deleted,
             created_at,
@@ -1449,6 +1541,16 @@ impl LibraryDb {
             year,
             doi,
             url,
+            container_title,
+            volume,
+            issue,
+            pages,
+            publisher,
+            isbn,
+            issn,
+            edition,
+            arxiv_id,
+            pmid,
             abstract_text,
             creators,
             tags,
@@ -1893,6 +1995,106 @@ impl LibraryDb {
         Ok(out)
     }
 
+    /// Merge `drop_id` into `keep_id`: the kept record gains every field
+    /// it was missing, the union of tags/collections, and the dropped
+    /// record's notes, annotations and attachments; the dropped record
+    /// is then trashed (restorable, so a mistaken merge is undoable).
+    ///
+    /// The merged item and the trash both enter the op log, so group
+    /// sync sees the merge. Notes/annotations/attachments do not sync
+    /// yet, so their move is local-only, like their storage.
+    pub fn merge_items(
+        &mut self,
+        keep_id: &str,
+        drop_id: &str,
+        now_millis: i64,
+    ) -> Result<Item, DbError> {
+        if keep_id == drop_id {
+            return Err(DbError::ItemNotFound(
+                "cannot merge an item into itself".into(),
+            ));
+        }
+        let keep = self
+            .get_item(keep_id)?
+            .filter(|i| !i.deleted)
+            .ok_or_else(|| DbError::ItemNotFound(keep_id.to_owned()))?;
+        let drop = self
+            .get_item(drop_id)?
+            .filter(|i| !i.deleted)
+            .ok_or_else(|| DbError::ItemNotFound(drop_id.to_owned()))?;
+        let mut merged = keep;
+        macro_rules! fill {
+            ($field:ident) => {
+                if merged.$field.is_none() {
+                    merged.$field = drop.$field.clone();
+                }
+            };
+        }
+        fill!(year);
+        fill!(date);
+        fill!(doi);
+        fill!(url);
+        fill!(abstract_text);
+        fill!(container_title);
+        fill!(volume);
+        fill!(issue);
+        fill!(pages);
+        fill!(publisher);
+        fill!(isbn);
+        fill!(issn);
+        fill!(edition);
+        fill!(arxiv_id);
+        fill!(pmid);
+        if merged.creators.is_empty() {
+            merged.creators = drop.creators.clone();
+        }
+        for tag in &drop.tags {
+            if !merged.tags.contains(tag) {
+                merged.tags.push(tag.clone());
+            }
+        }
+        for col in &drop.collections {
+            if !merged.collections.contains(col) {
+                merged.collections.push(col.clone());
+            }
+        }
+        merged.updated_at = now_millis;
+        self.insert_item(&merged)?;
+        // Favourite is row state, not part of the item snapshot.
+        self.conn.execute(
+            "UPDATE items SET is_favorite = MAX(is_favorite,
+                COALESCE((SELECT is_favorite FROM items WHERE id = ?2), 0))
+             WHERE id = ?1",
+            params![keep_id, drop_id],
+        )?;
+        // Move the dropped record's children across. Attachments whose
+        // blob the kept record already has are dropped, not duplicated.
+        self.conn.execute(
+            "UPDATE notes SET item_id = ?1 WHERE item_id = ?2",
+            params![keep_id, drop_id],
+        )?;
+        self.conn.execute(
+            "UPDATE annotations SET item_id = ?1 WHERE item_id = ?2",
+            params![keep_id, drop_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM attachments WHERE item_id = ?2 AND blob_hash IN
+                (SELECT blob_hash FROM attachments WHERE item_id = ?1)",
+            params![keep_id, drop_id],
+        )?;
+        self.conn.execute(
+            "UPDATE attachments SET item_id = ?1 WHERE item_id = ?2",
+            params![keep_id, drop_id],
+        )?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO item_blobs (item_id, hash)
+             SELECT ?1, hash FROM item_blobs WHERE item_id = ?2",
+            params![keep_id, drop_id],
+        )?;
+        self.delete_item(drop_id, now_millis)?;
+        Ok(merged)
+    }
+
     /// Groups of records that look like the same paper.
     ///
     /// Zotero calls this its "duplicate items" view. Two records are
@@ -1911,16 +2113,19 @@ impl LibraryDb {
         // by? Titles and DOIs are all that is needed to find the groups.
         let mut stmt = self
             .conn
-            .prepare("SELECT id, title, doi FROM items WHERE deleted = 0 ORDER BY id")?;
+            .prepare("SELECT id, title, doi, isbn FROM items WHERE deleted = 0 ORDER BY id")?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
             ))
         })?;
 
         let mut by_doi: Vec<(String, Vec<String>)> = Vec::new();
+        let mut by_isbn: Vec<(String, Vec<String>)> = Vec::new();
+        let mut isbn_index: Vec<(String, usize)> = Vec::new();
         let mut by_title: Vec<(String, Vec<String>)> = Vec::new();
         let mut doi_index: Vec<(String, usize)> = Vec::new();
         let mut title_index: Vec<(String, usize)> = Vec::new();
@@ -1929,7 +2134,7 @@ impl LibraryDb {
         let mut in_doi_group: Vec<String> = Vec::new();
 
         for row in rows {
-            let (id, title, doi) = row?;
+            let (id, title, doi, isbn) = row?;
             if let Some(doi) = doi.as_deref().map(normalise_doi)
                 && !doi.is_empty()
             {
@@ -1938,6 +2143,19 @@ impl LibraryDb {
                     None => {
                         doi_index.push((doi.clone(), by_doi.len()));
                         by_doi.push((doi, vec![id.clone()]));
+                    }
+                }
+                in_doi_group.push(id);
+                continue;
+            }
+            if let Some(isbn) = isbn.as_deref().map(normalise_isbn)
+                && !isbn.is_empty()
+            {
+                match isbn_index.iter().find(|(key, _)| key == &isbn) {
+                    Some(&(_, at)) => by_isbn[at].1.push(id.clone()),
+                    None => {
+                        isbn_index.push((isbn.clone(), by_isbn.len()));
+                        by_isbn.push((isbn, vec![id.clone()]));
                     }
                 }
                 in_doi_group.push(id);
@@ -1967,6 +2185,16 @@ impl LibraryDb {
                 items: self.item_summaries_by_ids(&ids)?,
             });
         }
+        for (key, ids) in by_isbn {
+            if ids.len() < 2 {
+                continue;
+            }
+            groups.push(DuplicateGroup {
+                key,
+                matched_on: DuplicateMatch::Isbn,
+                items: self.item_summaries_by_ids(&ids)?,
+            });
+        }
         for (key, ids) in by_title {
             if ids.len() < 2 {
                 continue;
@@ -1988,6 +2216,67 @@ impl LibraryDb {
         Ok(groups)
     }
 
+    /// The live record that already represents `item`, if any: matched by
+    /// DOI, then ISBN, then arXiv id, then PMID, then normalised title.
+    /// Returns `(existing_id, existing_title, matched_on)`. The magic-wand
+    /// add uses this so pasting the same identifier twice never creates a
+    /// second copy.
+    pub fn find_existing_duplicate(
+        &self,
+        item: &Item,
+    ) -> Result<Option<(String, String, &'static str)>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, doi, isbn, arxiv_id, pmid FROM items
+             WHERE deleted = 0 AND id != ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![item.id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        let want_doi = item.doi.as_deref().map(normalise_doi);
+        let want_isbn = item.isbn.as_deref().map(normalise_isbn);
+        let want_title = normalise_title(&item.title);
+        let mut title_hit: Option<(String, String, &'static str)> = None;
+        for row in rows {
+            let (id, title, doi, isbn, arxiv_id, pmid) = row?;
+            if let (Some(want), Some(have)) = (&want_doi, &doi)
+                && !want.is_empty()
+                && &normalise_doi(have) == want
+            {
+                return Ok(Some((id, title, "doi")));
+            }
+            if let (Some(want), Some(have)) = (&want_isbn, &isbn)
+                && !want.is_empty()
+                && &normalise_isbn(have) == want
+            {
+                return Ok(Some((id, title, "isbn")));
+            }
+            if let (Some(want), Some(have)) = (&item.arxiv_id, &arxiv_id)
+                && want == have
+            {
+                return Ok(Some((id, title, "arxiv")));
+            }
+            if let (Some(want), Some(have)) = (&item.pmid, &pmid)
+                && want == have
+            {
+                return Ok(Some((id, title, "pmid")));
+            }
+            if title_hit.is_none()
+                && !want_title.is_empty()
+                && normalise_title(&title) == want_title
+            {
+                title_hit = Some((id, title, "title"));
+            }
+        }
+        Ok(title_hit)
+    }
+
     /// The list rows of the given records, in the order the ids came in.
     fn item_summaries_by_ids(&self, ids: &[String]) -> Result<Vec<ItemSummary>, DbError> {
         if ids.is_empty() {
@@ -2004,12 +2293,12 @@ impl LibraryDb {
                     COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators,
                     i.is_favorite,
                     COALESCE((SELECT GROUP_CONCAT(t.tag, ', ') FROM item_tags t WHERE t.item_id = i.id), '') AS tags,
-                    i.updated_at
+                    i.updated_at, i.container_title
              FROM items i
              LEFT JOIN item_creators ic ON ic.item_id = i.id
              LEFT JOIN creators c ON c.id = ic.creator_id
              WHERE i.id IN ({placeholders})
-             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite, i.updated_at"
+             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite, i.updated_at, i.container_title"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let params: Vec<&dyn rusqlite::ToSql> =
@@ -2030,6 +2319,7 @@ impl LibraryDb {
                     .map(str::to_string)
                     .collect(),
                 updated_at: r.get(7)?,
+                container_title: r.get(8)?,
             })
         })?;
         let mut found: Vec<ItemSummary> = Vec::new();
@@ -2269,6 +2559,78 @@ mod tests {
             it.tags.push(t.to_owned());
         }
         it
+    }
+
+    #[test]
+    fn alpha3_library_upgrades_in_place_with_rich_fields() {
+        // An alpha.3-shaped database: items table without the rich
+        // columns, one live row. Opening it must migrate in place and
+        // preserve the row, reading the new fields back as None.
+        let n = N.fetch_add(1, Ordering::SeqCst);
+        let path =
+            std::env::temp_dir().join(format!("scholara-alpha3-{}-{n}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE items (
+                    id TEXT PRIMARY KEY, item_type TEXT NOT NULL,
+                    title TEXT NOT NULL, date TEXT, year INTEGER, doi TEXT,
+                    url TEXT, abstract_text TEXT,
+                    deleted INTEGER NOT NULL DEFAULT 0,
+                    is_favorite INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                    hlc TEXT NOT NULL DEFAULT '');
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO items VALUES
+                    ('01ARZ3NDEKTSV4RRFFQ69G5FAV','journal_article','Old Paper',
+                     '2020',2020,'10.1000/old',NULL,NULL,0,0,1,1,'');",
+            )
+            .unwrap();
+        }
+        let mut db = LibraryDb::open_rw(&path).unwrap();
+        let old = db
+            .get_item("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+            .unwrap()
+            .expect("alpha.3 row survives migration");
+        assert_eq!(old.title, "Old Paper");
+        assert!(old.container_title.is_none() && old.isbn.is_none());
+
+        // Rich fields round-trip through insert + get.
+        let mut it = sample("Rich Paper", None);
+        it.container_title = Some("Journal of Examples".into());
+        it.volume = Some("12".into());
+        it.issue = Some("3".into());
+        it.pages = Some("123-145".into());
+        it.publisher = Some("Example Press".into());
+        it.isbn = Some("9780306406157".into());
+        it.issn = Some("2049-3630".into());
+        it.edition = Some("2nd".into());
+        it.arxiv_id = Some("1706.03762".into());
+        it.pmid = Some("12345678".into());
+        db.insert_item(&it).unwrap();
+        let back = db.get_item(&it.id).unwrap().unwrap();
+        assert_eq!(back.container_title.as_deref(), Some("Journal of Examples"));
+        assert_eq!(back.volume.as_deref(), Some("12"));
+        assert_eq!(back.issue.as_deref(), Some("3"));
+        assert_eq!(back.pages.as_deref(), Some("123-145"));
+        assert_eq!(back.publisher.as_deref(), Some("Example Press"));
+        assert_eq!(back.isbn.as_deref(), Some("9780306406157"));
+        assert_eq!(back.issn.as_deref(), Some("2049-3630"));
+        assert_eq!(back.edition.as_deref(), Some("2nd"));
+        assert_eq!(back.arxiv_id.as_deref(), Some("1706.03762"));
+        assert_eq!(back.pmid.as_deref(), Some("12345678"));
+
+        // Duplicate lookup matches by ISBN even with hyphens, and by DOI.
+        let mut probe = sample("Another Title Entirely", None);
+        probe.isbn = Some("978-0-306-40615-7".into());
+        let hit = db.find_existing_duplicate(&probe).unwrap().unwrap();
+        assert_eq!(hit.0, it.id);
+        assert_eq!(hit.2, "isbn");
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[test]
@@ -3301,5 +3663,42 @@ mod tests {
         assert!(hits("nonexistentterm").is_empty());
         // A `%` in the query stays literal — it must not match everything.
         assert!(hits("%").is_empty());
+    }
+    #[test]
+    fn merge_items_keeps_best_of_both() {
+        let mut t = TempDb::new();
+        let db = &mut t.db;
+        let mut keep = sample("Same Paper", None);
+        keep.doi = Some("10.1000/same".into());
+        keep.tags = vec!["keep-tag".into()];
+        let mut drop = sample("Same Paper", None);
+        drop.doi = Some("10.1000/same".into());
+        drop.container_title = Some("Journal of Examples".into());
+        drop.volume = Some("12".into());
+        drop.tags = vec!["drop-tag".into()];
+        db.insert_item(&keep).unwrap();
+        db.insert_item(&drop).unwrap();
+        db.upsert_note(&Note {
+            id: ulid::Ulid::new().to_string(),
+            item_id: drop.id.clone(),
+            body: "a note".into(),
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+
+        let merged = db.merge_items(&keep.id, &drop.id, 2_000).unwrap();
+        assert_eq!(
+            merged.container_title.as_deref(),
+            Some("Journal of Examples")
+        );
+        assert_eq!(merged.volume.as_deref(), Some("12"));
+        assert!(merged.tags.contains(&"keep-tag".to_owned()));
+        assert!(merged.tags.contains(&"drop-tag".to_owned()));
+        // The note moved, the duplicate is trashed, one live copy remains.
+        assert_eq!(db.list_notes(&keep.id).unwrap().len(), 1);
+        assert!(db.get_item(&drop.id).unwrap().unwrap().deleted);
+        assert!(db.find_duplicates().unwrap().is_empty());
+        assert!(db.merge_items(&keep.id, &keep.id, 3_000).is_err());
     }
 }

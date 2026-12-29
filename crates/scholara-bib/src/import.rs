@@ -3,9 +3,9 @@
 //! Both parsers are hand-written, tolerant of the shapes real exporters
 //! produce (nested braces, quoted values, `and`-joined authors, RIS
 //! continuation lines) and strict about structure: malformed input is a
-//! [`BibError::Parse`], never a panic and never a half-built item. Only
-//! fields the [`Item`] model holds are kept; venue/volume/pages and the
-//! like have nowhere to go and are dropped.
+//! [`BibError::Parse`], never a panic and never a half-built item. The
+//! rich bibliographic fields (container, volume/issue/pages, publisher,
+//! ISBN/ISSN/edition, arXiv/PMID) are kept alongside the core fields.
 
 use scholara_models::{Creator, Item, ItemType};
 
@@ -61,6 +61,25 @@ fn parse_creator(raw: &str, role: &str, id: String) -> Option<Creator> {
     })
 }
 
+/// The rich bibliographic fields both formats can carry.
+#[derive(Default)]
+struct Rich {
+    container_title: Option<String>,
+    volume: Option<String>,
+    issue: Option<String>,
+    pages: Option<String>,
+    publisher: Option<String>,
+    isbn: Option<String>,
+    issn: Option<String>,
+    edition: Option<String>,
+    arxiv_id: Option<String>,
+    pmid: Option<String>,
+}
+
+fn clean(v: Option<String>) -> Option<String> {
+    v.filter(|x| !x.trim().is_empty())
+}
+
 /// Build an item from the fields both formats share.
 #[allow(clippy::too_many_arguments)]
 fn build_item(
@@ -74,6 +93,7 @@ fn build_item(
     url: Option<String>,
     abstract_text: Option<String>,
     tags: Vec<String>,
+    rich: Rich,
     now_millis: i64,
 ) -> Result<Item, BibError> {
     let mut item = Item::new(item_type, title.trim(), now_millis)
@@ -83,6 +103,16 @@ fn build_item(
     item.doi = doi.filter(|d| !d.trim().is_empty());
     item.url = url.filter(|u| !u.trim().is_empty());
     item.abstract_text = abstract_text.filter(|a| !a.trim().is_empty());
+    item.container_title = clean(rich.container_title);
+    item.volume = clean(rich.volume);
+    item.issue = clean(rich.issue);
+    item.pages = clean(rich.pages);
+    item.publisher = clean(rich.publisher);
+    item.isbn = clean(rich.isbn);
+    item.issn = clean(rich.issn);
+    item.edition = clean(rich.edition);
+    item.arxiv_id = clean(rich.arxiv_id);
+    item.pmid = clean(rich.pmid);
     item.tags = tags;
     for (i, raw) in authors.iter().enumerate() {
         if let Some(c) = parse_creator(raw, "author", format!("{}-c{i}", item.id)) {
@@ -412,6 +442,23 @@ pub fn import_bibtex(input: &str, now_millis: i64) -> Result<Vec<Item>, BibError
             get("url"),
             get("abstract"),
             tags,
+            Rich {
+                container_title: get("journal")
+                    .or_else(|| get("booktitle"))
+                    .or_else(|| get("journaltitle"))
+                    .or_else(|| get("series")),
+                volume: get("volume"),
+                issue: get("number").or_else(|| get("issue")),
+                pages: get("pages"),
+                publisher: get("publisher"),
+                isbn: get("isbn"),
+                issn: get("issn"),
+                edition: get("edition"),
+                arxiv_id: get("eprint").filter(|_| {
+                    get("archiveprefix").is_none_or(|a| a.eq_ignore_ascii_case("arxiv"))
+                }),
+                pmid: get("pmid"),
+            },
             now_millis,
         )?);
     }
@@ -450,6 +497,9 @@ struct RisRecord {
     url: Option<String>,
     abstract_text: Option<String>,
     tags: Vec<String>,
+    rich: Rich,
+    start_page: Option<String>,
+    end_page: Option<String>,
 }
 
 impl RisRecord {
@@ -470,6 +520,15 @@ impl RisRecord {
             self.url,
             self.abstract_text,
             self.tags,
+            Rich {
+                pages: match (self.start_page, self.end_page) {
+                    (Some(sp), Some(ep)) => Some(format!("{sp}-{ep}")),
+                    (Some(sp), None) => Some(sp),
+                    (None, Some(ep)) => Some(ep),
+                    (None, None) => self.rich.pages,
+                },
+                ..self.rich
+            },
             now_millis,
         )
     }
@@ -504,6 +563,26 @@ pub fn import_ris(input: &str, now_millis: i64) -> Result<Vec<Item>, BibError> {
         "UR" => rec.url = Some(value.to_string()),
         "AB" | "N2" => rec.abstract_text = Some(value.to_string()),
         "KW" => rec.tags.push(value.to_string()),
+        "JO" | "JF" | "T2" | "JA" => rec.rich.container_title = Some(value.to_string()),
+        "VL" => rec.rich.volume = Some(value.to_string()),
+        "IS" => rec.rich.issue = Some(value.to_string()),
+        "SP" => rec.start_page = Some(value.to_string()),
+        "EP" => rec.end_page = Some(value.to_string()),
+        "PB" => rec.rich.publisher = Some(value.to_string()),
+        "ET" => rec.rich.edition = Some(value.to_string()),
+        "SN" => {
+            // RIS uses SN for both ISBN and ISSN; length tells them apart
+            // (ISBN-10/13 vs 8-character ISSN).
+            let digits = value.chars().filter(|c| c.is_ascii_alphanumeric()).count();
+            if digits >= 10 {
+                rec.rich.isbn = Some(value.to_string());
+            } else {
+                rec.rich.issn = Some(value.to_string());
+            }
+        }
+        "AN" if value.chars().all(|c| c.is_ascii_digit()) && !value.is_empty() => {
+            rec.rich.pmid = Some(value.to_string());
+        }
         _ => {}
     };
 
