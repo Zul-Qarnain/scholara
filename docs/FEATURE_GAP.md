@@ -7,8 +7,9 @@ half-built, and where help would matter most — without having to reverse
 engineer the codebase first. If a row here disagrees with the code, the
 code wins and this file has a bug; please fix it in your PR.
 
-- Last audited: 2026-12-29, against Scholara `0.1.0-alpha.3`, including the work listed under
-  [Recently landed](#recently-landed-in-010-alpha3).
+- Last audited: 2026-12-29, against Scholara `0.1.0-alpha.3`; updated
+  2026-12-30 for the unreleased rich-fields + add-by-identifier work
+  listed under [Recently landed](#recently-landed-in-010-alpha3).
 - Clean-room rule: feature ideas only, described in our own words. No
   Zotero or Rotero code, assets, or text is copied anywhere in this
   project. Zotero is AGPL-3.0; Scholara is Apache-2.0. Please keep it
@@ -33,6 +34,30 @@ code wins and this file has a bug; please fix it in your PR.
 These were gaps in the audit and have since been implemented and
 released in 0.1.0-alpha.3; see the [changelog](../CHANGELOG.md).
 
+### Unreleased (after alpha.3)
+
+- **Rich item fields.** Container (journal/proceedings/series), volume,
+  issue, pages, publisher, ISBN, ISSN, edition, arXiv ID and PMID are
+  now in the model and schema (existing libraries migrate in place),
+  shown in the inspector DETAILS section, carried by BibLaTeX/BibTeX/
+  RIS/CSL-JSON/CSV export and BibTeX/RIS import, and kept on Zotero
+  import. Inspector editing of these fields is not wired yet.
+- **Add by identifier (magic wand).** One input in the desktop `+ Add`
+  dialog and `scholara add --identifier <id>` (or `--doi` with no
+  title) accepts a DOI (bare, `doi:`, doi.org URL), arXiv ID/URL,
+  ISBN-10/13 (checksum-validated, normalised to ISBN-13) or PMID.
+  Metadata resolves from CrossRef/OpenAlex, arXiv, Open Library with a
+  Google Books fallback, and PubMed — free public APIs only, built
+  clean-room from their public specs. Duplicates are refused by
+  DOI/ISBN/arXiv/PMID/title before inserting; offline/404 adds nothing.
+- **Open-access PDF auto-download.** After an identifier add, Scholara
+  tries arXiv's own PDF, then Unpaywall/OpenAlex best OA locations,
+  validates the `%PDF-` magic bytes and a 50 MiB cap, and attaches
+  through the normal blob store. Paywalls are never bypassed; the
+  outcome (downloaded / no OA copy / failed) is reported in the UI
+  status line and CLI JSON. Identifying metadata from a dropped PDF
+  is still missing.
+
 - **Trash, restore, permanent delete.** Deleting an item now only
   tombstones it — tags, creators, and collection memberships are kept —
   and the daemon exposes `library.trash`, `library.restore`, and
@@ -43,16 +68,14 @@ released in 0.1.0-alpha.3; see the [changelog](../CHANGELOG.md).
 - **Bibliography interchange.** Export to BibTeX, RIS, CSL-JSON, and CSV
   joins the existing BibLaTeX export, and the CLI can import BibTeX and
   RIS files (`scholara export --format …`, `scholara import file.bib`).
-  Every format carries only what the item model holds today — title,
-  date/year, DOI, URL, abstract, creators, tags — because there is no
-  journal, volume, pages, or publisher field to put in them yet.
+  (Rich fields joined these formats in the unreleased work above.)
 - **DOI/arXiv metadata enrichment on browser capture.** When the browser
   extension saves a page, it forwards the page's `citation_doi` /
   `citation_arxiv_id` meta tags (or an identifier found in the URL), and
   the connector fills in missing fields from CrossRef or arXiv. If the
   lookup fails or you are offline, the capture is still saved exactly as
-  submitted. This is capture-time enrichment only: there is still no
-  "add by DOI" command in the CLI or desktop app, and no ISBN lookup.
+  submitted. (CLI/desktop add-by-identifier and ISBN lookup landed in
+  the unreleased work above.)
 - **MCP server on `rmcp` 2.1**, speaking MCP protocol `2025-11-25` with
   draft 2020-12 JSON Schemas for tool inputs. Transport is still stdio
   only.
@@ -85,17 +108,13 @@ released in 0.1.0-alpha.3; see the [changelog](../CHANGELOG.md).
    the operation log, so they silently do not travel through group sync.
    The README discloses attachments; notes, annotations, and favorites
    are the same story.
-4. **Item metadata is barely editable.** The desktop UI has no add-paper
-   form and no editor for title, authors, year, tags, or collection
-   membership; tags can be filtered by but not added, removed, or
-   renamed in the UI. Collections render as a flat list even though a
-   parent collection can be stored (the CLI accepts `--parent`), and the
+4. **Item metadata is barely editable.** The desktop has an
+   add-by-identifier dialog and a manual add form, but no editor for
+   title, authors, year, rich fields, tags, or collection membership;
+   tags can be filtered by but not added, removed, or renamed in the
+   UI. Collections render as a flat list even though a parent
+   collection can be stored (the CLI accepts `--parent`), and the
    Zotero importer flattens the collection tree on the way in.
-5. **The item model is thin.** An item holds title, date/year, DOI, URL,
-   abstract, creators, tags, and collections — no journal, volume,
-   pages, publisher, ISBN, or ISSN. That one fact caps export quality,
-   duplicate matching, and import fidelity all at once, which is why
-   several rows below say "done, within model-field limits".
 
 ## Matrix
 
@@ -108,8 +127,8 @@ released in 0.1.0-alpha.3; see the [changelog](../CHANGELOG.md).
 | Saved searches (smart collections) | missing | No table, model, IPC, or UI. The existing `ItemFilter` already serialises, which is a good substrate to build on | H | M |
 | Advanced search (field conditions, any/all, date ranges) | missing | Only substring query plus single tag/collection/type/favorite/unfiled filters (`ItemFilter`) | M | M |
 | Related items (manual bidirectional links) | missing | No relation table, model, or UI | M | M |
-| Duplicate detection | done (basic) | Grouping by DOI, then by normalised title; Duplicates dialog in the UI; no ISBN/author/year comparison | — | — |
-| Duplicate merge (keep fields/tags/collections/notes/attachments) | missing | The dialog only offers deleting one copy; no merge in db/core/IPC. Trash/restore landing first makes this safer to build | H | M |
+| Duplicate detection | done (basic) | Grouping by DOI, then ISBN, then normalised title; Duplicates dialog in the UI; identifier add also checks arXiv/PMID before inserting. No author/year comparison | — | — |
+| Duplicate merge (keep fields/tags/collections/notes/attachments) | done | Duplicates dialog "Merge all into the first record" + `scholara merge <keep> <drop>` + `library.duplicates.merge` IPC: missing fields filled, tags/collections unioned, notes/annotations/attachments moved, duplicate trashed (restorable). Child moves are local-only until notes/attachments sync | — | — |
 | Trash (view, restore, empty, auto-purge) | done | Delete tombstones the item and keeps its tags/creators/collections; `library.trash` / `library.restore` / `library.delete_permanent` IPC with synced delete/restore/purge ops. No bulk empty-trash, no auto-purge | — | — |
 | Child notes (rich text, multiple per item, searchable) | partial | `notes` table and an inspector editor, but the UI edits only the first note; plain text/Markdown body, no rich text; notes are not covered by search and do not sync | M | M |
 | Standalone notes | missing | `notes.item_id` is `NOT NULL`; a note item type exists but there is no standalone-note workflow | L | S–M |
@@ -118,17 +137,17 @@ released in 0.1.0-alpha.3; see the [changelog](../CHANGELOG.md).
 | EPUB / web-snapshot reader | missing | PDF only; attachments are assumed to be PDFs | L | L |
 | Annotations/highlights (colours, comments, underline/note/area/ink, tags, sidebar) | partial | Line-based highlights saved in one fixed colour with a list in the PDF pane; the annotation model has colour/note fields, but the UI sets an empty note and one colour, with no underline/area/ink, no edit/delete UI, and no sync | H | M |
 | Full-text search inside PDFs | partial (unwired) | `chunks_fts` and the chunk search queries exist, but no indexing pipeline ever fills them and library search never looks at chunks | H | M |
-| Metadata lookup by DOI | done (browser capture) | The connector resolves DOIs through CrossRef when the extension saves a page (`citation_doi` meta tag or identifier in the URL) and fills missing fields; offline or failed lookups fall back to saving the capture as submitted. No CLI/desktop "add by DOI" yet | — | — |
-| Metadata lookup by arXiv ID | done (browser capture) | Same path as DOI, resolving through arXiv (`citation_arxiv_id` meta tag or arXiv URL). No CLI/desktop "add by arXiv ID" yet | — | — |
-| Metadata lookup by ISBN / PMID | missing | No resolver, and the item model has no ISBN field | M | M |
-| Retrieve metadata for a dropped PDF / find an available PDF | missing | Attaching a PDF stores its bytes only; no identification from PDF text and no open-access lookup | M | M–L |
+| Metadata lookup by DOI | done | Browser capture enrichment, plus desktop `+ Add` and `scholara add --identifier`/`--doi` resolving via CrossRef with OpenAlex fallback; duplicates refused; offline/404 adds nothing | — | — |
+| Metadata lookup by arXiv ID | done | Browser capture enrichment, plus desktop/CLI add-by-identifier resolving through the arXiv API, with the arXiv PDF attached | — | — |
+| Metadata lookup by ISBN / PMID | done | ISBN-10/13 checksum-validated and normalised to ISBN-13, resolved via Open Library with Google Books fallback; PMID via PubMed E-utilities. Desktop + CLI | — | — |
+| Retrieve metadata for a dropped PDF / find an available PDF | partial | Identifier add auto-downloads a legal OA PDF (arXiv/Unpaywall/OpenAlex, magic-byte + size validation). Attaching a dropped PDF still stores bytes only; no identification from PDF text | M | M |
 | Browser connector capture (rich metadata + PDF, choose collection/tags) | partial | MV3 popup sends the page title/URL plus `citation_doi`/`citation_arxiv_id` identifiers, and the connector enriches missing fields from CrossRef/arXiv; still no PDF capture and no collection/tag picker | H | M |
 | Site translators (hundreds of sites) | missing (runtime stub) | Only a lazy JavaScript runtime shell in `scholara-ingest`; the clean-room rule also bars shipping Zotero's translator corpus, so this needs our own extractors (embedded metadata such as citation meta tags, JSON-LD, COinS) | H | L |
 | Export BibLaTeX | done | `scholara-bib` exporter with stable cite keys; used by MCP, the connector export endpoint, and the inspector's Copy BibLaTeX | — | — |
-| Export BibTeX | done (model-field limits) | `export_bibtex` in `scholara-bib`, CLI `scholara export --format bibtex`; carries only the fields the item model holds | — | — |
-| Export RIS | done (model-field limits) | `export_ris` in `scholara-bib`, CLI `scholara export --format ris`; same field limits | — | — |
-| Export CSL-JSON | done (model-field limits) | `export_csl_json` in `scholara-bib`, CLI `scholara export --format csl-json`; same field limits. This is data export, not citation-style rendering | — | — |
-| Export CSV | done (model-field limits) | `export_csv` in `scholara-bib`, CLI `scholara export --format csv`; same field limits | — | — |
+| Export BibTeX | done | `export_bibtex` in `scholara-bib`, CLI `scholara export --format bibtex`; carries the rich fields | — | — |
+| Export RIS | done | `export_ris` in `scholara-bib`, CLI `scholara export --format ris`; carries the rich fields | — | — |
+| Export CSL-JSON | done | `export_csl_json` in `scholara-bib`, CLI `scholara export --format csl-json`; carries the rich fields. This is data export, not citation-style rendering | — | — |
+| Export CSV | done | `export_csv` in `scholara-bib`, CLI `scholara export --format csv`; carries the rich fields | — | — |
 | Citation styles / CSL rendering (thousands of styles, bibliography generation) | missing | No style engine; exporting CSL-JSON data is not the same as rendering a formatted bibliography in APA, Chicago, etc. | H | L |
 | Cite-while-you-write (Word/LibreOffice/Google Docs plugins, live citations) | missing | No word-processor add-in. Copy BibLaTeX, the export formats, and the MCP export tool are the current substitutes | H | L |
 | Quick Copy / drag citations, formatted bibliography copy | partial | Copy BibLaTeX button in the inspector only; no formatted (APA etc.) copy, which needs the CSL row above | M | M |
@@ -144,11 +163,11 @@ released in 0.1.0-alpha.3; see the [changelog](../CHANGELOG.md).
 | Reading status (to-read/read, read position) | partial | Favorites (star) and tags-as-workflow only; no status field and no remembered page | M | S |
 | Attachments: stored files | done | BLAKE3 content-addressed blob store with deduplication, attach via UI/IPC, open in the reader | — | — |
 | Attachments: linked files / linked URLs, rename-from-metadata, show in folder | missing | Attachments hold only a blob hash and filename; no path or link column | M | S–M |
-| Import from Zotero | partial | Items, creators, tags, collections (flattened), and PDF blobs come across; notes and annotations are skipped, and fields the item model cannot hold (journal, publisher, pages, ISBN…) are dropped | H | M |
-| Import BibTeX/BibLaTeX | done (model-field limits) | `import_bibtex` in `scholara-bib`, CLI `scholara import file.bib`; fields with no home in the item model are not kept | — | — |
-| Import RIS | done (model-field limits) | `import_ris` in `scholara-bib`, CLI `scholara import file.ris`; same field limits | — | — |
+| Import from Zotero | partial | Items, creators, tags, collections (flattened), PDF blobs, and rich fields (journal, volume, pages, publisher, ISBN/ISSN, edition) come across; notes and annotations are skipped | H | M |
+| Import BibTeX/BibLaTeX | done | `import_bibtex` in `scholara-bib`, CLI `scholara import file.bib`; rich fields kept | — | — |
+| Import RIS | done | `import_ris` in `scholara-bib`, CLI `scholara import file.ris`; rich fields kept (SN carries ISBN or ISSN, not both) | — | — |
 | Import other (Mendeley/EndNote/CSL-JSON/CSV) | missing | No importers for these yet; CSL-JSON and CSV are export-only today | L | M |
-| Rich item fields (journal, volume, pages, publisher, ISBN, ISSN, edition…) | missing | The item model holds title/date/year/DOI/URL/abstract/creators/tags/collections only. This caps export quality, CSL rendering, duplicate matching, and import fidelity | H | M–L |
+| Rich item fields (journal, volume, pages, publisher, ISBN, ISSN, edition…) | done (display; no editor) | Model + migrated schema + inspector DETAILS + all importers/exporters + Zotero import. Editing rich fields in the UI is not wired yet | M | S–M |
 | API (web API / local HTTP API) | partial | Local connector HTTP API (save/search/get/delete/export/events) with bearer auth; no collections/tags/notes endpoints and no hosted API | M | M |
 | MCP server | done (beyond Zotero) | 8 tools over stdio on `rmcp` 2.1 (MCP `2025-11-25`); caveats: `get_citation_graph` is a stub, `get_paper_chunks` is empty until PDF indexing exists, `add_paper` is a title stub, no Streamable HTTP transport | — | — |
 | Plugins/extensions | missing | No plugin API or loader | M | L |
@@ -210,19 +229,14 @@ including the star requirement for merging.
   serialisable `ItemFilter` — a table, IPC methods, and a sidebar
   section. First-version filters would be weaker than Zotero's
   conditions (single tag/collection, substring query) and still useful.
-- **Duplicate merge** (H, M): merge two records keeping the best fields,
-  tags, collections, notes, and attachments, instead of only deleting
-  one copy. Trash/restore landing first makes this much safer.
 - **PDF indexing + full-text search** (H, M): wire attach/import →
   text extraction → chunk → embed → store, then add a search surface.
   The parts exist; this is mostly the missing pipeline, and it also
   makes the MCP `get_paper_chunks` tool return real data.
 - **Tag management in the UI** (H, M): add/remove/rename tags and
   filter by more than one tag.
-- **Rich item fields** (H, M–L): journal, volume, pages, publisher,
-  ISBN, and friends in the model, schema, importers, and exporters.
-  Foundational and wide — please open an issue to agree the shape
-  before writing code.
+- **Inspector metadata editing** (M, S–M): edit title/authors/year and
+  the rich fields in place instead of delete-and-re-add.
 - **Notes/annotations/favorites/attachment sync** (H, M–L): new op-log
   entities and, for attachments, blob transport. Needs a design
   discussion first, especially around privacy of annotations in groups.

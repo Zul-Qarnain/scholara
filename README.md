@@ -35,9 +35,9 @@
 - **Library:** collections, tags, favorites, notes, attachments, duplicate detection, and a trash with restore and permanent delete
 - **Search:** title, authors, DOI, abstract and tags; local similarity ranking with `search --semantic`
 - **Reading:** built-in PDFium reader with zoom, page jump and highlights
-- **Citing:** BibLaTeX, BibTeX, RIS, CSL-JSON and CSV export with stable keys (within the fields the item model holds — no journal/volume/pages yet)
+- **Citing:** BibLaTeX, BibTeX, RIS, CSL-JSON and CSV export with stable keys, carrying journal/volume/issue/pages/publisher/ISBN/ISSN/edition
 - **Migration:** Zotero import (items, creators, tags, PDFs); BibTeX and RIS import from the CLI
-- **Capture:** browser extension save enriched from CrossRef (DOI) or arXiv metadata when the page carries a `citation_doi` / `citation_arxiv_id` identifier, with an offline fallback that still saves the page
+- **Capture:** add by identifier — paste a DOI, arXiv ID, ISBN or PMID in the desktop `+ Add` dialog or `scholara add --identifier <id>` and the metadata (plus the legal open-access PDF, when one exists) is fetched automatically; browser extension save enriched from CrossRef/arXiv, with an offline fallback that still saves the page
 - **Group sync:** shared file, folder, Git repository or WebDAV
 - **Automation:** CLI, single-writer daemon, MCP server (8 tools) and a browser extension
 

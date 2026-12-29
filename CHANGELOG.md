@@ -6,6 +6,24 @@ All notable changes to Scholara are documented here, following
 
 ## [Unreleased]
 
+### Added
+- Add by identifier: paste a DOI, arXiv ID, ISBN or PMID into the
+  desktop `+ Add` dialog (or `scholara add --identifier <id>`) and
+  Scholara fetches the details from CrossRef/OpenAlex, arXiv, Open
+  Library/Google Books or PubMed, refuses duplicates, and attaches
+  the legal open-access PDF when one exists (arXiv/Unpaywall/OpenAlex;
+  paywalls are never bypassed). `scholara add --doi <doi>` with no
+  title does the same; `--no-pdf` skips the download.
+- Duplicate merge: the Duplicates dialog can merge a group into its
+  first record (missing fields filled, tags/collections unioned,
+  notes/annotations/attachments moved, the duplicate trashed), also
+  `scholara merge <keep> <drop>`.
+- Rich bibliographic fields — journal/container, volume, issue, pages,
+  publisher, ISBN, ISSN, edition, arXiv ID, PMID — stored in the
+  library (existing libraries upgrade in place), shown in the
+  inspector, and carried by BibLaTeX/BibTeX/RIS/CSL-JSON/CSV export,
+  BibTeX/RIS import, and Zotero import.
+
 ## [0.1.0-alpha.3] — 2026-12-30
 
 ### Added
