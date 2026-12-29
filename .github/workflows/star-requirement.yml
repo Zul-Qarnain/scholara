@@ -1,0 +1,45 @@
+name: Star Requirement
+
+# A PR may only merge once its author has starred Zul-Qarnain/scholara.
+# Starring does not re-run PR checks, so a schedule re-checks open PRs
+# every 15 minutes and refreshes their head commit status.
+#
+# SECURITY: pull_request_target runs with a write token on fork PRs, so
+# this workflow must never check out or run PR head code. It checks out
+# only the base repository (explicit base SHA below) and runs only
+# .github/scripts/star_gate.py from there.
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+  statuses: write
+
+concurrency:
+  group: star-requirement-${{ github.event.pull_request.number || 'refresh' }}
+  cancel-in-progress: false
+
+jobs:
+  star-requirement:
+    name: Star Requirement
+    runs-on: ubuntu-latest
+    steps:
+      # Base repository only: for pull_request_target the default ref is
+      # already the base branch; pinning the base SHA makes that explicit.
+      # Never use github.event.pull_request.head.* here.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Check the PR author has starred the repository
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: python3 .github/scripts/star_gate.py
