@@ -40,6 +40,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Cmd {
     /// Run the IPC daemon in the foreground (same as `scholara-d`).
     Serve {
@@ -54,9 +55,21 @@ enum Cmd {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Add a paper stub.
+    /// Add by identifier (magic wand), or add a manual stub with a title.
+    ///
+    /// `scholara add --identifier 10.1000/xyz` (or an arXiv ID, ISBN or
+    /// PMID) resolves the metadata from the free public APIs and tries
+    /// to attach the legal open-access PDF. `scholara add --doi <doi>`
+    /// with no title does the same. With a title, a manual stub is
+    /// added exactly as given (no network).
     Add {
-        title: String,
+        title: Option<String>,
+        /// DOI, arXiv ID, ISBN or PMID to resolve and add.
+        #[arg(long)]
+        identifier: Option<String>,
+        /// Do not try to download the open-access PDF.
+        #[arg(long)]
+        no_pdf: bool,
         #[arg(long)]
         kind: Option<String>,
         #[arg(long)]
@@ -66,9 +79,35 @@ enum Cmd {
         authors: Vec<String>,
         #[arg(long)]
         doi: Option<String>,
+        /// Journal / proceedings / series name (manual add).
+        #[arg(long)]
+        container: Option<String>,
+        #[arg(long)]
+        volume: Option<String>,
+        #[arg(long)]
+        issue: Option<String>,
+        #[arg(long)]
+        pages: Option<String>,
+        #[arg(long)]
+        publisher: Option<String>,
+        #[arg(long)]
+        isbn: Option<String>,
+        #[arg(long)]
+        issn: Option<String>,
+        #[arg(long)]
+        edition: Option<String>,
     },
     /// Soft-delete an item: move it to the trash (tombstone + op_log).
     Delete { id: String },
+    /// Merge a duplicate record into the one to keep: missing fields,
+    /// tags, collections, notes and attachments move across, then the
+    /// duplicate goes to the trash.
+    Merge {
+        /// The record to keep.
+        keep: String,
+        /// The duplicate to merge in and trash.
+        drop: String,
+    },
     /// List the trash, most recently trashed first (keyset page as JSON).
     /// Read-only: `updated_at` on each row is when it was trashed.
     Trash {
@@ -166,7 +205,7 @@ enum Writer {
     /// Routed to the running daemon over IPC — the daemon is the single writer.
     Daemon(scholara_ipc::Client),
     /// This process is the single writer (explicit `--standalone`).
-    Local(scholara_core::AppEngine),
+    Local(Box<scholara_core::AppEngine>),
 }
 
 impl Writer {
@@ -180,6 +219,50 @@ impl Writer {
                 serde_json::from_value(v).map_err(|e| e.to_string())
             }
             Writer::Local(e) => e.upsert_item(item).map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn add_by_identifier(
+        &mut self,
+        identifier: &str,
+        download_pdf: bool,
+    ) -> Result<scholara_models::AddIdentifierOutcome, String> {
+        match self {
+            Writer::Daemon(c) => {
+                let v = c
+                    .request(
+                        "library.add_by_identifier",
+                        serde_json::json!({
+                            "identifier": identifier,
+                            "download_pdf": download_pdf,
+                        }),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_value(v["outcome"].clone()).map_err(|e| e.to_string())
+            }
+            Writer::Local(e) => e
+                .add_by_identifier(identifier, download_pdf)
+                .await
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn merge_items(&mut self, keep: &str, drop: &str) -> Result<Item, String> {
+        match self {
+            Writer::Daemon(c) => {
+                let v = c
+                    .request(
+                        "library.duplicates.merge",
+                        serde_json::json!({ "keep_id": keep, "drop_id": drop }),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_value(v["item"].clone()).map_err(|e| e.to_string())
+            }
+            Writer::Local(e) => e
+                .merge_items(keep, drop, now_ms())
+                .map_err(|e| e.to_string()),
         }
     }
 
@@ -469,11 +552,48 @@ async fn main() {
         // Mutations: route through the daemon unless --standalone.
         Cmd::Add {
             title,
+            identifier,
+            no_pdf,
             kind,
             year,
             authors,
             doi,
+            container,
+            volume,
+            issue,
+            pages,
+            publisher,
+            isbn,
+            issn,
+            edition,
         } => {
+            // Magic wand: an explicit --identifier, or --doi with no
+            // title, resolves metadata (and the OA PDF) automatically.
+            let wand = identifier.or_else(|| if title.is_none() { doi.clone() } else { None });
+            if let Some(identifier) = wand {
+                let mut writer = open_writer(&ctx).await;
+                match writer.add_by_identifier(&identifier, !no_pdf).await {
+                    Ok(outcome) => {
+                        println!("{}", serde_json::to_string_pretty(&outcome).unwrap());
+                        if outcome.duplicate {
+                            eprintln!(
+                                "already in library (matched on {}): {}",
+                                outcome.matched_on.as_deref().unwrap_or("title"),
+                                outcome.title
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("add: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            let Some(title) = title else {
+                eprintln!("add: give a title, or --identifier <DOI|arXiv ID|ISBN|PMID>");
+                std::process::exit(2);
+            };
             let item_type = match kind.as_deref() {
                 None => scholara_models::ItemType::Preprint,
                 Some(s) => match s.parse() {
@@ -490,6 +610,14 @@ async fn main() {
             });
             item.year = year;
             item.doi = doi;
+            item.container_title = container;
+            item.volume = volume;
+            item.issue = issue;
+            item.pages = pages;
+            item.publisher = publisher;
+            item.isbn = isbn;
+            item.issn = issn;
+            item.edition = edition;
             item.creators = authors.iter().map(|a| parse_author(a)).collect();
             let mut writer = open_writer(&ctx).await;
             match writer.upsert_item(&item).await {
@@ -499,6 +627,19 @@ async fn main() {
                 ),
                 Err(e) => {
                     eprintln!("add: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Merge { keep, drop } => {
+            let mut writer = open_writer(&ctx).await;
+            match writer.merge_items(&keep, &drop).await {
+                Ok(item) => println!(
+                    "{}",
+                    serde_json::json!({"merged_into": item.id, "title": item.title})
+                ),
+                Err(e) => {
+                    eprintln!("merge: {e}");
                     std::process::exit(1);
                 }
             }
@@ -958,7 +1099,7 @@ async fn open_writer(ctx: &Ctx) -> Writer {
             "standalone mode: this process is the single writer for {}",
             ctx.db.display()
         );
-        return Writer::Local(engine);
+        return Writer::Local(Box::new(engine));
     }
     let sock = ctx.socket.clone().unwrap_or_else(default_socket);
     match connect_daemon(&sock, &ctx.db).await {

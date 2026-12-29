@@ -220,6 +220,17 @@ struct SaveBody {
     doi: Option<String>,
     /// Explicit arXiv id (bare, `arxiv:`-prefixed, or an arxiv.org URL).
     arxiv_id: Option<String>,
+    /// Explicit ISBN-10/13 (checksum-validated on resolve).
+    isbn: Option<String>,
+    /// Explicit PubMed id.
+    pmid: Option<String>,
+    container_title: Option<String>,
+    volume: Option<String>,
+    issue: Option<String>,
+    pages: Option<String>,
+    publisher: Option<String>,
+    issn: Option<String>,
+    edition: Option<String>,
 }
 
 /// The identifier a save payload carries: explicit fields first, then
@@ -227,6 +238,21 @@ struct SaveBody {
 fn payload_identifier(b: &SaveBody) -> Option<Identifier> {
     if let Some(doi) = b.doi.as_deref().and_then(normalize_doi) {
         return Some(Identifier::Doi(doi));
+    }
+    if let Some(isbn) = b
+        .isbn
+        .as_deref()
+        .and_then(scholara_ingest::resolvers::normalize_isbn)
+    {
+        return Some(Identifier::Isbn(isbn));
+    }
+    if let Some(pmid) = b
+        .pmid
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    {
+        return Some(Identifier::Pmid(pmid.to_owned()));
     }
     if let Some(id) = b.arxiv_id.as_deref().and_then(normalize_arxiv_id) {
         return Some(Identifier::Arxiv(id));
@@ -292,6 +318,37 @@ async fn save(
         && let Some(doi) = identifier.as_ref().and_then(Identifier::doi)
     {
         item.doi = Some(doi.to_owned());
+    }
+    // Submitted rich fields win over resolved ones.
+    if b.container_title.is_some() {
+        item.container_title = b.container_title.clone();
+    }
+    if b.volume.is_some() {
+        item.volume = b.volume.clone();
+    }
+    if b.issue.is_some() {
+        item.issue = b.issue.clone();
+    }
+    if b.pages.is_some() {
+        item.pages = b.pages.clone();
+    }
+    if b.publisher.is_some() {
+        item.publisher = b.publisher.clone();
+    }
+    if b.issn.is_some() {
+        item.issn = b.issn.clone();
+    }
+    if b.edition.is_some() {
+        item.edition = b.edition.clone();
+    }
+    if item.isbn.is_none() {
+        item.isbn = b
+            .isbn
+            .as_deref()
+            .and_then(scholara_ingest::resolvers::normalize_isbn);
+    }
+    if item.pmid.is_none() {
+        item.pmid = b.pmid.clone();
     }
     let id = item.id.clone();
     let doi = item.doi.clone();
@@ -479,6 +536,7 @@ mod tests {
             ResolverBases {
                 crossref: mock.clone(),
                 arxiv: mock,
+                ..ResolverBases::default()
             },
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

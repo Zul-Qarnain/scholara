@@ -74,6 +74,20 @@ fn non_empty(s: String) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value, IngestError> {
+    Ok(client
+        .get(url)
+        .header(
+            "User-Agent",
+            "scholara/0.1 (+https://github.com/Zul-Qarnain/scholara)",
+        )
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
+}
+
 fn crossref_type(t: &str) -> ItemType {
     match t {
         "journal-article" => ItemType::JournalArticle,
@@ -117,7 +131,10 @@ pub async fn resolve_crossref(
     let url = format!("{}/works/{}", base.trim_end_matches('/'), pct_encode(doi));
     let v: Value = client
         .get(&url)
-        .header("User-Agent", "scholara/0.1 (mailto:scholara@localhost)")
+        .header(
+            "User-Agent",
+            "scholara/0.1 (+https://github.com/Zul-Qarnain/scholara)",
+        )
         .send()
         .await?
         .error_for_status()?
@@ -160,6 +177,34 @@ pub async fn resolve_crossref(
         }
     }
     item.year = crossref_year(m);
+    item.container_title = m["container-title"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .and_then(non_empty);
+    item.volume = m["volume"].as_str().map(str::to_owned).and_then(non_empty);
+    item.issue = m["issue"].as_str().map(str::to_owned).and_then(non_empty);
+    item.pages = m["page"].as_str().map(str::to_owned).and_then(non_empty);
+    item.publisher = m["publisher"]
+        .as_str()
+        .map(str::to_owned)
+        .and_then(non_empty);
+    item.isbn = m["ISBN"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .and_then(normalize_isbn);
+    item.issn = m["ISSN"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .and_then(non_empty);
+    item.edition = m["edition-number"]
+        .as_str()
+        .map(str::to_owned)
+        .and_then(non_empty);
     item.doi = m["DOI"].as_str().map(str::to_owned);
     item.url = m["URL"].as_str().map(str::to_owned);
     item.abstract_text = m["abstract"].as_str().map(strip_markup).and_then(non_empty);
@@ -231,8 +276,11 @@ fn parse_arxiv_entry(xml: &str, now_ms: i64) -> Result<Item, IngestError> {
     }
     let abs = one("id")?;
     if !abs.is_empty() {
+        item.arxiv_id = normalize_arxiv_id(&abs);
         item.url = Some(abs);
     }
+    // `<arxiv:journal_ref>` arrives as a plain `journal_ref` tag.
+    item.container_title = non_empty(one("journal_ref")?);
     let published = one("published")?;
     item.year = published.get(..4).and_then(|s| s.parse().ok());
     if published.len() >= 10 {
@@ -268,7 +316,10 @@ pub async fn resolve_openalex(
     let url = format!("{}/works/{id}", base.trim_end_matches('/'));
     let w: Value = client
         .get(&url)
-        .header("User-Agent", "scholara/0.1 (mailto:scholara@localhost)")
+        .header(
+            "User-Agent",
+            "scholara/0.1 (+https://github.com/Zul-Qarnain/scholara)",
+        )
         .send()
         .await?
         .error_for_status()?
@@ -300,6 +351,31 @@ pub async fn resolve_openalex(
         }
     }
     item.year = w["publication_year"].as_i64().map(|y| y as i32);
+    item.container_title = w["primary_location"]["source"]["display_name"]
+        .as_str()
+        .map(str::to_owned)
+        .and_then(non_empty);
+    item.volume = w["biblio"]["volume"]
+        .as_str()
+        .map(str::to_owned)
+        .and_then(non_empty);
+    item.issue = w["biblio"]["issue"]
+        .as_str()
+        .map(str::to_owned)
+        .and_then(non_empty);
+    item.pages = match (
+        w["biblio"]["first_page"].as_str(),
+        w["biblio"]["last_page"].as_str(),
+    ) {
+        (Some(first), Some(last)) if first != last => Some(format!("{first}-{last}")),
+        (Some(first), _) => non_empty(first.to_owned()),
+        _ => None,
+    };
+    item.pmid = w["ids"]["pmid"]
+        .as_str()
+        .and_then(|u| u.rsplit('/').next())
+        .filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+        .map(str::to_owned);
     item.doi = w["doi"]
         .as_str()
         .and_then(normalize_doi)
@@ -342,6 +418,10 @@ pub enum Identifier {
     Doi(String),
     /// arXiv id without version, e.g. `2101.00001` or `hep-th/9901001`.
     Arxiv(String),
+    /// Normalised ISBN-13, digits only.
+    Isbn(String),
+    /// PubMed id, digits only.
+    Pmid(String),
 }
 
 impl Identifier {
@@ -350,7 +430,18 @@ impl Identifier {
     pub fn doi(&self) -> Option<&str> {
         match self {
             Self::Doi(d) => Some(d),
-            Self::Arxiv(_) => None,
+            _ => None,
+        }
+    }
+
+    /// Short human label for status messages, e.g. `DOI 10.1000/xyz`.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::Doi(d) => format!("DOI {d}"),
+            Self::Arxiv(a) => format!("arXiv:{a}"),
+            Self::Isbn(i) => format!("ISBN {i}"),
+            Self::Pmid(p) => format!("PMID {p}"),
         }
     }
 }
@@ -561,6 +652,18 @@ pub struct ResolverBases {
     pub crossref: String,
     /// arXiv API base, e.g. `https://export.arxiv.org/api`.
     pub arxiv: String,
+    /// OpenAlex API base, e.g. `https://api.openalex.org`.
+    pub openalex: String,
+    /// Open Library base, e.g. `https://openlibrary.org`.
+    pub open_library: String,
+    /// Google Books API base, e.g. `https://www.googleapis.com/books/v1`.
+    pub google_books: String,
+    /// NCBI E-utilities base, e.g. `https://eutils.ncbi.nlm.nih.gov/entrez/eutils`.
+    pub pubmed: String,
+    /// Unpaywall API base, e.g. `https://api.unpaywall.org/v2`.
+    pub unpaywall: String,
+    /// arXiv PDF base, e.g. `https://arxiv.org/pdf`.
+    pub arxiv_pdf: String,
 }
 
 impl Default for ResolverBases {
@@ -568,6 +671,12 @@ impl Default for ResolverBases {
         Self {
             crossref: "https://api.crossref.org".into(),
             arxiv: "https://export.arxiv.org/api".into(),
+            openalex: "https://api.openalex.org".into(),
+            open_library: "https://openlibrary.org".into(),
+            google_books: "https://www.googleapis.com/books/v1".into(),
+            pubmed: "https://eutils.ncbi.nlm.nih.gov/entrez/eutils".into(),
+            unpaywall: "https://api.unpaywall.org/v2".into(),
+            arxiv_pdf: "https://arxiv.org/pdf".into(),
         }
     }
 }
@@ -612,7 +721,54 @@ impl MetadataEnricher {
                     .await
                     .ok()
             }
+            Identifier::Isbn(isbn) => resolve_isbn(&self.client, &self.bases, isbn, now_ms)
+                .await
+                .ok(),
+            Identifier::Pmid(pmid) => {
+                resolve_pubmed(&self.client, &self.bases.pubmed, pmid, now_ms)
+                    .await
+                    .ok()
+            }
         }
+    }
+
+    /// Resolve with the failure reason preserved (magic-wand add must
+    /// tell the user *why* nothing was added, and add nothing on error).
+    pub async fn resolve_strict(&self, id: &Identifier, now_ms: i64) -> Result<Item, IngestError> {
+        match id {
+            Identifier::Doi(doi) => {
+                match resolve_crossref(&self.client, &self.bases.crossref, doi, now_ms).await {
+                    Ok(item) => Ok(item),
+                    Err(first) => resolve_openalex(
+                        &self.client,
+                        &self.bases.openalex,
+                        &format!("doi:{doi}"),
+                        now_ms,
+                    )
+                    .await
+                    .map_err(|_| first),
+                }
+            }
+            Identifier::Arxiv(arxiv_id) => {
+                resolve_arxiv(&self.client, &self.bases.arxiv, arxiv_id, now_ms).await
+            }
+            Identifier::Isbn(isbn) => resolve_isbn(&self.client, &self.bases, isbn, now_ms).await,
+            Identifier::Pmid(pmid) => {
+                resolve_pubmed(&self.client, &self.bases.pubmed, pmid, now_ms).await
+            }
+        }
+    }
+
+    /// The legal open-access PDF for an identifier/item, when one is
+    /// known. Never a paywall bypass: arXiv's own PDF, Unpaywall's
+    /// `best_oa_location`, or OpenAlex's OA location only.
+    pub async fn find_oa_pdf(&self, id: &Identifier, item: &Item) -> Option<PdfCandidate> {
+        find_oa_pdf(&self.client, &self.bases, id, item).await
+    }
+
+    /// Download and validate a PDF (magic bytes + size cap).
+    pub async fn download_pdf(&self, url: &str) -> Result<Vec<u8>, IngestError> {
+        download_pdf(&self.client, url, MAX_PDF_BYTES).await
     }
 
     /// Fill `item`'s missing fields from the resolved metadata.
@@ -652,9 +808,528 @@ pub fn merge_missing(item: &mut Item, resolved: Item) {
     if item.abstract_text.is_none() {
         item.abstract_text = resolved.abstract_text;
     }
+    if item.container_title.is_none() {
+        item.container_title = resolved.container_title;
+    }
+    if item.volume.is_none() {
+        item.volume = resolved.volume;
+    }
+    if item.issue.is_none() {
+        item.issue = resolved.issue;
+    }
+    if item.pages.is_none() {
+        item.pages = resolved.pages;
+    }
+    if item.publisher.is_none() {
+        item.publisher = resolved.publisher;
+    }
+    if item.isbn.is_none() {
+        item.isbn = resolved.isbn;
+    }
+    if item.issn.is_none() {
+        item.issn = resolved.issn;
+    }
+    if item.edition.is_none() {
+        item.edition = resolved.edition;
+    }
+    if item.arxiv_id.is_none() {
+        item.arxiv_id = resolved.arxiv_id;
+    }
+    if item.pmid.is_none() {
+        item.pmid = resolved.pmid;
+    }
     if item.item_type == ItemType::WebPage {
         item.item_type = resolved.item_type;
     }
+}
+
+// ------------------------------------------------- ISBN / PMID parsing
+
+/// Validate an ISBN-10 or ISBN-13 (hyphens/spaces/`ISBN` prefix allowed)
+/// and normalise to ISBN-13 digits. `None` when the checksum fails, so a
+/// random 13-digit number is never mistaken for a book.
+#[must_use]
+pub fn normalize_isbn(raw: &str) -> Option<String> {
+    let mut text = raw.trim();
+    for prefix in [
+        "isbn-13:", "isbn-10:", "isbn:", "ISBN-13:", "ISBN-10:", "ISBN:",
+    ] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest.trim();
+            break;
+        }
+    }
+    if let Some(rest) = text.strip_prefix("ISBN ") {
+        text = rest.trim();
+    }
+    let compact: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let bytes = compact.as_bytes();
+    if bytes.len() == 13
+        && bytes.iter().all(u8::is_ascii_digit)
+        && (compact.starts_with("978") || compact.starts_with("979"))
+    {
+        let sum: u32 = bytes
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b - b'0') as u32 * if i % 2 == 0 { 1 } else { 3 })
+            .sum();
+        return (sum % 10 == 0).then_some(compact);
+    }
+    if bytes.len() == 10
+        && bytes[..9].iter().all(u8::is_ascii_digit)
+        && (bytes[9].is_ascii_digit() || bytes[9] == b'X')
+    {
+        let sum: u32 = bytes
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let digit = if *b == b'X' { 10 } else { (b - b'0') as u32 };
+                digit * (10 - i as u32)
+            })
+            .sum();
+        if sum % 11 != 0 {
+            return None;
+        }
+        // Convert to ISBN-13: 978 + first 9 digits + fresh check digit.
+        let core = format!("978{}", &compact[..9]);
+        let check: u32 = core
+            .bytes()
+            .enumerate()
+            .map(|(i, b)| (b - b'0') as u32 * if i % 2 == 0 { 1 } else { 3 })
+            .sum();
+        return Some(format!("{core}{}", (10 - check % 10) % 10));
+    }
+    None
+}
+
+/// Parse one whole magic-wand input into an identifier.
+///
+/// Unlike [`extract_identifier`] (which finds identifiers inside prose),
+/// this is strict: the entire trimmed input must be one DOI, arXiv id,
+/// ISBN or PMID. Bare new-style arXiv ids and bare PMIDs are accepted
+/// here because the user pasted the input into an identifier box on
+/// purpose. Returns `None` for anything unrecognised.
+#[must_use]
+pub fn parse_identifier(raw: &str) -> Option<Identifier> {
+    let text = raw.trim().trim_matches(|c| c == '<' || c == '>');
+    if text.is_empty() {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    // Explicit prefixes first: they disambiguate bare numbers.
+    if let Some(rest) = lower.strip_prefix("pmid:") {
+        let digits = rest.trim();
+        if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+            return Some(Identifier::Pmid(digits.to_owned()));
+        }
+        return None;
+    }
+    if lower.starts_with("isbn") {
+        return normalize_isbn(text).map(Identifier::Isbn);
+    }
+    if let Some(doi) = normalize_doi(text) {
+        // DataCite arXiv DOIs resolve best through arXiv itself.
+        if let Some(rest) = doi.strip_prefix("10.48550/arxiv.")
+            && let Some(arxiv) = normalize_arxiv_id(rest)
+        {
+            return Some(Identifier::Arxiv(arxiv));
+        }
+        return Some(Identifier::Doi(doi));
+    }
+    if let Some(arxiv) = normalize_arxiv_id(text) {
+        return Some(Identifier::Arxiv(arxiv));
+    }
+    // PubMed URL.
+    if let Some(at) = lower.find("pubmed.ncbi.nlm.nih.gov/") {
+        let tail = &text[at + "pubmed.ncbi.nlm.nih.gov/".len()..];
+        let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+        if !digits.is_empty() {
+            return Some(Identifier::Pmid(digits));
+        }
+    }
+    if let Some(isbn) = normalize_isbn(text) {
+        return Some(Identifier::Isbn(isbn));
+    }
+    // Bare PMID: 4-8 digits (a year or a page number is not a PMID, and
+    // anything longer would have been tried as an ISBN above).
+    if (4..=8).contains(&text.len()) && text.chars().all(|c| c.is_ascii_digit()) {
+        return Some(Identifier::Pmid(text.to_owned()));
+    }
+    None
+}
+
+fn year_from_text(text: &str) -> Option<i32> {
+    let bytes = text.as_bytes();
+    for start in 0..bytes.len().saturating_sub(3) {
+        let window = &text[start..start + 4];
+        if window.chars().all(|c| c.is_ascii_digit())
+            && let Ok(year) = window.parse::<i32>()
+            && (1000..=2100).contains(&year)
+        {
+            return Some(year);
+        }
+    }
+    None
+}
+
+fn creators_from_names(names: &[String]) -> Vec<Creator> {
+    names
+        .iter()
+        .filter(|n| !n.trim().is_empty())
+        .map(|name| {
+            // "Family, Given" or "Given Family".
+            let (given, family) = if let Some((family, given)) = name.split_once(',') {
+                (given.trim().to_owned(), family.trim().to_owned())
+            } else {
+                match name.rsplit_once(' ') {
+                    Some((given, family)) => (given.trim().to_owned(), family.trim().to_owned()),
+                    None => (String::new(), name.trim().to_owned()),
+                }
+            };
+            Creator {
+                id: creator_id(),
+                given_name: given,
+                family_name: family,
+                role: "author".into(),
+            }
+        })
+        .collect()
+}
+
+// ------------------------------------------------------- ISBN resolution
+
+/// Resolve an ISBN-13 via Open Library, falling back to Google Books.
+pub async fn resolve_isbn(
+    client: &reqwest::Client,
+    bases: &ResolverBases,
+    isbn13: &str,
+    now_ms: i64,
+) -> Result<Item, IngestError> {
+    match resolve_open_library(client, &bases.open_library, isbn13, now_ms).await {
+        Ok(item) => Ok(item),
+        Err(first) => resolve_google_books(client, &bases.google_books, isbn13, now_ms)
+            .await
+            .map_err(|_| first),
+    }
+}
+
+/// Open Library edition record: `GET {base}/isbn/{isbn}.json`, with one
+/// best-effort fetch per author key for the display name.
+pub async fn resolve_open_library(
+    client: &reqwest::Client,
+    base: &str,
+    isbn13: &str,
+    now_ms: i64,
+) -> Result<Item, IngestError> {
+    let url = format!("{base}/isbn/{}.json", pct_encode(isbn13));
+    let v: Value = get_json(client, &url).await?;
+    let title = v["title"]
+        .as_str()
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| IngestError::Unsupported(format!("Open Library: no title for {isbn13}")))?;
+    let mut full_title = title.to_owned();
+    if let Some(sub) = v["subtitle"].as_str().filter(|t| !t.trim().is_empty()) {
+        full_title = format!("{full_title}: {sub}");
+    }
+    let mut item = Item::new(ItemType::Book, full_title, now_ms)
+        .map_err(|e| IngestError::Unsupported(e.to_string()))?;
+    item.isbn = Some(isbn13.to_owned());
+    item.publisher = v["publishers"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .and_then(non_empty);
+    item.edition = v["edition_name"]
+        .as_str()
+        .map(str::to_owned)
+        .and_then(non_empty);
+    item.pages = v["number_of_pages"]
+        .as_i64()
+        .map(|n| n.to_string())
+        .and_then(non_empty);
+    item.date = v["publish_date"]
+        .as_str()
+        .map(str::to_owned)
+        .and_then(non_empty);
+    item.year = item.date.as_deref().and_then(year_from_text);
+    item.url = Some(format!("https://openlibrary.org/isbn/{isbn13}"));
+    let mut names = Vec::new();
+    if let Some(authors) = v["authors"].as_array() {
+        for author in authors.iter().take(20) {
+            if let Some(key) = author["key"].as_str() {
+                let author_url = format!("{base}{key}.json");
+                if let Ok(av) = get_json(client, &author_url).await
+                    && let Some(name) = av["name"].as_str()
+                {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+    }
+    item.creators = creators_from_names(&names);
+    Ok(item)
+}
+
+/// Google Books fallback: `GET {base}/volumes?q=isbn:{isbn}`.
+pub async fn resolve_google_books(
+    client: &reqwest::Client,
+    base: &str,
+    isbn13: &str,
+    now_ms: i64,
+) -> Result<Item, IngestError> {
+    let url = format!("{base}/volumes?q=isbn:{}", pct_encode(isbn13));
+    let v: Value = get_json(client, &url).await?;
+    let info = &v["items"][0]["volumeInfo"];
+    let title = info["title"]
+        .as_str()
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| IngestError::Unsupported(format!("Google Books: no match for {isbn13}")))?;
+    let mut full_title = title.to_owned();
+    if let Some(sub) = info["subtitle"].as_str().filter(|t| !t.trim().is_empty()) {
+        full_title = format!("{full_title}: {sub}");
+    }
+    let mut item = Item::new(ItemType::Book, full_title, now_ms)
+        .map_err(|e| IngestError::Unsupported(e.to_string()))?;
+    item.isbn = Some(isbn13.to_owned());
+    let names: Vec<String> = info["authors"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|n| n.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    item.creators = creators_from_names(&names);
+    item.publisher = info["publisher"]
+        .as_str()
+        .map(str::to_owned)
+        .and_then(non_empty);
+    item.date = info["publishedDate"]
+        .as_str()
+        .map(str::to_owned)
+        .and_then(non_empty);
+    item.year = item.date.as_deref().and_then(year_from_text);
+    item.pages = info["pageCount"]
+        .as_i64()
+        .map(|n| n.to_string())
+        .and_then(non_empty);
+    item.abstract_text = info["description"]
+        .as_str()
+        .map(str::to_owned)
+        .and_then(non_empty);
+    item.url = info["infoLink"]
+        .as_str()
+        .map(str::to_owned)
+        .and_then(non_empty);
+    Ok(item)
+}
+
+// ------------------------------------------------------- PMID resolution
+
+/// NCBI E-utilities summary: `GET {base}/esummary.fcgi?db=pubmed&id=…`.
+pub async fn resolve_pubmed(
+    client: &reqwest::Client,
+    base: &str,
+    pmid: &str,
+    now_ms: i64,
+) -> Result<Item, IngestError> {
+    let url = format!(
+        "{base}/esummary.fcgi?db=pubmed&id={}&retmode=json",
+        pct_encode(pmid)
+    );
+    let v: Value = get_json(client, &url).await?;
+    let rec = &v["result"][pmid];
+    let title = rec["title"]
+        .as_str()
+        .map(|t| t.trim().trim_end_matches('.').to_owned())
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| IngestError::Unsupported(format!("PubMed: no record for {pmid}")))?;
+    let mut item = Item::new(ItemType::JournalArticle, title, now_ms)
+        .map_err(|e| IngestError::Unsupported(e.to_string()))?;
+    item.pmid = Some(pmid.to_owned());
+    let names: Vec<String> = rec["authors"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|n| n["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    item.creators = creators_from_names(&names);
+    item.container_title = rec["fulljournalname"]
+        .as_str()
+        .or_else(|| rec["source"].as_str())
+        .map(str::to_owned)
+        .and_then(non_empty);
+    item.volume = rec["volume"]
+        .as_str()
+        .map(str::to_owned)
+        .and_then(non_empty);
+    item.issue = rec["issue"].as_str().map(str::to_owned).and_then(non_empty);
+    item.pages = rec["pages"].as_str().map(str::to_owned).and_then(non_empty);
+    item.date = rec["pubdate"]
+        .as_str()
+        .map(str::to_owned)
+        .and_then(non_empty);
+    item.year = item.date.as_deref().and_then(year_from_text);
+    item.doi = rec["articleids"]
+        .as_array()
+        .and_then(|ids| {
+            ids.iter()
+                .find(|id| id["idtype"].as_str() == Some("doi"))
+                .and_then(|id| id["value"].as_str())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            rec["elocationid"]
+                .as_str()
+                .and_then(|e| normalize_doi(e.trim_start_matches("doi: ")))
+        });
+    item.issn = rec["issn"].as_str().map(str::to_owned).and_then(non_empty);
+    item.url = Some(format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/"));
+    Ok(item)
+}
+
+// ------------------------------------------------- open-access PDF fetch
+
+/// Largest PDF the magic wand will download (50 MiB).
+pub const MAX_PDF_BYTES: usize = 50 * 1024 * 1024;
+
+/// A legal open-access PDF location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdfCandidate {
+    /// Direct PDF URL.
+    pub url: String,
+    /// Where it was found: `arXiv`, `Unpaywall` or `OpenAlex`.
+    pub source: &'static str,
+}
+
+/// Find a legal open-access PDF for an identifier/item. Sources, in
+/// order: arXiv's own PDF for arXiv ids; Unpaywall's best OA location
+/// for DOIs; OpenAlex's best OA location for DOIs/PMIDs. Paywalled
+/// locations are never returned.
+pub async fn find_oa_pdf(
+    client: &reqwest::Client,
+    bases: &ResolverBases,
+    id: &Identifier,
+    item: &Item,
+) -> Option<PdfCandidate> {
+    if let Identifier::Arxiv(arxiv) = id {
+        return Some(PdfCandidate {
+            url: format!("{}/{arxiv}", bases.arxiv_pdf.trim_end_matches('/')),
+            source: "arXiv",
+        });
+    }
+    if let Some(arxiv) = &item.arxiv_id {
+        return Some(PdfCandidate {
+            url: format!("{}/{arxiv}", bases.arxiv_pdf.trim_end_matches('/')),
+            source: "arXiv",
+        });
+    }
+    if let Some(doi) = item.doi.as_deref().or_else(|| id.doi()) {
+        // Unpaywall requires a real contact email; without one configured
+        // (SCHOLARA_CONTACT_EMAIL) it is skipped, never faked, and the
+        // OpenAlex OA lookup below still runs.
+        if let Ok(email) = std::env::var("SCHOLARA_CONTACT_EMAIL")
+            && email.contains('@')
+        {
+            let url = format!(
+                "{}/{}?email={}",
+                bases.unpaywall.trim_end_matches('/'),
+                pct_encode(doi),
+                pct_encode(&email)
+            );
+            if let Ok(v) = get_json(client, &url).await
+                && v["is_oa"].as_bool() == Some(true)
+                && let Some(pdf) = v["best_oa_location"]["url_for_pdf"]
+                    .as_str()
+                    .filter(|u| u.starts_with("http"))
+            {
+                return Some(PdfCandidate {
+                    url: pdf.to_owned(),
+                    source: "Unpaywall",
+                });
+            }
+        }
+        if let Some(candidate) =
+            openalex_oa_pdf(client, &bases.openalex, &format!("doi:{doi}")).await
+        {
+            return Some(candidate);
+        }
+    }
+    if let Identifier::Pmid(pmid) = id {
+        return openalex_oa_pdf(client, &bases.openalex, &format!("pmid:{pmid}")).await;
+    }
+    None
+}
+
+async fn openalex_oa_pdf(
+    client: &reqwest::Client,
+    base: &str,
+    work_id: &str,
+) -> Option<PdfCandidate> {
+    let url = format!("{base}/works/{}", pct_encode(work_id));
+    let v: Value = get_json(client, &url).await.ok()?;
+    if v["open_access"]["is_oa"].as_bool() != Some(true) {
+        return None;
+    }
+    let pdf = v["best_oa_location"]["pdf_url"]
+        .as_str()
+        .filter(|u| u.starts_with("http"))
+        .or_else(|| {
+            v["locations"].as_array().and_then(|locations| {
+                locations
+                    .iter()
+                    .find_map(|loc| loc["pdf_url"].as_str().filter(|u| u.starts_with("http")))
+            })
+        })?;
+    Some(PdfCandidate {
+        url: pdf.to_owned(),
+        source: "OpenAlex",
+    })
+}
+
+/// Download a PDF and prove it is one: HTTP success, size cap, and the
+/// `%PDF-` magic bytes (content-type alone is never trusted — paywall
+/// landing pages answer 200 with HTML).
+pub async fn download_pdf(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, IngestError> {
+    let mut response = client
+        .get(url)
+        .header("Accept", "application/pdf")
+        .send()
+        .await?
+        .error_for_status()?;
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(IngestError::Unsupported(format!(
+            "PDF too large: {len} bytes (cap {max_bytes})"
+        )));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len() + chunk.len() > max_bytes {
+            return Err(IngestError::Unsupported(format!(
+                "PDF too large (cap {max_bytes} bytes)"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if !bytes.starts_with(b"%PDF-") {
+        return Err(IngestError::Unsupported(
+            "downloaded file is not a PDF (no %PDF- header)".into(),
+        ));
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -851,7 +1526,13 @@ mod tests {
             client(),
             ResolverBases {
                 crossref: base.clone(),
-                arxiv: base,
+                arxiv: base.clone(),
+                openalex: base.clone(),
+                open_library: base.clone(),
+                google_books: base.clone(),
+                pubmed: base.clone(),
+                unpaywall: base.clone(),
+                arxiv_pdf: base,
             },
         )
     }
@@ -920,5 +1601,150 @@ mod tests {
         assert_eq!(split_name("Doe, Jane"), ("Jane".into(), "Doe".into()));
         assert_eq!(split_name("Jane Doe"), ("Jane".into(), "Doe".into()));
         assert_eq!(split_name("Plato"), ("".into(), "Plato".into()));
+    }
+    #[test]
+    fn parse_identifier_shapes() {
+        assert_eq!(
+            parse_identifier("10.1000/xyz.1"),
+            Some(Identifier::Doi("10.1000/xyz.1".into()))
+        );
+        assert_eq!(
+            parse_identifier("https://doi.org/10.1000/xyz.1"),
+            Some(Identifier::Doi("10.1000/xyz.1".into()))
+        );
+        assert_eq!(
+            parse_identifier("1706.03762"),
+            Some(Identifier::Arxiv("1706.03762".into()))
+        );
+        assert_eq!(
+            parse_identifier("arXiv:hep-th/9901001v2"),
+            Some(Identifier::Arxiv("hep-th/9901001".into()))
+        );
+        // ISBN-13 with hyphens, ISBN-10 converted to 13, checksum enforced.
+        assert_eq!(
+            parse_identifier("978-0-306-40615-7"),
+            Some(Identifier::Isbn("9780306406157".into()))
+        );
+        assert_eq!(
+            parse_identifier("ISBN 0-306-40615-2"),
+            Some(Identifier::Isbn("9780306406157".into()))
+        );
+        assert_eq!(parse_identifier("9780306406158"), None, "bad checksum");
+        assert_eq!(
+            parse_identifier("PMID: 12345678"),
+            Some(Identifier::Pmid("12345678".into()))
+        );
+        assert_eq!(
+            parse_identifier("pmid:12345678"),
+            Some(Identifier::Pmid("12345678".into()))
+        );
+        assert_eq!(
+            parse_identifier("https://pubmed.ncbi.nlm.nih.gov/12345678/"),
+            Some(Identifier::Pmid("12345678".into()))
+        );
+        assert_eq!(
+            parse_identifier("12345678"),
+            Some(Identifier::Pmid("12345678".into()))
+        );
+        assert_eq!(
+            parse_identifier("2024"),
+            Some(Identifier::Pmid("2024".into()))
+        );
+        assert_eq!(parse_identifier("not an identifier"), None);
+        assert_eq!(parse_identifier(""), None);
+    }
+
+    #[tokio::test]
+    async fn isbn_resolves_via_open_library() {
+        let base = mock(vec![
+            (
+                "/isbn/9780306406157.json".into(),
+                r#"{"title":"The Example Book","subtitle":"A Study","publishers":["Example Press"],"publish_date":"March 2020","number_of_pages":320,"edition_name":"2nd edition","authors":[{"key":"/authors/OL1A"}]}"#.into(),
+            ),
+            (
+                "/authors/OL1A.json".into(),
+                r#"{"name":"Jane Doe"}"#.into(),
+            ),
+        ])
+        .await;
+        let enr = enricher(base);
+        let item = enr
+            .resolve_strict(&Identifier::Isbn("9780306406157".into()), NOW)
+            .await
+            .unwrap();
+        assert_eq!(item.title, "The Example Book: A Study");
+        assert_eq!(item.item_type, ItemType::Book);
+        assert_eq!(item.publisher.as_deref(), Some("Example Press"));
+        assert_eq!(item.year, Some(2020));
+        assert_eq!(item.pages.as_deref(), Some("320"));
+        assert_eq!(item.edition.as_deref(), Some("2nd edition"));
+        assert_eq!(item.creators[0].family_name, "Doe");
+    }
+
+    #[tokio::test]
+    async fn pmid_resolves_via_pubmed() {
+        let base = mock(vec![(
+            "/esummary.fcgi".into(),
+            r#"{"result":{"12345678":{"title":"A Fine Paper.","authors":[{"name":"Doe J"}],"fulljournalname":"Journal of Examples","volume":"12","issue":"3","pages":"123-145","pubdate":"2024 Mar","issn":"2049-3630","articleids":[{"idtype":"doi","value":"10.1000/fine"}]}}}"#.into(),
+        )])
+        .await;
+        let enr = enricher(base);
+        let item = enr
+            .resolve_strict(&Identifier::Pmid("12345678".into()), NOW)
+            .await
+            .unwrap();
+        assert_eq!(item.title, "A Fine Paper");
+        assert_eq!(item.container_title.as_deref(), Some("Journal of Examples"));
+        assert_eq!(item.volume.as_deref(), Some("12"));
+        assert_eq!(item.pages.as_deref(), Some("123-145"));
+        assert_eq!(item.doi.as_deref(), Some("10.1000/fine"));
+        assert_eq!(item.pmid.as_deref(), Some("12345678"));
+    }
+
+    #[tokio::test]
+    async fn oa_pdf_and_download_validation() {
+        let base = mock(vec![
+            (
+                "/10.1000/oa".into(),
+                r#"{"is_oa":true,"best_oa_location":{"url_for_pdf":"PDFURL"}}"#.into(),
+            ),
+            ("/paper.pdf".into(), "%PDF-1.7 fake body".into()),
+            ("/landing".into(), "<html>paywall</html>".into()),
+        ])
+        .await;
+        // No SCHOLARA_CONTACT_EMAIL in tests: Unpaywall is skipped and
+        // the OpenAlex OA location answers instead.
+        let base2 = mock(vec![(
+            "/works/doi".into(),
+            format!(
+                r#"{{"open_access":{{"is_oa":true}},"best_oa_location":{{"pdf_url":"{base}/paper.pdf"}}}}"#
+            ),
+        )])
+        .await;
+        let enr = enricher(base2);
+        let mut item = Item::new(ItemType::JournalArticle, "OA Paper", NOW).unwrap();
+        item.doi = Some("10.1000/oa".into());
+        let candidate = enr
+            .find_oa_pdf(&Identifier::Doi("10.1000/oa".into()), &item)
+            .await
+            .expect("OA candidate");
+        assert_eq!(candidate.source, "OpenAlex");
+        let bytes = enr.download_pdf(&candidate.url).await.unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        // HTML with a 200 is not a PDF.
+        assert!(enr.download_pdf(&format!("{base}/landing")).await.is_err());
+        // Size cap enforced.
+        assert!(
+            download_pdf(&client(), &format!("{base}/paper.pdf"), 4)
+                .await
+                .is_err()
+        );
+        // arXiv ids always have the arXiv PDF.
+        let arxiv = enr
+            .find_oa_pdf(&Identifier::Arxiv("1706.03762".into()), &item)
+            .await
+            .unwrap();
+        assert_eq!(arxiv.source, "arXiv");
+        assert!(arxiv.url.ends_with("/1706.03762"));
     }
 }

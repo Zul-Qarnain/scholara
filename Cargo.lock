@@ -6404,6 +6404,7 @@ name = "scholara-core"
 version = "0.1.0-alpha.3"
 dependencies = [
  "blake3",
+ "reqwest",
  "scholara-db",
  "scholara-ingest",
  "scholara-models",

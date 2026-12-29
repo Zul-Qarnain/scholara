@@ -413,6 +413,20 @@ impl ZoteroImporter for ZoteroSqliteImporter {
             item.abstract_text = field(*zid, "abstractNote")
                 .map(|raw| html_to_text(&raw))
                 .filter(|text| !text.is_empty());
+            // Rich bibliographic fields, by their field names in the
+            // user's own library database (interoperability mapping).
+            item.container_title = field(*zid, "publicationTitle")
+                .or_else(|| field(*zid, "bookTitle"))
+                .or_else(|| field(*zid, "proceedingsTitle"))
+                .or_else(|| field(*zid, "seriesTitle"))
+                .or_else(|| field(*zid, "series"));
+            item.volume = field(*zid, "volume");
+            item.issue = field(*zid, "issue");
+            item.pages = field(*zid, "pages");
+            item.publisher = field(*zid, "publisher");
+            item.isbn = field(*zid, "ISBN");
+            item.issn = field(*zid, "ISSN");
+            item.edition = field(*zid, "edition");
             if let Some(cs) = creators.remove(zid) {
                 item.creators = cs;
             }
@@ -500,7 +514,7 @@ mod tests {
         conn.execute("INSERT INTO itemTypes VALUES (1, 'journalArticle')", [])
             .unwrap();
         conn.execute(
-            "INSERT INTO fields VALUES (1, 'title'), (2, 'date'), (3, 'DOI'), (4, 'abstractNote')",
+            "INSERT INTO fields VALUES (1, 'title'), (2, 'date'), (3, 'DOI'), (4, 'abstractNote'), (5, 'publicationTitle'), (6, 'volume'), (7, 'pages'), (8, 'ISSN')",
             [],
         )
         .unwrap();
@@ -509,9 +523,9 @@ mod tests {
             [],
         )
         .unwrap();
-        conn.execute("INSERT INTO itemDataValues VALUES (100, 'Deep Learning'), (101, '2016'), (102, '10.1000/xyz'), (103, 'Cooking Basics'), (104, '<p>Hello &amp; <b>world</b></p>')", []).unwrap();
+        conn.execute("INSERT INTO itemDataValues VALUES (100, 'Deep Learning'), (101, '2016'), (102, '10.1000/xyz'), (103, 'Cooking Basics'), (104, '<p>Hello &amp; <b>world</b></p>'), (105, 'Nature'), (106, '521'), (107, '436-444'), (108, '0028-0836')", []).unwrap();
         conn.execute(
-            "INSERT INTO itemData VALUES (10, 1, 100), (10, 2, 101), (10, 3, 102), (10, 4, 104), (11, 1, 103)",
+            "INSERT INTO itemData VALUES (10, 1, 100), (10, 2, 101), (10, 3, 102), (10, 4, 104), (10, 5, 105), (10, 6, 106), (10, 7, 107), (10, 8, 108), (11, 1, 103)",
             [],
         )
         .unwrap();
@@ -574,6 +588,10 @@ mod tests {
         assert_eq!(full.tags, vec!["ai".to_owned()]);
         assert_eq!(full.creators[0].family_name, "Goodfellow");
         assert_eq!(full.doi.as_deref(), Some("10.1000/xyz"));
+        assert_eq!(full.container_title.as_deref(), Some("Nature"));
+        assert_eq!(full.volume.as_deref(), Some("521"));
+        assert_eq!(full.pages.as_deref(), Some("436-444"));
+        assert_eq!(full.issn.as_deref(), Some("0028-0836"));
         assert_eq!(full.collections.len(), 1, "collection link preserved");
 
         let _ = std::fs::remove_dir_all(&dir);

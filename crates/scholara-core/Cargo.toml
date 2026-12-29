@@ -12,4 +12,5 @@ scholara-sync = { path = "../scholara-sync" }
 tokio = { workspace = true }
 blake3 = { workspace = true }
 ulid = { workspace = true }
+reqwest = { workspace = true }
 thiserror = { workspace = true }

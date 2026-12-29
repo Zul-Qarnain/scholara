@@ -98,6 +98,17 @@ impl ScholaraMcp {
         let mut item = scholara_models::Item::new(item_type, title, now_ms())
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         item.year = args.year;
+        item.doi = args.doi;
+        item.container_title = args.container_title;
+        item.volume = args.volume;
+        item.issue = args.issue;
+        item.pages = args.pages;
+        item.publisher = args.publisher;
+        item.isbn = args.isbn;
+        item.issn = args.issn;
+        item.edition = args.edition;
+        item.arxiv_id = args.arxiv_id;
+        item.pmid = args.pmid;
         let item_id = item.id.clone();
         let entry = self
             .backend
@@ -330,6 +341,17 @@ struct AddArgs {
     title: String,
     item_type: Option<String>,
     year: Option<i32>,
+    doi: Option<String>,
+    container_title: Option<String>,
+    volume: Option<String>,
+    issue: Option<String>,
+    pages: Option<String>,
+    publisher: Option<String>,
+    isbn: Option<String>,
+    issn: Option<String>,
+    edition: Option<String>,
+    arxiv_id: Option<String>,
+    pmid: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]

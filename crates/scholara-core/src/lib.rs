@@ -12,9 +12,10 @@
 use scholara_db::{DbError, LibraryDb};
 // The importer trait has to be in scope: `import` is a trait method.
 use scholara_ingest::ZoteroImporter;
+use scholara_ingest::resolvers::{self, Identifier, MetadataEnricher, ResolverBases};
 use scholara_models::{
-    Annotation, Attachment, Collection, DomainEvent, Item, ItemFilter, ItemSummary, Note,
-    OpLogEntry, Page,
+    AddIdentifierOutcome, Annotation, Attachment, Collection, DomainEvent, Item, ItemFilter,
+    ItemSummary, Note, OpLogEntry, Page, PdfStatus,
 };
 use scholara_sync::{SyncError, Transport};
 use std::path::{Path, PathBuf};
@@ -37,6 +38,9 @@ pub enum CoreError {
     /// A Zotero import failed.
     #[error("import: {0}")]
     Import(#[from] scholara_ingest::IngestError),
+    /// An identifier could not be parsed or resolved; nothing was added.
+    #[error("{0}")]
+    Identifier(String),
 }
 
 /// Result of one op-log exchange with a peer.
@@ -121,6 +125,35 @@ fn map_sync_err(e: SyncError) -> CoreError {
     }
 }
 
+/// Attachment filename for a downloaded PDF: first author + year, else
+/// the identifier, always filesystem-safe.
+fn pdf_filename(item: &Item, id: &Identifier) -> String {
+    let mut stem = String::new();
+    if let Some(first) = item.creators.first() {
+        stem.push_str(&first.family_name);
+    }
+    if let Some(year) = item.year {
+        if !stem.is_empty() {
+            stem.push('-');
+        }
+        stem.push_str(&year.to_string());
+    }
+    if stem.is_empty() {
+        stem = id.label().replace([' ', ':', '/'], "-");
+    }
+    let safe: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("{safe}.pdf")
+}
+
 /// The single writer. Share with `Arc<AppEngine>`; never construct two
 /// engines on the same `library.sqlite`.
 pub struct AppEngine {
@@ -129,17 +162,29 @@ pub struct AppEngine {
     heavy: Arc<Semaphore>,
     /// Root of the content-addressed blob store (`<db dir>/blobs`).
     storage_root: PathBuf,
+    /// Metadata resolver for the magic-wand add-by-identifier flow.
+    enricher: MetadataEnricher,
 }
 
 impl AppEngine {
     /// Open (or create) `library.sqlite` for writing.
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        Self::open_with_resolvers(db_path, ResolverBases::default())
+    }
+
+    /// Open with explicit resolver bases (tests point them at a mock
+    /// server; production uses the public free APIs).
+    pub fn open_with_resolvers(
+        db_path: impl AsRef<Path>,
+        bases: ResolverBases,
+    ) -> Result<Self, CoreError> {
         let path = db_path.as_ref();
         Ok(Self {
             db: Mutex::new(LibraryDb::open_rw(path)?),
             events: broadcast::channel(64).0,
             heavy: Arc::new(Semaphore::new(2)),
             storage_root: storage_root_for(path),
+            enricher: MetadataEnricher::new(bases),
         })
     }
 
@@ -156,6 +201,7 @@ impl AppEngine {
             events: broadcast::channel(64).0,
             heavy: Arc::new(Semaphore::new(2)),
             storage_root: storage_root_for(path),
+            enricher: MetadataEnricher::new(ResolverBases::default()),
         })
     }
 
@@ -290,6 +336,26 @@ impl AppEngine {
     /// The groups of records that look like the same paper.
     ///
     /// This is a read, so it is served straight from the database.
+    /// Merge one duplicate into another (see `LibraryDb::merge_items`).
+    pub fn merge_items(
+        &self,
+        keep_id: &str,
+        drop_id: &str,
+        now_millis: i64,
+    ) -> Result<Item, CoreError> {
+        let merged = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .merge_items(keep_id, drop_id, now_millis)?;
+        let _ = self.events.send(DomainEvent {
+            kind: "item.merged".into(),
+            entity_id: keep_id.to_owned(),
+            hlc: String::new(),
+        });
+        Ok(merged)
+    }
+
     pub fn find_duplicates(&self) -> Result<Vec<scholara_models::DuplicateGroup>, CoreError> {
         Ok(self
             .db
@@ -423,6 +489,142 @@ impl AppEngine {
             hlc: String::new(),
         });
         Ok(attachment)
+    }
+
+    /// Magic-wand add: parse one identifier (DOI, arXiv id, ISBN, PMID),
+    /// resolve its metadata from the free public APIs, refuse duplicates,
+    /// insert, then try to attach a legal open-access PDF.
+    ///
+    /// Failure contract: an unparseable identifier, a 404 or a network
+    /// error adds NOTHING (no half items). A PDF failure never rolls the
+    /// metadata back; it is reported in the outcome instead.
+    pub async fn add_by_identifier(
+        &self,
+        raw: &str,
+        download_pdf: bool,
+    ) -> Result<AddIdentifierOutcome, CoreError> {
+        let id = resolvers::parse_identifier(raw).ok_or_else(|| {
+            CoreError::Identifier(format!(
+                "not a recognised DOI, arXiv ID, ISBN or PMID: {}",
+                raw.trim()
+            ))
+        })?;
+        let label = id.label();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut item = self
+            .enricher
+            .resolve_strict(&id, now_ms)
+            .await
+            .map_err(|e| {
+                CoreError::Identifier(format!(
+                    "could not resolve {label} (offline, or not found): {e}"
+                ))
+            })?;
+        // Stamp the identifier the user actually pasted, even when the
+        // upstream record omits it.
+        match &id {
+            Identifier::Doi(doi) => item.doi = Some(doi.clone()),
+            Identifier::Arxiv(arxiv) => item.arxiv_id = Some(arxiv.clone()),
+            Identifier::Isbn(isbn) => item.isbn = Some(isbn.clone()),
+            Identifier::Pmid(pmid) => item.pmid = Some(pmid.clone()),
+        }
+
+        let existing = {
+            let guard = self.db.lock().expect("db mutex poisoned");
+            guard.find_existing_duplicate(&item)?
+        };
+        let (item_id, title, duplicate, matched_on) = match existing {
+            Some((existing_id, existing_title, matched)) => {
+                (existing_id, existing_title, true, Some(matched.to_owned()))
+            }
+            None => {
+                let item_id = item.id.clone();
+                let title = item.title.clone();
+                self.upsert_item(&item)?;
+                (item_id, title, false, None)
+            }
+        };
+
+        let pdf = if !download_pdf {
+            PdfStatus::Skipped
+        } else if duplicate
+            && self
+                .list_attachments(&item_id)
+                .map(|a| !a.is_empty())
+                .unwrap_or(false)
+        {
+            // Already have a PDF for the existing record; do not fetch
+            // a second copy.
+            PdfStatus::Skipped
+        } else {
+            self.fetch_oa_pdf(&id, &item, &item_id).await
+        };
+
+        Ok(AddIdentifierOutcome {
+            item_id,
+            title,
+            duplicate,
+            matched_on,
+            identifier_label: label,
+            pdf,
+        })
+    }
+
+    async fn fetch_oa_pdf(&self, id: &Identifier, item: &Item, item_id: &str) -> PdfStatus {
+        let Some(candidate) = self.enricher.find_oa_pdf(id, item).await else {
+            return PdfStatus::NoOpenAccess;
+        };
+        // Downloads get a longer leash than metadata lookups.
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let bytes = match resolvers::download_pdf(&client, &candidate.url, resolvers::MAX_PDF_BYTES)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return PdfStatus::Failed {
+                    reason: e.to_string(),
+                };
+            }
+        };
+        // Stage through a temp file so the bytes take the exact same
+        // blob/attachment path as a manually attached PDF.
+        let filename = pdf_filename(item, id);
+        let staged = self
+            .storage_root
+            .join(format!(".download-{}.pdf", ulid::Ulid::new()));
+        let attach = (|| -> Result<Attachment, CoreError> {
+            if let Some(parent) = staged.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&staged, &bytes)?;
+            // attach_pdf names the attachment after the source file, so
+            // stage under the final filename in a private temp dir.
+            let dir = self
+                .storage_root
+                .join(format!(".download-{}", ulid::Ulid::new()));
+            std::fs::create_dir_all(&dir)?;
+            let named = dir.join(&filename);
+            std::fs::rename(&staged, &named)?;
+            let result = self.attach_pdf(item_id, &named);
+            let _ = std::fs::remove_dir_all(&dir);
+            result
+        })();
+        let _ = std::fs::remove_file(&staged);
+        match attach {
+            Ok(attachment) => PdfStatus::Downloaded {
+                filename: attachment.filename,
+                source: candidate.source.to_owned(),
+            },
+            Err(e) => PdfStatus::Failed {
+                reason: e.to_string(),
+            },
+        }
     }
 
     /// All attachments of an item.
@@ -804,6 +1006,105 @@ mod tests {
 
         drop(alice);
         drop(bob);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// End-to-end magic wand against a mock CrossRef/Unpaywall: resolve,
+    /// insert with rich fields, attach the OA PDF, then refuse the
+    /// duplicate on a second add.
+    #[tokio::test]
+    async fn add_by_identifier_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let pdf_url = format!("{base}/paper.pdf");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let pdf_url = pdf_url.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    let (status, body) = if path.starts_with("/works/10.1000/oa") {
+                        (
+                            "200 OK",
+                            r#"{"message":{"title":["OA Paper"],"author":[{"given":"Jane","family":"Doe"}],"type":"journal-article","DOI":"10.1000/oa","container-title":["Journal of Examples"],"volume":"12","issue":"3","page":"123-145","publisher":"Example Press","ISSN":["2049-3630"],"published":{"date-parts":[[2024]]}}}"#.to_owned(),
+                        )
+                    } else if path.starts_with("/works/doi") {
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"open_access":{{"is_oa":true}},"best_oa_location":{{"pdf_url":"{pdf_url}"}}}}"#
+                            ),
+                        )
+                    } else if path.starts_with("/10.1000/oa") {
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"is_oa":true,"best_oa_location":{{"url_for_pdf":"{pdf_url}"}}}}"#
+                            ),
+                        )
+                    } else if path.starts_with("/paper.pdf") {
+                        ("200 OK", "%PDF-1.7 mock".to_owned())
+                    } else {
+                        ("404 Not Found", r#"{"error":"nope"}"#.to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tmp_dir();
+        let bases = ResolverBases {
+            crossref: base.clone(),
+            arxiv: base.clone(),
+            openalex: base.clone(),
+            open_library: base.clone(),
+            google_books: base.clone(),
+            pubmed: base.clone(),
+            unpaywall: base.clone(),
+            arxiv_pdf: base,
+        };
+        let eng = AppEngine::open_with_resolvers(dir.join("library.sqlite"), bases).unwrap();
+
+        let outcome = eng
+            .add_by_identifier("https://doi.org/10.1000/oa", true)
+            .await
+            .unwrap();
+        assert!(!outcome.duplicate);
+        assert_eq!(outcome.title, "OA Paper");
+        assert!(matches!(outcome.pdf, PdfStatus::Downloaded { .. }));
+        let item = eng.get_item(&outcome.item_id).unwrap().unwrap();
+        assert_eq!(item.container_title.as_deref(), Some("Journal of Examples"));
+        assert_eq!(item.volume.as_deref(), Some("12"));
+        assert_eq!(item.pages.as_deref(), Some("123-145"));
+        assert_eq!(item.issn.as_deref(), Some("2049-3630"));
+        assert_eq!(eng.list_attachments(&outcome.item_id).unwrap().len(), 1);
+
+        // Second add of the same DOI: duplicate, no new item, no re-fetch.
+        let again = eng.add_by_identifier("10.1000/oa", true).await.unwrap();
+        assert!(again.duplicate);
+        assert_eq!(again.matched_on.as_deref(), Some("doi"));
+        assert_eq!(again.item_id, outcome.item_id);
+        assert_eq!(again.pdf, PdfStatus::Skipped);
+
+        // Unresolvable identifier adds nothing.
+        assert!(
+            eng.add_by_identifier("10.9999/missing", true)
+                .await
+                .is_err()
+        );
+        assert!(eng.add_by_identifier("hello world", true).await.is_err());
+        let page = eng.list_items(None, 10, &ItemFilter::default()).unwrap();
+        assert_eq!(page.items.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

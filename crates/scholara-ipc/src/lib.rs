@@ -286,12 +286,14 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         "library.favorite.set" => favorite_set_frame(req, engine).await,
         "library.collections.delete" => collection_delete_frame(req, engine).await,
         "library.duplicates" => duplicates_frame(req, engine).await,
+        "library.duplicates.merge" => duplicates_merge_frame(req, engine).await,
         "library.trash" | "library.restore" | "library.delete_permanent" => {
             trash_frame(req, engine).await
         }
         "library.zotero.import" => zotero_import_frame(req, engine).await,
         "library.note.upsert" => note_upsert_frame(req, engine).await,
         "library.attachment.add" => attachment_add_frame(req, engine).await,
+        "library.add_by_identifier" => add_by_identifier_frame(req, engine).await,
         "library.sync.run" => sync_run_frame(req, engine).await,
         _ => Ok(err(
             &req.id,
@@ -480,6 +482,34 @@ async fn duplicates_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<V
     })
 }
 
+/// Response frame for `library.duplicates.merge`: params
+/// `{keep_id, drop_id, now_millis?}`, result `{item}` (the merged record).
+async fn duplicates_merge_frame(
+    req: &RpcRequest,
+    engine: &Arc<AppEngine>,
+) -> Result<Vec<u8>, IpcError> {
+    let (Some(keep_id), Some(drop_id)) = (
+        req.params.get("keep_id").and_then(Value::as_str),
+        req.params.get("drop_id").and_then(Value::as_str),
+    ) else {
+        return Ok(bad_params(&req.id, "need keep_id + drop_id"));
+    };
+    let keep_id = keep_id.to_owned();
+    let drop_id = drop_id.to_owned();
+    let now = req
+        .params
+        .get("now_millis")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(now_millis);
+    let eng = Arc::clone(engine);
+    let res = tokio::task::spawn_blocking(move || eng.merge_items(&keep_id, &drop_id, now)).await;
+    Ok(match res {
+        Ok(Ok(item)) => ok(&req.id, serde_json::json!({"item": item})),
+        Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
 /// Response frame for the trash methods.
 ///
 /// - `library.trash` — params `{cursor?, limit?}`, result is a
@@ -612,6 +642,34 @@ async fn attachment_add_frame(
         Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
         Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
     })
+}
+
+/// Response frame for `library.add_by_identifier` (magic-wand add).
+///
+/// Params: `{identifier, download_pdf?}`. The daemon resolves metadata
+/// and the open-access PDF itself, so the single-writer rule holds and
+/// the desktop app needs no network code of its own. Result is the
+/// `AddIdentifierOutcome` JSON.
+async fn add_by_identifier_frame(
+    req: &RpcRequest,
+    engine: &Arc<AppEngine>,
+) -> Result<Vec<u8>, IpcError> {
+    let Some(identifier) = req.params.get("identifier").and_then(Value::as_str) else {
+        return Ok(bad_params(&req.id, "need identifier"));
+    };
+    let download_pdf = req
+        .params
+        .get("download_pdf")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    // Network resolution happens outside the db lock inside the engine;
+    // awaiting here does not block other connections' frames.
+    Ok(
+        match engine.add_by_identifier(identifier, download_pdf).await {
+            Ok(outcome) => ok(&req.id, serde_json::json!({"outcome": outcome})),
+            Err(e) => err(&req.id, -32000, e.to_string()),
+        },
+    )
 }
 
 /// Response frame for `library.sync.run`.

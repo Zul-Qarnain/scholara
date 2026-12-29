@@ -45,7 +45,21 @@ async function readCitationIds(tabId) {
             .querySelector(`meta[name="${name}" i]`)
             ?.getAttribute("content")
             ?.trim() || undefined;
-        return { doi: meta("citation_doi"), arxiv_id: meta("citation_arxiv_id") };
+        const first = meta("citation_firstpage");
+        const last = meta("citation_lastpage");
+        return {
+          doi: meta("citation_doi"),
+          arxiv_id: meta("citation_arxiv_id"),
+          isbn: meta("citation_isbn"),
+          pmid: meta("citation_pmid"),
+          container_title:
+            meta("citation_journal_title") || meta("citation_conference_title"),
+          volume: meta("citation_volume"),
+          issue: meta("citation_issue"),
+          pages: first && last ? `${first}-${last}` : first,
+          publisher: meta("citation_publisher"),
+          issn: meta("citation_issn"),
+        };
       },
     });
     return hit?.result || {};
@@ -86,6 +100,14 @@ $("save").addEventListener("click", async () => {
     ...detect(url),
     doi: pageIds.doi || undefined,
     arxiv_id: pageIds.arxiv_id || undefined,
+    isbn: pageIds.isbn || undefined,
+    pmid: pageIds.pmid || undefined,
+    container_title: pageIds.container_title || undefined,
+    volume: pageIds.volume || undefined,
+    issue: pageIds.issue || undefined,
+    pages: pageIds.pages || undefined,
+    publisher: pageIds.publisher || undefined,
+    issn: pageIds.issn || undefined,
   };
   setStatus("Saving…");
   try {
