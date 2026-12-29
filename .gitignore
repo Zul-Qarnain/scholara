@@ -50,3 +50,4 @@ graphify-out/
 # Private branding scratch (the mockup and the logo are already in
 # docs/ and assets/) — local only, never push to GitHub
 /ai-info/
+__pycache__/
