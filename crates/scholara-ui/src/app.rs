@@ -33,8 +33,8 @@ use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
 
 use scholara_models::{
-    Annotation, Attachment, Collection, DuplicateGroup, ImportReport, Item, ItemFilter, ItemSort,
-    ItemSummary, ItemType, Note, SidebarCounts,
+    AddIdentifierOutcome, Annotation, Attachment, Collection, DuplicateGroup, ImportReport, Item,
+    ItemFilter, ItemSort, ItemSummary, ItemType, Note, PdfStatus, SidebarCounts,
 };
 
 use crate::library::LibraryStore;
@@ -131,8 +131,10 @@ enum Modal {
 enum PaletteAction {
     /// Select the paper with this id in the library.
     SelectPaper(String),
-    /// Open the add-paper dialog.
+    /// Open the add-by-identifier dialog.
     AddPaper,
+    /// Open the add dialog in manual mode.
+    AddPaperManual,
     /// Open the Zotero import dialog.
     ImportZotero,
     /// Open the sync dialog.
@@ -204,6 +206,9 @@ pub struct ScholaraApp {
     /// The in-flight library query. Dropping a `Task` cancels it, so the app
     /// holds on to it; starting a new query replaces (and cancels) the old one.
     load_task: Option<Task<()>>,
+    /// The in-flight detail (inspector) load. Separate from `load_task`
+    /// so reload + select compose instead of cancelling each other.
+    detail_task: Option<Task<()>>,
     /// The families that are actually installed on this machine.
     fonts: AppFonts,
     /// The open PDF, if any.
@@ -214,6 +219,12 @@ pub struct ScholaraApp {
     workspace: Workspace,
     /// The dialog that takes over the workspace, if any.
     modal: Option<Modal>,
+    /// The magic-wand field: one DOI / arXiv ID / ISBN / PMID.
+    add_identifier: Entity<InputState>,
+    /// True while an identifier resolution is in flight.
+    add_busy: bool,
+    /// True when the manual title/DOI/year form is shown instead.
+    add_manual: bool,
     /// The add-paper form: the title field.
     add_title: Entity<InputState>,
     /// The add-paper form: the DOI field.
@@ -366,6 +377,8 @@ impl ScholaraApp {
             .new(|cx| InputState::new(window, cx).placeholder("Search all papers, authors, tags…"));
         // The add-paper form keeps its own input states so the fields can be
         // reset when the dialog opens again.
+        let add_identifier =
+            cx.new(|cx| InputState::new(window, cx).placeholder("DOI, arXiv ID, ISBN or PMID…"));
         let add_title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
         let add_doi = cx.new(|cx| InputState::new(window, cx).placeholder("DOI (optional)"));
         let add_year = cx.new(|cx| InputState::new(window, cx).placeholder("Year (optional)"));
@@ -425,11 +438,15 @@ impl ScholaraApp {
             status_message: String::new(),
             _search_subscription: None,
             load_task: None,
+            detail_task: None,
             fonts,
             pdf: None,
             pdf_path,
             workspace: Workspace::Library,
             modal: None,
+            add_identifier,
+            add_busy: false,
+            add_manual: false,
             add_title,
             add_doi,
             add_year,
@@ -750,6 +767,42 @@ impl ScholaraApp {
                     }
                 }
                 cx.notify();
+            });
+        });
+        self.duplicate_task = Some(task);
+    }
+
+    /// Merge a duplicate group into its first record, one drop at a time.
+    fn merge_duplicates(&mut self, keep_id: String, drop_ids: Vec<String>, cx: &mut Context<Self>) {
+        let socket = socket_path();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    for drop_id in &drop_ids {
+                        daemon_request(
+                            &socket,
+                            "library.duplicates.merge",
+                            serde_json::json!({
+                                "keep_id": keep_id,
+                                "drop_id": drop_id,
+                            }),
+                        )
+                        .await?;
+                    }
+                    Ok::<(), String>(())
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                Ok(()) => {
+                    this.status_message = "Duplicates merged into the first record".to_string();
+                    this.modal = None;
+                    this.reload(cx);
+                }
+                Err(e) => {
+                    this.status_message = format!("Could not merge duplicates: {e}");
+                    cx.notify();
+                }
             });
         });
         self.duplicate_task = Some(task);
@@ -1393,7 +1446,7 @@ impl ScholaraApp {
                 }
             });
         });
-        self.load_task = Some(task);
+        self.detail_task = Some(task);
     }
 
     /// Put the selected paper's note into the notes editor.
@@ -1968,6 +2021,8 @@ impl ScholaraApp {
                                     .on_click(move |_, window, cx| {
                                         add_entity.update(cx, |this, cx| {
                                             this.add_error = None;
+                                            this.add_busy = false;
+                                            this.add_manual = false;
                                             this.modal = Some(Modal::AddPaper);
                                             cx.notify();
                                         });
@@ -1982,6 +2037,13 @@ impl ScholaraApp {
                                             this.add_year.update(cx, |state, cx| {
                                                 state.set_value("", window, cx)
                                             });
+                                            this.add_identifier.update(cx, |state, cx| {
+                                                state.set_value("", window, cx)
+                                            });
+                                            let focus = this
+                                                .add_identifier
+                                                .read_with(cx, |state, cx| state.focus_handle(cx));
+                                            focus.focus(window, cx);
                                         });
                                     })
                             })
@@ -2065,6 +2127,149 @@ impl ScholaraApp {
             (ItemType::Book, "Book", "kind-book"),
         ];
 
+        let mut panel = div()
+            .id("modal-add-paper")
+            .w_full()
+            .max_w(px(560.))
+            .max_h(px(560.))
+            .overflow_y_scroll()
+            .p(px(20.))
+            .rounded_lg()
+            .bg(palette::panel_bg())
+            .border_1()
+            .border_color(palette::border())
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(if self.add_manual {
+                        "Add a paper manually"
+                    } else {
+                        "Add by identifier"
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(palette::text_muted())
+                    .child(if self.add_busy {
+                        "Resolving metadata and looking for an open-access PDF…"
+                    } else if self.add_manual {
+                        "The daemon owns library.sqlite — this paper is written over IPC."
+                    } else {
+                        "Paste a DOI, arXiv ID, ISBN or PMID — Scholara fetches the details and the open-access PDF if there is one."
+                    }),
+            );
+
+        if self.add_manual {
+            panel = panel
+                .child(Input::new(&self.add_title).h(px(34.)))
+                .child(Input::new(&self.add_doi).h(px(34.)))
+                .child(Input::new(&self.add_year).h(px(34.)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette::text_faint())
+                                .child("TYPE"),
+                        )
+                        .child({
+                            let mut row = div().flex().flex_row().gap(px(6.));
+                            for (kind, label, id) in kinds.iter() {
+                                row = row.child(self.kind_button(
+                                    kind.clone(),
+                                    label,
+                                    id,
+                                    entity.clone(),
+                                ));
+                            }
+                            row
+                        }),
+                );
+        } else {
+            panel = panel.child(Input::new(&self.add_identifier).h(px(34.)));
+        }
+
+        if let Some(error) = &self.add_error {
+            panel = panel.child(
+                div()
+                    .w_full()
+                    .p(px(8.))
+                    .rounded_md()
+                    .bg(palette::code_bg())
+                    .border_1()
+                    .border_color(palette::border())
+                    .text_size(px(11.))
+                    .text_color(palette::text_muted())
+                    .child(error.clone()),
+            );
+        }
+
+        let toggle_label = if self.add_manual {
+            "Add by identifier instead"
+        } else {
+            "Add manually instead"
+        };
+        let primary_label = if self.add_busy {
+            "Fetching…"
+        } else if self.add_manual {
+            "Add to library"
+        } else {
+            "Fetch & add"
+        };
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.))
+                .items_center()
+                .child(self.action_button(
+                    "btn-add-toggle",
+                    toggle_label,
+                    entity.clone(),
+                    |this, cx| {
+                        if !this.add_busy {
+                            this.add_manual = !this.add_manual;
+                            this.add_error = None;
+                            cx.notify();
+                        }
+                    },
+                ))
+                .child(div().flex_1())
+                .child(
+                    self.action_button("btn-cancel", "Cancel", entity.clone(), |this, cx| {
+                        // While fetching, Cancel is a no-op: dropping the
+                        // task would cancel the wait, not the daemon's
+                        // commit, leaving the outcome unknown.
+                        if !this.add_busy {
+                            this.modal = None;
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(self.action_button(
+                    "btn-add-confirm",
+                    primary_label,
+                    entity.clone(),
+                    |this, cx| {
+                        if this.add_manual {
+                            this.submit_add(cx);
+                        } else {
+                            this.submit_add_by_identifier(cx);
+                        }
+                    },
+                )),
+        );
+
         div()
             .flex_1()
             .flex()
@@ -2073,104 +2278,7 @@ impl ScholaraApp {
             .justify_center()
             .bg(palette::app_bg())
             .p(px(24.))
-            .child(
-                div()
-                    // The dialog keeps the width it was designed for, but
-                    // gives way when the window is narrower, and it never
-                    // grows taller than the space under the top bar.
-                    .id("modal-add-paper")
-                    .w_full()
-                    .max_w(px(560.))
-                    .max_h(px(560.))
-                    .overflow_y_scroll()
-                    .p(px(20.))
-                    .rounded_lg()
-                    .bg(palette::panel_bg())
-                    .border_1()
-                    .border_color(palette::border())
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::BOLD)
-                            .child("Add a paper"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(palette::text_muted())
-                            .child(
-                                "The daemon owns library.sqlite — this paper is written over IPC.",
-                            ),
-                    )
-                    .child(Input::new(&self.add_title).h(px(34.)))
-                    .child(Input::new(&self.add_doi).h(px(34.)))
-                    .child(Input::new(&self.add_year).h(px(34.)))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(palette::text_faint())
-                                    .child("TYPE"),
-                            )
-                            .child({
-                                let mut row = div().flex().flex_row().gap(px(6.));
-                                for (kind, label, id) in kinds.iter() {
-                                    row = row.child(self.kind_button(
-                                        kind.clone(),
-                                        label,
-                                        id,
-                                        entity.clone(),
-                                    ));
-                                }
-                                row
-                            }),
-                    )
-                    .when(self.add_error.is_some(), |this| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .p(px(8.))
-                                .rounded_md()
-                                .bg(palette::code_bg())
-                                .border_1()
-                                .border_color(palette::border())
-                                .text_size(px(11.))
-                                .text_color(palette::text_muted())
-                                .child(self.add_error.clone().unwrap_or_default()),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(8.))
-                            .justify_end()
-                            .child(self.action_button(
-                                "btn-cancel",
-                                "Cancel",
-                                entity.clone(),
-                                |this, cx| {
-                                    this.modal = None;
-                                    cx.notify();
-                                },
-                            ))
-                            .child(self.action_button(
-                                "btn-add-confirm",
-                                "Add to library",
-                                entity.clone(),
-                                |this, cx| this.submit_add(cx),
-                            )),
-                    ),
-            )
+            .child(panel)
     }
 
     /// A type toggle in the add-paper form.
@@ -2832,6 +2940,9 @@ impl ScholaraApp {
         for group in &self.duplicate_groups {
             let matched = match group.matched_on {
                 scholara_models::DuplicateMatch::Doi => format!("same DOI · {}", group.key),
+                scholara_models::DuplicateMatch::Isbn => {
+                    format!("same ISBN · {}", group.key)
+                }
                 scholara_models::DuplicateMatch::Title => {
                     format!("same title · {}", group.key)
                 }
@@ -2902,7 +3013,28 @@ impl ScholaraApp {
                             .text_color(palette::text_faint())
                             .child(matched),
                     )
-                    .child(rows),
+                    .child(rows)
+                    .child({
+                        let merge_entity = entity.clone();
+                        let keep_id = group
+                            .items
+                            .first()
+                            .map(|i| i.id.clone())
+                            .unwrap_or_default();
+                        let drop_ids: Vec<String> =
+                            group.items.iter().skip(1).map(|i| i.id.clone()).collect();
+                        div()
+                            .id(format!("btn-merge-{keep_id}"))
+                            .text_size(px(11.))
+                            .text_color(palette::accent())
+                            .cursor_pointer()
+                            .child("Merge all into the first record")
+                            .on_click(move |_, _window, cx| {
+                                merge_entity.update(cx, |this, cx| {
+                                    this.merge_duplicates(keep_id.clone(), drop_ids.clone(), cx);
+                                });
+                            })
+                    }),
             );
         }
 
@@ -3398,12 +3530,14 @@ impl ScholaraApp {
         let paper_count = actions.len();
 
         actions.push(PaletteAction::AddPaper);
+        actions.push(PaletteAction::AddPaperManual);
         actions.push(PaletteAction::ImportZotero);
         actions.push(PaletteAction::Sync);
         actions.push(PaletteAction::Settings);
         let mut commands = CommandGroup::new()
             .label("Commands")
-            .item(CommandItem::new().label("Add paper"))
+            .item(CommandItem::new().label("Add by identifier…"))
+            .item(CommandItem::new().label("Add paper manually"))
             .item(CommandItem::new().label("Import from Zotero"))
             .item(CommandItem::new().label("Sync"))
             .item(CommandItem::new().label("Settings"));
@@ -3526,8 +3660,10 @@ impl ScholaraApp {
                 search.focus(window, cx);
                 self.select(id, cx);
             }
-            PaletteAction::AddPaper => {
+            PaletteAction::AddPaper | PaletteAction::AddPaperManual => {
                 self.add_error = None;
+                self.add_busy = false;
+                self.add_manual = action == PaletteAction::AddPaperManual;
                 self.modal = Some(Modal::AddPaper);
                 // Every paper starts from an empty form, like "+ Add" does.
                 self.add_title
@@ -3536,6 +3672,12 @@ impl ScholaraApp {
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 self.add_year
                     .update(cx, |state, cx| state.set_value("", window, cx));
+                self.add_identifier
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                let focus = self
+                    .add_identifier
+                    .read_with(cx, |state, cx| state.focus_handle(cx));
+                focus.focus(window, cx);
                 cx.notify();
             }
             PaletteAction::ImportZotero => {
@@ -3611,6 +3753,55 @@ impl ScholaraApp {
                 Err(e) => {
                     this.add_error = Some(e);
                     cx.notify();
+                }
+            });
+        });
+        self.add_task = Some(task);
+    }
+
+    /// Magic-wand submit: the daemon resolves the identifier, checks
+    /// duplicates, inserts, and fetches the open-access PDF.
+    fn submit_add_by_identifier(&mut self, cx: &mut Context<Self>) {
+        if self.add_busy {
+            return;
+        }
+        let identifier = self
+            .add_identifier
+            .read_with(cx, |state, _| state.value().to_string());
+        let identifier = identifier.trim().to_string();
+        if identifier.is_empty() {
+            self.add_error = Some("Paste a DOI, arXiv ID, ISBN or PMID.".to_string());
+            cx.notify();
+            return;
+        }
+        self.add_error = None;
+        self.add_busy = true;
+        cx.notify();
+        let socket = socket_path();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { add_by_identifier(&socket, &identifier).await })
+                .await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
+                this.add_busy = false;
+                match result {
+                    Ok(outcome) => {
+                        this.modal = None;
+                        this.status_message = add_outcome_message(&outcome);
+                        // Show the new/existing item even if a filter was
+                        // active: reset to the full library first.
+                        this.scope = Scope::All;
+                        this.filter = ItemFilter::default();
+                        this.workspace = Workspace::Library;
+                        let item_id = outcome.item_id.clone();
+                        this.reload(cx);
+                        this.select(item_id, cx);
+                    }
+                    Err(e) => {
+                        this.add_error = Some(e);
+                        cx.notify();
+                    }
                 }
             });
         });
@@ -4728,6 +4919,43 @@ impl ScholaraApp {
                     .child(venue_line(item)),
             );
 
+        // Rich bibliographic details, one row per recorded field.
+        let details = detail_rows(item);
+        if !details.is_empty() {
+            body = body.child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(palette::text_faint())
+                    .mt(px(6.))
+                    .child("DETAILS"),
+            );
+            for (label, value) in details {
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .w(px(76.))
+                                .flex_shrink_0()
+                                .text_size(px(10.))
+                                .text_color(palette::text_faint())
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(11.))
+                                .text_color(palette::text())
+                                .child(value),
+                        ),
+                );
+            }
+        }
+
         // The abstract, when the source recorded one.
         if let Some(abstract_text) = &item.abstract_text {
             let text = abstract_text.clone();
@@ -5024,7 +5252,11 @@ fn item_meta(item: &ItemSummary) -> String {
     if let Some(year) = item.year {
         parts.push(year.to_string());
     }
-    parts.push(item.item_type.as_str());
+    if let Some(container) = &item.container_title {
+        parts.push(container.clone());
+    } else {
+        parts.push(item.item_type.as_str());
+    }
     parts.join(" · ")
 }
 
@@ -5040,22 +5272,65 @@ fn creator_line(item: &Item) -> String {
         .join("; ")
 }
 
-/// Venue / DOI line.
+/// Venue / DOI line: container · date · DOI.
 fn venue_line(item: &Item) -> String {
     let mut parts: Vec<String> = Vec::new();
+    if let Some(container) = &item.container_title {
+        parts.push(container.clone());
+    }
     if let Some(date) = &item.date {
         parts.push(date.clone());
+    } else if let Some(year) = item.year {
+        parts.push(year.to_string());
     }
     if let Some(doi) = &item.doi {
         parts.push(format!("DOI: {doi}"));
-    }
-    if let Some(url) = &item.url {
-        parts.push(url.clone());
     }
     if parts.is_empty() {
         "No venue or DOI recorded".to_string()
     } else {
         parts.join(" · ")
+    }
+}
+
+/// Label/value rows for the inspector DETAILS section.
+fn detail_rows(item: &Item) -> Vec<(&'static str, String)> {
+    let mut rows: Vec<(&'static str, String)> = Vec::new();
+    let mut push = |label: &'static str, value: &Option<String>| {
+        if let Some(v) = value
+            && !v.trim().is_empty()
+        {
+            rows.push((label, v.clone()));
+        }
+    };
+    push("Journal", &item.container_title);
+    push("Volume", &item.volume);
+    push("Issue", &item.issue);
+    push("Pages", &item.pages);
+    push("Publisher", &item.publisher);
+    push("Edition", &item.edition);
+    push("ISBN", &item.isbn);
+    push("ISSN", &item.issn);
+    push("DOI", &item.doi);
+    push("arXiv", &item.arxiv_id);
+    push("PMID", &item.pmid);
+    push("URL", &item.url);
+    push("Date", &item.date);
+    rows
+}
+
+/// One-line status for a finished magic-wand add.
+fn add_outcome_message(outcome: &AddIdentifierOutcome) -> String {
+    let pdf = match &outcome.pdf {
+        PdfStatus::Downloaded { source, .. } => format!(" · PDF attached ({source})"),
+        PdfStatus::NoOpenAccess => " · no open-access PDF found".to_string(),
+        PdfStatus::Failed { .. } => " · PDF download failed — metadata saved".to_string(),
+        PdfStatus::Skipped => String::new(),
+    };
+    if outcome.duplicate {
+        format!("Already in library — \"{}\"{pdf}", outcome.title)
+    } else {
+        format!("Added \"{}\"{pdf}", outcome.title)
     }
 }
 
@@ -5150,6 +5425,20 @@ async fn daemon_request(
             .await
             .map_err(|e| e.to_string())
     })
+}
+
+/// Magic-wand add through the daemon.
+async fn add_by_identifier(
+    socket: &Path,
+    identifier: &str,
+) -> Result<AddIdentifierOutcome, String> {
+    let value = daemon_request(
+        socket,
+        "library.add_by_identifier",
+        serde_json::json!({ "identifier": identifier, "download_pdf": true }),
+    )
+    .await?;
+    serde_json::from_value(value["outcome"].clone()).map_err(|e| e.to_string())
 }
 
 /// Star or unstar a paper.

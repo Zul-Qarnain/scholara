@@ -46,12 +46,13 @@ say "Seeding the test library"
   --author "Vaswani, Ashish" --author "Shazeer, Noam" \
   --author "Parmar, Niki" --author "Uszkoreit, Jakob" >/dev/null
 "$ROOT/target/release/scholara" --db "$LIB" --standalone add \
-  "Deep Residual Learning for Image Recognition" --kind preprint --year 2016 \
-  --doi 10.1109/CVPR.2016.90 \
+  "Deep Residual Learning for Image Recognition" --kind journal_article --year 2016 \
+  --doi 10.1109/CVPR.2016.90 --container "CVPR" --pages "770-778" \
   --author "He, Kaiming" --author "Zhang, Xiangyu" \
   --author "Ren, Shaoqing" --author "Sun, Jian" >/dev/null
 "$ROOT/target/release/scholara" --db "$LIB" --standalone add \
   "The Structure of Scientific Revolutions" --kind book --year 1962 \
+  --publisher "University of Chicago Press" --isbn 9780226458120 \
   --author "Kuhn, Thomas S." >/dev/null
 "$ROOT/target/release/scholara" --db "$LIB" --standalone collection \
   "Machine Learning" >/dev/null
@@ -240,6 +241,28 @@ echo "    the palette button is at ${PALETTE_X},${PALETTE_Y}"
 xdotool mousemove "$PALETTE_X" "$PALETTE_Y" click 1 2>/dev/null || true
 sleep 2
 shot 07-palette
+
+# The add-by-identifier (magic wand) dialog. The top bar stays above the
+# palette, and "+ Add" sits left of Import: measured widths are gear 32,
+# Sync 50, Import 64, "+ Add" 62, gaps 8, right padding 16, so the
+# "+ Add" centre is about WIDTH-217.
+ADD_X=$((X + WIDTH - 217))
+ADD_Y=$((Y + 28))
+echo "    the + Add button is at ${ADD_X},${ADD_Y}"
+xdotool mousemove "$ADD_X" "$ADD_Y" click 1 2>/dev/null || true
+sleep 2
+shot 08-add-identifier
+
+# Type an identifier into the focused field, if the keyboard reaches the
+# app under Xvfb (it does not always; the shot is honest either way).
+xdotool type --delay 30 "10.48550/arXiv.1706.03762" 2>/dev/null || true
+sleep 1
+shot 09-add-identifier-typed
+
+if cmp -s "$OUT_DIR/07-palette.png" "$OUT_DIR/08-add-identifier.png"; then
+  echo "the add dialog did not open -- the click on + Add missed" >&2
+  exit 1
+fi
 
 if cmp -s "$OUT_DIR/01-library.png" "$OUT_DIR/05-settings.png"; then
   echo "the settings dialog did not open -- the click on the gear missed" >&2
