@@ -6434,6 +6434,7 @@ dependencies = [
 name = "scholara-ingest"
 version = "0.1.0-alpha.4"
 dependencies = [
+ "quick-xml",
  "reqwest",
  "rquickjs",
  "rusqlite",

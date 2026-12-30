@@ -14,10 +14,10 @@ use scholara_db::{DbError, LibraryDb};
 use scholara_ingest::ZoteroImporter;
 use scholara_ingest::resolvers::{self, Identifier, MetadataEnricher, ResolverBases};
 use scholara_models::{
-    AddIdentifierOutcome, Annotation, Attachment, Collection, DomainEvent, FullTextHit,
-    IndexReport, Item, ItemFilter, ItemMetadataPatch, ItemSort, ItemSummary, Note, OpLogEntry,
-    Page, PdfStatus, RetractionCheck, RetractionReport, SavedSearch, SavedSearchSummary, TagCount,
-    TagOutcome,
+    AddIdentifierOutcome, Annotation, Attachment, Collection, Creator, DomainEvent, Feed,
+    FeedRefreshReport, FullTextHit, IndexReport, Item, ItemFilter, ItemMetadataPatch, ItemSort,
+    ItemSummary, ItemType, Note, OpLogEntry, Page, PdfStatus, RetractionCheck, RetractionReport,
+    SavedSearch, SavedSearchSummary, TagCount, TagOutcome,
 };
 use scholara_sync::{SyncError, Transport};
 use std::path::{Path, PathBuf};
@@ -871,6 +871,200 @@ impl AppEngine {
             .lock()
             .expect("db mutex poisoned")
             .list_related(id)?)
+    }
+
+    /// List local RSS/Atom subscriptions.
+    pub fn list_feeds(&self) -> Result<Vec<Feed>, CoreError> {
+        Ok(self.db.lock().expect("db mutex poisoned").list_feeds()?)
+    }
+
+    /// Subscribe to a feed, filing entries into a collection (created
+    /// from the feed name when no collection id is given).
+    pub fn add_feed(
+        &self,
+        name: &str,
+        url: &str,
+        collection_id: Option<&str>,
+        now_millis: i64,
+    ) -> Result<Feed, CoreError> {
+        scholara_ingest::feeds::validate_feed_url(url)?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(CoreError::Identifier("feed needs a name".into()));
+        }
+        let collection_id = match collection_id {
+            Some(id) if !id.trim().is_empty() => id.to_owned(),
+            _ => {
+                let existing = self
+                    .db
+                    .lock()
+                    .expect("db mutex poisoned")
+                    .list_collections()?;
+                if let Some(col) = existing.iter().find(|c| c.name.eq_ignore_ascii_case(name)) {
+                    col.id.clone()
+                } else {
+                    let col = Collection {
+                        id: ulid::Ulid::new().to_string(),
+                        name: name.to_owned(),
+                        parent_id: None,
+                    };
+                    let id = col.id.clone();
+                    self.upsert_collection(&col, now_millis)?;
+                    id
+                }
+            }
+        };
+        let feed = Feed {
+            id: ulid::Ulid::new().to_string(),
+            name: name.to_owned(),
+            url: url.trim().to_owned(),
+            collection_id,
+            created_at: now_millis,
+            last_refreshed_at: None,
+            last_error: None,
+        };
+        let saved = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .upsert_feed(&feed)?;
+        let _ = self.events.send(DomainEvent {
+            kind: "feed.upserted".into(),
+            entity_id: saved.id.clone(),
+            hlc: String::new(),
+        });
+        Ok(saved)
+    }
+
+    /// Remove a feed subscription (papers already saved stay).
+    pub fn delete_feed(&self, id: &str) -> Result<bool, CoreError> {
+        let deleted = self.db.lock().expect("db mutex poisoned").delete_feed(id)?;
+        if deleted {
+            let _ = self.events.send(DomainEvent {
+                kind: "feed.deleted".into(),
+                entity_id: id.to_owned(),
+                hlc: String::new(),
+            });
+        }
+        Ok(deleted)
+    }
+
+    /// Refresh one feed: new entries become unread papers in its
+    /// collection; known entries and duplicates are skipped/filed.
+    pub async fn refresh_feed(&self, id: &str) -> Result<FeedRefreshReport, CoreError> {
+        let feed = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .get_feed(id)?
+            .ok_or_else(|| CoreError::Identifier(format!("no feed {id}")))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let entries = match scholara_ingest::feeds::fetch_feed(&feed.url).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                let _ = self
+                    .db
+                    .lock()
+                    .expect("db mutex poisoned")
+                    .set_feed_refresh_state(id, now, Some(&e.to_string()));
+                return Err(CoreError::Identifier(format!("feed refresh failed: {e}")));
+            }
+        };
+        let mut report = FeedRefreshReport {
+            feed_id: id.to_owned(),
+            fetched: entries.len(),
+            ..Default::default()
+        };
+        for entry in entries {
+            let seen = self
+                .db
+                .lock()
+                .expect("db mutex poisoned")
+                .feed_entry_seen(id, &entry.key)?;
+            if seen {
+                report.skipped += 1;
+                continue;
+            }
+            let mut item = match Item::new(ItemType::JournalArticle, entry.title.clone(), now) {
+                Ok(item) => item,
+                Err(e) => {
+                    report.errors.push(e.to_string());
+                    continue;
+                }
+            };
+            item.url = entry.link.clone();
+            item.abstract_text = entry.summary.clone();
+            item.doi = entry.doi.clone();
+            item.arxiv_id = entry.arxiv_id.clone();
+            item.date = entry.date.clone();
+            item.year = entry
+                .date
+                .as_deref()
+                .and_then(|d| {
+                    d.split(|c: char| !c.is_ascii_digit())
+                        .find(|part| part.len() == 4)
+                        .and_then(|part| part.parse::<i32>().ok())
+                })
+                .filter(|y| (1000..=2100).contains(y));
+            if let Some(author) = &entry.author {
+                let (given, family) = match author.split_once(',') {
+                    Some((family, given)) => (given.trim().to_owned(), family.trim().to_owned()),
+                    None => {
+                        let mut parts = author.rsplitn(2, ' ');
+                        let family = parts.next().unwrap_or("").to_owned();
+                        let given = parts.next().unwrap_or("").to_owned();
+                        (given, family)
+                    }
+                };
+                if !family.is_empty() {
+                    item.creators.push(Creator {
+                        id: ulid::Ulid::new().to_string(),
+                        given_name: given,
+                        family_name: family,
+                        role: "author".into(),
+                    });
+                }
+            }
+            item.collections = vec![feed.collection_id.clone()];
+            let existing = self
+                .db
+                .lock()
+                .expect("db mutex poisoned")
+                .find_existing_duplicate(&item)?;
+            let item_id = if let Some((existing_id, _title, _matched)) = existing {
+                report.duplicates += 1;
+                self.db
+                    .lock()
+                    .expect("db mutex poisoned")
+                    .add_item_to_collection(&existing_id, &feed.collection_id, now)?;
+                existing_id
+            } else {
+                let item_id = item.id.clone();
+                self.upsert_item(&item)?;
+                let _ = self.set_reading_state(&item_id, Some("unread"), None);
+                report.added += 1;
+                item_id
+            };
+            self.db.lock().expect("db mutex poisoned").mark_feed_entry(
+                id,
+                &entry.key,
+                Some(&item_id),
+                now,
+            )?;
+        }
+        self.db
+            .lock()
+            .expect("db mutex poisoned")
+            .set_feed_refresh_state(id, now, None)?;
+        let _ = self.events.send(DomainEvent {
+            kind: "feed.refreshed".into(),
+            entity_id: id.to_owned(),
+            hlc: String::new(),
+        });
+        Ok(report)
     }
 
     /// Exact trash count.

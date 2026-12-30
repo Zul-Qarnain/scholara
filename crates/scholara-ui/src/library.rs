@@ -121,6 +121,11 @@ impl LibraryStore {
         self.with(|db| db.list_related(id))
     }
 
+    /// Local RSS/Atom subscriptions.
+    pub fn feeds(&self) -> Result<Vec<scholara_models::Feed>, DbError> {
+        self.with(|db| db.list_feeds())
+    }
+
     /// A full item record, for the inspector.
     pub fn item(&self, id: &str) -> Result<Option<Item>, DbError> {
         self.with(|db| db.get_item(id))

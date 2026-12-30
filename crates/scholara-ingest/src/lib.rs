@@ -3,6 +3,7 @@
 //! v0 seam: `ZoteroImporter` trait + `ImportReport`. Tier-1 resolvers live in
 //! [`resolvers`]; Tier-2 `rquickjs` translators plug in behind this boundary.
 
+pub mod feeds;
 pub mod resolvers;
 pub mod translators;
 pub mod zotero;

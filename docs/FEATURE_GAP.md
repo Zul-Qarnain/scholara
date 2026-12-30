@@ -152,7 +152,7 @@ released; see the [changelog](../CHANGELOG.md).
 | Attachment file sync | missing | Attachment blobs never enter the op-log or any transport | H | M–L |
 | Notes/annotations/favorites sync | missing | No op-log entities for them (see point 3 above) | H | M |
 | Groups/sharing (roles, permissions, public/private, member management) | partial | A "group" is a shared op-log location; there is no identity, roles, permissions, or revocation — anyone with access to the repo or folder can write | M | L |
-| RSS feeds (subscribe, read/unread, save to library) | missing | No feed code | M | M |
+| RSS feeds (subscribe, read/unread, save to library) | done (manual refresh) | RSS 2.0/Atom parser, sidebar + CLI subscriptions, entries saved unread into a feed collection with entry/duplicate dedupe; no background polling or separate feed inbox | — | — |
 | Retraction alerts | done (manual check) | CrossRef `updated-by` check per paper or DOI sweep, retracted flag/note/checked-at cached locally, Retracted sidebar, card + inspector warnings, CLI; no background scheduler | — | — |
 | Reading status (to-read/read, read position) | done (local-only) | Unread/reading/read + priority 0-3, priority-ordered Reading Queue sidebar/CLI, card badges, inspector controls, remembered PDF page; not synced | — | — |
 | Attachments: stored files | done | BLAKE3 content-addressed blob store with deduplication, attach via UI/IPC, open in the reader | — | — |
@@ -223,7 +223,7 @@ including the star requirement for merging.
 - **Citation styles (CSL rendering) and cite-while-you-write** (H, L):
   the largest missing piece for day-to-day writing. Likely starts with
   evaluating an existing Rust CSL engine.
-- **Site translators, RSS feeds,
+- **Site translators,
   plugins, mobile, localisation** (M–H, M–L each): all genuinely
   missing. Translators must be clean-room extractors built on embedded
   page metadata (citation meta tags, JSON-LD, COinS) — never Zotero's

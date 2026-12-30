@@ -702,6 +702,31 @@ pub struct SavedSearchSummary {
     pub count: i64,
 }
 
+/// An RSS/Atom subscription. Feed configuration is local-only; papers
+/// saved from it sync like any other item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Feed {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    /// Collection new entries are filed into.
+    pub collection_id: String,
+    pub created_at: i64,
+    pub last_refreshed_at: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+/// Outcome of refreshing one feed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedRefreshReport {
+    pub feed_id: String,
+    pub fetched: usize,
+    pub added: usize,
+    pub duplicates: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
 /// A user collection (folder). `parent_id` builds the tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Collection {

@@ -71,6 +71,7 @@ clap = { version = "4", features = ["derive"] }
 # Ingest & Sync
 rquickjs = { version = "0.9", features = ["bindgen"] }
 scraper = "0.22"
+quick-xml = "0.41"
 # Desktop UI (ONLY used by crates/scholara-ui — pinned exactly)
 # `gpui-pre` is the crates.io name of Zed's GPUI snapshot that
 # `gpui-component` is compiled against; the two must be the same version or

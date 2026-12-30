@@ -10,8 +10,8 @@ use rusqlite::{
 };
 use scholara_models::{
     Annotation, Attachment, Collection, CollectionCount, Creator, DuplicateGroup, DuplicateMatch,
-    FullTextHit, Item, ItemFilter, ItemSort, ItemSummary, Note, OpLogEntry, Page, SavedSearch,
-    SavedSearchSummary, SearchCondition, SearchField, SearchMatchMode, SearchOperator,
+    Feed, FullTextHit, Item, ItemFilter, ItemSort, ItemSummary, Note, OpLogEntry, Page,
+    SavedSearch, SavedSearchSummary, SearchCondition, SearchField, SearchMatchMode, SearchOperator,
     SidebarCounts, TagCount, TagOutcome,
 };
 use std::path::{Path, PathBuf};
@@ -258,6 +258,22 @@ CREATE TABLE IF NOT EXISTS saved_searches (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     hlc TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS feeds (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    url TEXT NOT NULL UNIQUE,
+    collection_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_refreshed_at INTEGER,
+    last_error TEXT
+);
+CREATE TABLE IF NOT EXISTS feed_entries (
+    feed_id TEXT NOT NULL,
+    entry_key TEXT NOT NULL,
+    item_id TEXT,
+    seen_at INTEGER NOT NULL,
+    PRIMARY KEY (feed_id, entry_key)
 );
 CREATE TABLE IF NOT EXISTS item_relations (
     item_a TEXT NOT NULL,
@@ -3242,6 +3258,100 @@ impl LibraryDb {
                 .cmp(&y.title.to_ascii_lowercase())
         });
         Ok(summaries)
+    }
+
+    /// Add/replace a local feed subscription.
+    pub fn upsert_feed(&mut self, feed: &Feed) -> Result<Feed, DbError> {
+        self.conn.execute(
+            "INSERT INTO feeds (id, name, url, collection_id, created_at, last_refreshed_at, last_error)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(url) DO UPDATE SET name=excluded.name, collection_id=excluded.collection_id",
+            params![feed.id, feed.name, feed.url, feed.collection_id, feed.created_at, feed.last_refreshed_at, feed.last_error],
+        )?;
+        self.get_feed_by_url(&feed.url)?
+            .ok_or_else(|| DbError::ItemNotFound(feed.url.clone()))
+    }
+    pub fn get_feed(&self, id: &str) -> Result<Option<Feed>, DbError> {
+        Ok(self.conn.query_row(
+            "SELECT id, name, url, collection_id, created_at, last_refreshed_at, last_error FROM feeds WHERE id = ?1",
+            params![id], |r| Ok(Feed { id: r.get(0)?, name: r.get(1)?, url: r.get(2)?, collection_id: r.get(3)?, created_at: r.get(4)?, last_refreshed_at: r.get(5)?, last_error: r.get(6)? }),
+        ).optional()?)
+    }
+    pub fn get_feed_by_url(&self, url: &str) -> Result<Option<Feed>, DbError> {
+        Ok(self.conn.query_row(
+            "SELECT id, name, url, collection_id, created_at, last_refreshed_at, last_error FROM feeds WHERE url = ?1",
+            params![url], |r| Ok(Feed { id: r.get(0)?, name: r.get(1)?, url: r.get(2)?, collection_id: r.get(3)?, created_at: r.get(4)?, last_refreshed_at: r.get(5)?, last_error: r.get(6)? }),
+        ).optional()?)
+    }
+    pub fn list_feeds(&self) -> Result<Vec<Feed>, DbError> {
+        let mut stmt = self.conn.prepare("SELECT id, name, url, collection_id, created_at, last_refreshed_at, last_error FROM feeds ORDER BY name COLLATE NOCASE, id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Feed {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                url: r.get(2)?,
+                collection_id: r.get(3)?,
+                created_at: r.get(4)?,
+                last_refreshed_at: r.get(5)?,
+                last_error: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+    pub fn delete_feed(&mut self, id: &str) -> Result<bool, DbError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM feed_entries WHERE feed_id = ?1", params![id])?;
+        let changed = tx.execute("DELETE FROM feeds WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+    pub fn feed_entry_seen(&self, feed_id: &str, entry_key: &str) -> Result<bool, DbError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM feed_entries WHERE feed_id=?1 AND entry_key=?2)",
+            params![feed_id, entry_key],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn mark_feed_entry(
+        &mut self,
+        feed_id: &str,
+        entry_key: &str,
+        item_id: Option<&str>,
+        seen_at: i64,
+    ) -> Result<(), DbError> {
+        self.conn.execute("INSERT OR IGNORE INTO feed_entries (feed_id, entry_key, item_id, seen_at) VALUES (?1,?2,?3,?4)", params![feed_id, entry_key, item_id, seen_at])?;
+        Ok(())
+    }
+    pub fn set_feed_refresh_state(
+        &mut self,
+        id: &str,
+        at: i64,
+        error: Option<&str>,
+    ) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE feeds SET last_refreshed_at=?2, last_error=?3 WHERE id=?1",
+            params![id, at, error],
+        )?;
+        Ok(())
+    }
+    /// File an existing item into a collection without clobbering it.
+    pub fn add_item_to_collection(
+        &mut self,
+        item_id: &str,
+        collection_id: &str,
+        now_millis: i64,
+    ) -> Result<(), DbError> {
+        let Some(mut item) = self.get_item(item_id)? else {
+            return Err(DbError::ItemNotFound(item_id.to_owned()));
+        };
+        if !item.collections.iter().any(|c| c == collection_id) {
+            item.collections.push(collection_id.to_owned());
+            item.updated_at = now_millis;
+            self.insert_item(&item)?;
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------ saved searches

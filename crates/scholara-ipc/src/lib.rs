@@ -303,6 +303,10 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         | "library.saved_searches.items" => saved_search_frame(req, engine).await,
         "library.item.update" => item_update_frame(req, engine).await,
         "library.reading.set" | "library.reading.set_page" => reading_frame(req, engine).await,
+        "library.feeds.list"
+        | "library.feeds.add"
+        | "library.feeds.delete"
+        | "library.feeds.refresh" => feed_frame(req, engine).await,
         "library.related.list" | "library.related.link" | "library.related.unlink" => {
             related_frame(req, engine).await
         }
@@ -792,6 +796,65 @@ async fn reading_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<
     Ok(match res {
         Ok(Ok(())) => ok(&req.id, serde_json::json!({"saved": true})),
         Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for RSS/Atom feed subscriptions.
+async fn feed_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
+    match req.method.as_str() {
+        "library.feeds.refresh" => {
+            let Some(id) = req.params.get("id").and_then(Value::as_str) else {
+                return Ok(bad_params(&req.id, "need id"));
+            };
+            return Ok(match engine.refresh_feed(id).await {
+                Ok(report) => ok(&req.id, serde_json::json!({"report": report})),
+                Err(e) => err(&req.id, -32000, e.to_string()),
+            });
+        }
+        "library.feeds.list" => {
+            return Ok(match engine.list_feeds() {
+                Ok(feeds) => ok(&req.id, serde_json::json!({"feeds": feeds})),
+                Err(e) => err(&req.id, -32000, e.to_string()),
+            });
+        }
+        _ => {}
+    }
+    let method = req.method.clone();
+    let params = req.params.clone();
+    let eng = Arc::clone(engine);
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let now = params
+            .get("now_millis")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(now_millis);
+        match method.as_str() {
+            "library.feeds.add" => {
+                let name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or("need name")?;
+                let url = params
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .ok_or("need url")?;
+                let collection = params.get("collection_id").and_then(Value::as_str);
+                eng.add_feed(name, url, collection, now)
+                    .map(|feed| serde_json::json!({"feed": feed}))
+                    .map_err(|e| e.to_string())
+            }
+            _ => {
+                let id = params.get("id").and_then(Value::as_str).ok_or("need id")?;
+                eng.delete_feed(id)
+                    .map(|deleted| serde_json::json!({"deleted": deleted}))
+                    .map_err(|e| e.to_string())
+            }
+        }
+    })
+    .await;
+    Ok(match res {
+        Ok(Ok(v)) => ok(&req.id, v),
+        Ok(Err(e)) => err(&req.id, -32000, e),
         Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
     })
 }

@@ -33,10 +33,10 @@ use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
 
 use scholara_models::{
-    AddIdentifierOutcome, Annotation, Attachment, Collection, Creator, DuplicateGroup, FullTextHit,
-    ImportReport, Item, ItemFilter, ItemMetadataPatch, ItemSort, ItemSummary, ItemType, Note,
-    PdfStatus, SavedSearch, SavedSearchSummary, SearchCondition, SearchField, SearchMatchMode,
-    SearchOperator, SidebarCounts, TagOutcome,
+    AddIdentifierOutcome, Annotation, Attachment, Collection, Creator, DuplicateGroup, Feed,
+    FullTextHit, ImportReport, Item, ItemFilter, ItemMetadataPatch, ItemSort, ItemSummary,
+    ItemType, Note, PdfStatus, SavedSearch, SavedSearchSummary, SearchCondition, SearchField,
+    SearchMatchMode, SearchOperator, SidebarCounts, TagOutcome,
 };
 
 use crate::library::LibraryStore;
@@ -133,6 +133,8 @@ enum Modal {
     Tag,
     /// Edit the selected paper's metadata.
     EditItem,
+    /// Add an RSS/Atom feed.
+    Feed,
 }
 
 /// What a row of the command palette does.
@@ -203,6 +205,7 @@ pub struct ScholaraApp {
     counts: SidebarCounts,
     collections: Vec<Collection>,
     saved_searches: Vec<SavedSearchSummary>,
+    feeds: Vec<Feed>,
     /// Passage hits for the current global search query.
     full_text_hits: Vec<FullTextHit>,
     items: Vec<ItemSummary>,
@@ -394,6 +397,10 @@ pub struct ScholaraApp {
     import_error: Option<String>,
     /// The in-flight import.
     import_task: Option<Task<()>>,
+    feed_name: Entity<InputState>,
+    feed_url: Entity<InputState>,
+    feed_error: Option<String>,
+    feed_task: Option<Task<()>>,
     /// The periodic update-check loop. Dropping the task cancels the loop.
     update_task: Option<Task<()>>,
     /// Where the stable-release update check currently stands (the
@@ -497,6 +504,9 @@ impl ScholaraApp {
         // The command palette keeps its own query, highlight and scroll
         // state; the shell only tells it what the rows are.
         let command_state = cx.new(|cx| CommandState::new(window, cx));
+        let feed_name = cx.new(|cx| InputState::new(window, cx).placeholder("Feed name"));
+        let feed_url =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://example.org/feed.xml"));
 
         // The palette shortcut is bound ONCE, here. `bind_keys` adds a
         // binding to the app-wide keymap and asks the windows to refresh, so
@@ -524,6 +534,7 @@ impl ScholaraApp {
             counts: SidebarCounts::default(),
             collections: Vec::new(),
             saved_searches: Vec::new(),
+            feeds: Vec::new(),
             full_text_hits: Vec::new(),
             items: Vec::new(),
             next_cursor: None,
@@ -632,6 +643,10 @@ impl ScholaraApp {
             import_report: None,
             import_error: None,
             import_task: None,
+            feed_name,
+            feed_url,
+            feed_error: None,
+            feed_task: None,
             update_task: None,
             update_state: crate::updater::UpdateState::Idle,
             update_prefs: settings::load().updates,
@@ -1375,6 +1390,7 @@ impl ScholaraApp {
                     let counts = store.counts();
                     let collections = store.collections();
                     let saved = store.saved_searches();
+                    let feeds = store.feeds().unwrap_or_default();
                     let hits = match filter.query.as_deref() {
                         Some(q) if !q.trim().is_empty() => {
                             store.search_full_text(q, 20).unwrap_or_default()
@@ -1389,17 +1405,18 @@ impl ScholaraApp {
                     // the sidebar count and the trash view, so neither
                     // needs a second round trip to be honest.
                     let trash = store.trash_page(None, PAGE_SIZE);
-                    (counts, collections, saved, hits, page, trash)
+                    (counts, collections, saved, feeds, hits, page, trash)
                 })
                 .await;
 
             let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
-                let (counts, collections, saved, hits, page, trash) = result;
-                match (counts, collections, saved, hits, page, trash) {
-                    (Ok(counts), Ok(collections), Ok(saved), hits, Ok(page), Ok(trash)) => {
+                let (counts, collections, saved, feeds, hits, page, trash) = result;
+                match (counts, collections, saved, feeds, hits, page, trash) {
+                    (Ok(counts), Ok(collections), Ok(saved), feeds, hits, Ok(page), Ok(trash)) => {
                         this.counts = counts;
                         this.collections = collections;
                         this.saved_searches = saved;
+                        this.feeds = feeds;
                         this.full_text_hits = hits;
                         this.items = page.items;
                         this.next_cursor = page.next_cursor;
@@ -1407,11 +1424,11 @@ impl ScholaraApp {
                         this.trash_next_cursor = trash.next_cursor;
                         this.error = None;
                     }
-                    (Err(e), _, _, _, _, _)
-                    | (_, Err(e), _, _, _, _)
-                    | (_, _, Err(e), _, _, _)
-                    | (_, _, _, _, Err(e), _)
-                    | (_, _, _, _, _, Err(e)) => {
+                    (Err(e), _, _, _, _, _, _)
+                    | (_, Err(e), _, _, _, _, _)
+                    | (_, _, Err(e), _, _, _, _)
+                    | (_, _, _, _, _, Err(e), _)
+                    | (_, _, _, _, _, _, Err(e)) => {
                         this.error = Some(e.to_string());
                     }
                 }
@@ -2143,6 +2160,7 @@ impl Render for ScholaraApp {
             Some(Modal::SavedSearch) => self.saved_search_modal(entity.clone(), cx),
             Some(Modal::Tag) => self.tag_modal(entity.clone(), cx),
             Some(Modal::EditItem) => self.edit_item_modal(entity.clone(), cx),
+            Some(Modal::Feed) => self.feed_modal(entity.clone(), cx),
             None => div()
                 .flex_1()
                 .flex()
@@ -4039,6 +4057,104 @@ impl ScholaraApp {
             )
     }
 
+    fn open_new_feed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.feed_error = None;
+        self.feed_name
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.feed_url
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.modal = Some(Modal::Feed);
+        cx.notify();
+    }
+    fn submit_feed(&mut self, cx: &mut Context<Self>) {
+        let name = self
+            .feed_name
+            .read_with(cx, |state, _| state.value().to_string());
+        let url = self
+            .feed_url
+            .read_with(cx, |state, _| state.value().to_string());
+        if name.trim().is_empty() || url.trim().is_empty() {
+            self.feed_error = Some("Give the feed a name and its RSS/Atom URL.".into());
+            cx.notify();
+            return;
+        }
+        let socket = socket_path();
+        let task = cx.spawn(async move |this, cx| {
+            let result = add_feed(&socket, name.trim(), url.trim()).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                Ok(feed) => {
+                    this.modal = None;
+                    this.status_message =
+                        format!("Feed added: {}. Refresh it from the sidebar.", feed.name);
+                    this.reload(cx);
+                }
+                Err(e) => {
+                    this.feed_error = Some(e);
+                    cx.notify();
+                }
+            });
+        });
+        self.feed_task = Some(task);
+    }
+    fn refresh_feed(&mut self, id: String, name: String, cx: &mut Context<Self>) {
+        self.status_message = format!("Refreshing {name}…");
+        cx.notify();
+        let socket = socket_path();
+        let task = cx.spawn(async move |this, cx| {
+            let result = refresh_feed(&socket, &id).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                Ok(report) => {
+                    this.status_message = format!(
+                        "{name}: {} fetched, {} added, {} duplicates, {} already seen.",
+                        report.fetched, report.added, report.duplicates, report.skipped
+                    );
+                    this.reload(cx);
+                }
+                Err(e) => {
+                    this.status_message = format!("Feed refresh failed: {e}");
+                    cx.notify();
+                }
+            });
+        });
+        self.feed_task = Some(task);
+    }
+    fn delete_feed(&mut self, id: String, name: String, cx: &mut Context<Self>) {
+        let socket = socket_path();
+        let task = cx.spawn(async move |this, cx| {
+            let result = delete_feed(&socket, &id).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                Ok(()) => {
+                    this.status_message = format!("Feed removed: {name}");
+                    this.reload(cx);
+                }
+                Err(e) => {
+                    this.status_message = format!("Could not remove feed: {e}");
+                    cx.notify();
+                }
+            });
+        });
+        self.feed_task = Some(task);
+    }
+    fn feed_modal(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> Div {
+        div().flex_1().flex().flex_col().items_center().justify_center().bg(palette::app_bg()).p(px(24.)).child(
+            div().id("modal-feed").w_full().max_w(px(520.)).p(px(20.)).rounded_lg()
+                .bg(palette::panel_bg()).border_1().border_color(palette::border())
+                .flex().flex_col().gap(px(10.))
+                .child(div().text_size(px(16.)).font_weight(FontWeight::BOLD).child("Add RSS / Atom feed"))
+                .child(div().text_size(px(11.)).text_color(palette::text_muted()).child("New entries become unread papers in a collection named after the feed. Refresh is manual; feed settings stay on this device."))
+                .child(Input::new(&self.feed_name).h(px(34.)))
+                .child(Input::new(&self.feed_url).h(px(34.)))
+                .when(self.feed_error.is_some(), |this| this.child(
+                    div().w_full().p(px(8.)).rounded_md().bg(palette::code_bg()).border_1().border_color(palette::border())
+                        .text_size(px(11.)).text_color(palette::text_muted()).child(self.feed_error.clone().unwrap_or_default())
+                ))
+                .child(div().flex().flex_row().gap(px(8.)).justify_end()
+                    .child(self.action_button("btn-cancel-feed", "Cancel", entity.clone(), |this, cx| { this.modal = None; cx.notify(); }))
+                    .child(self.action_button("btn-confirm-feed", "Add feed", entity.clone(), |this, cx| this.submit_feed(cx)))
+                ),
+        )
+    }
+
     fn collection_modal(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> Div {
         let mode = self
             .collection_mode
@@ -5698,6 +5814,108 @@ impl ScholaraApp {
                             }
                         });
                     })
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .mt(px(14.))
+                    .mb(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(palette::text_faint())
+                            .font_weight(FontWeight::BOLD)
+                            .child("FEEDS"),
+                    )
+                    .child({
+                        let add_entity = entity.clone();
+                        div()
+                            .id("btn-new-feed")
+                            .w(px(18.))
+                            .h(px(18.))
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.))
+                            .text_color(palette::text_faint())
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(palette::accent()))
+                            .child("+")
+                            .on_click(move |_, window, cx| {
+                                add_entity.update(cx, |this, cx| this.open_new_feed(window, cx));
+                            })
+                    }),
+            )
+            .children(self.feeds.iter().map(|feed| {
+                let refresh_entity = entity.clone();
+                let delete_entity = entity.clone();
+                let open_entity = entity.clone();
+                let feed_id = feed.id.clone();
+                let refresh_id = feed.id.clone();
+                let delete_id = feed.id.clone();
+                let collection_id = feed.collection_id.clone();
+                let name = feed.name.clone();
+                let refresh_name = feed.name.clone();
+                let delete_name = feed.name.clone();
+                div()
+                    .id(format!("feed-{feed_id}"))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded_md()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .overflow_hidden()
+                    .hover(|style| style.bg(palette::card_bg()))
+                    .child(
+                        div()
+                            .id(format!("feed-open-{feed_id}"))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(palette::text_muted())
+                            .truncate()
+                            .child(name)
+                            .on_click(move |_, _window, cx| {
+                                open_entity.update(cx, |this, cx| {
+                                    this.set_collection(Some(collection_id.clone()), cx)
+                                });
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(format!("feed-refresh-{refresh_id}"))
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .text_color(palette::text_faint())
+                            .child("↻")
+                            .on_click(move |_, _window, cx| {
+                                cx.stop_propagation();
+                                refresh_entity.update(cx, |this, cx| {
+                                    this.refresh_feed(refresh_id.clone(), refresh_name.clone(), cx)
+                                });
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(format!("feed-delete-{delete_id}"))
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .text_color(palette::text_faint())
+                            .child("✕")
+                            .on_click(move |_, _window, cx| {
+                                cx.stop_propagation();
+                                delete_entity.update(cx, |this, cx| {
+                                    this.delete_feed(delete_id.clone(), delete_name.clone(), cx)
+                                });
+                            }),
+                    )
             }))
             .child(
                 div()
@@ -7396,6 +7614,37 @@ async fn change_related(socket: &Path, id: &str, other_id: &str, link: bool) -> 
         socket,
         method,
         serde_json::json!({"id": id, "other_id": other_id, "now_millis": now_millis()}),
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn add_feed(socket: &Path, name: &str, url: &str) -> Result<Feed, String> {
+    let value = daemon_request(
+        socket,
+        "library.feeds.add",
+        serde_json::json!({"name": name, "url": url, "now_millis": now_millis()}),
+    )
+    .await?;
+    serde_json::from_value(value["feed"].clone()).map_err(|e| e.to_string())
+}
+async fn refresh_feed(
+    socket: &Path,
+    id: &str,
+) -> Result<scholara_models::FeedRefreshReport, String> {
+    let value = daemon_request(
+        socket,
+        "library.feeds.refresh",
+        serde_json::json!({"id": id}),
+    )
+    .await?;
+    serde_json::from_value(value["report"].clone()).map_err(|e| e.to_string())
+}
+async fn delete_feed(socket: &Path, id: &str) -> Result<(), String> {
+    daemon_request(
+        socket,
+        "library.feeds.delete",
+        serde_json::json!({"id": id}),
     )
     .await
     .map(|_| ())

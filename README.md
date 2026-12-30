@@ -38,11 +38,12 @@
 - **Reading:** priority reading queue (unread/reading/read + priority 0-3), built-in PDFium reader with zoom, page jump, highlights and remembered last-read page
 - **Citing:** BibLaTeX, BibTeX, RIS, CSL-JSON and CSV export with stable keys, carrying journal/volume/issue/pages/publisher/ISBN/ISSN/edition
 - **Migration:** Zotero import (items, creators, tags, PDFs); BibTeX and RIS import from the CLI
+- **Feeds:** RSS/Atom subscriptions refreshed manually into a collection as unread papers
 - **Capture:** add by identifier — paste a DOI, arXiv ID, ISBN or PMID in the desktop `+ Add` dialog or `scholara add --identifier <id>` and the metadata (plus the legal open-access PDF, when one exists) is fetched automatically; browser extension save enriched from CrossRef/arXiv, with an offline fallback that still saves the page
 - **Group sync:** shared file, folder, Git repository or WebDAV
 - **Automation:** CLI, single-writer daemon, MCP server (9 tools) and a browser extension
 
-What is missing compared with Zotero — citation styles, RSS,
+What is missing compared with Zotero — citation styles,
 more — is
 mapped honestly in
 [`docs/FEATURE_GAP.md`](docs/FEATURE_GAP.md), including good first areas
@@ -410,7 +411,7 @@ This is an **alpha**, not production software:
   transports are still to come.
 - MCP transport is stdio only; there is no Streamable HTTP transport yet.
   The server runs on `rmcp` 2.1 (MCP protocol `2025-11-25`).
-- No RSS feeds or plugin support yet — the
+- No plugin support yet — the
   parts of Zotero that are not a local-first library. The full gap list,
   with impact and effort for contributors, is in
   [`docs/FEATURE_GAP.md`](docs/FEATURE_GAP.md).

@@ -271,6 +271,11 @@ enum Cmd {
         #[arg(long)]
         unlink: Option<String>,
     },
+    /// RSS/Atom feeds: list, add, delete, refresh into a collection.
+    Feed {
+        #[command(subcommand)]
+        action: FeedAction,
+    },
     /// The reading queue: unread/reading papers, priority first.
     Queue {
         #[arg(long, default_value_t = 20)]
@@ -660,6 +665,43 @@ impl Writer {
         }
     }
 
+    async fn feed_add(
+        &mut self,
+        name: &str,
+        url: &str,
+        collection: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        match self {
+            Writer::Daemon(c) => c.request("library.feeds.add", serde_json::json!({"name": name, "url": url, "collection_id": collection, "now_millis": now_ms()})).await.map_err(|e| e.to_string()),
+            Writer::Local(e) => e.add_feed(name, url, collection, now_ms()).map(|feed| serde_json::json!({"feed": feed})).map_err(|e| e.to_string()),
+        }
+    }
+    async fn feed_delete(&mut self, id: &str) -> Result<serde_json::Value, String> {
+        match self {
+            Writer::Daemon(c) => c
+                .request("library.feeds.delete", serde_json::json!({"id": id}))
+                .await
+                .map_err(|e| e.to_string()),
+            Writer::Local(e) => e
+                .delete_feed(id)
+                .map(|deleted| serde_json::json!({"deleted": deleted}))
+                .map_err(|e| e.to_string()),
+        }
+    }
+    async fn feed_refresh(&mut self, id: &str) -> Result<serde_json::Value, String> {
+        match self {
+            Writer::Daemon(c) => c
+                .request("library.feeds.refresh", serde_json::json!({"id": id}))
+                .await
+                .map_err(|e| e.to_string()),
+            Writer::Local(e) => e
+                .refresh_feed(id)
+                .await
+                .map(|report| serde_json::json!({"report": report}))
+                .map_err(|e| e.to_string()),
+        }
+    }
+
     async fn update_item_metadata(
         &mut self,
         id: &str,
@@ -793,6 +835,29 @@ impl Writer {
                 .map_err(|e| e.to_string()),
         }
     }
+}
+
+/// What `scholara feed` can do.
+#[derive(Subcommand)]
+enum FeedAction {
+    /// List subscriptions. Read-only.
+    List,
+    /// Subscribe; entries file into a collection named after the feed
+    /// unless --collection gives a collection id.
+    Add {
+        name: String,
+        url: String,
+        #[arg(long)]
+        collection: Option<String>,
+    },
+    /// Delete a subscription (saved papers stay).
+    Delete { id: String },
+    /// Refresh one feed, or all with --all.
+    Refresh {
+        id: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 /// What `scholara tag` can do.
@@ -1635,6 +1700,74 @@ async fn main() {
                 }
             }
         }
+        Cmd::Feed { action } => match action {
+            FeedAction::List => {
+                let engine = open_ro_or_exit(&ctx);
+                match engine.list_feeds() {
+                    Ok(feeds) => println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({"feeds": feeds})).unwrap()
+                    ),
+                    Err(e) => {
+                        eprintln!("feed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            FeedAction::Add {
+                name,
+                url,
+                collection,
+            } => {
+                let mut writer = open_writer(&ctx).await;
+                match writer.feed_add(&name, &url, collection.as_deref()).await {
+                    Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
+                    Err(e) => {
+                        eprintln!("feed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            FeedAction::Delete { id } => {
+                let mut writer = open_writer(&ctx).await;
+                match writer.feed_delete(&id).await {
+                    Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
+                    Err(e) => {
+                        eprintln!("feed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            FeedAction::Refresh { id, all } => {
+                let ids = if all {
+                    let engine = open_ro_or_exit(&ctx);
+                    match engine.list_feeds() {
+                        Ok(feeds) => feeds.into_iter().map(|f| f.id).collect::<Vec<_>>(),
+                        Err(e) => {
+                            eprintln!("feed: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                } else if let Some(id) = id {
+                    vec![id]
+                } else {
+                    eprintln!("feed refresh: give a feed id or --all");
+                    std::process::exit(2);
+                };
+                let mut writer = open_writer(&ctx).await;
+                let mut reports = Vec::new();
+                for id in ids {
+                    match writer.feed_refresh(&id).await {
+                        Ok(v) => reports.push(v),
+                        Err(e) => reports.push(serde_json::json!({"feed_id": id, "error": e})),
+                    }
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({"reports": reports})).unwrap()
+                );
+            }
+        },
         Cmd::Queue { limit } => {
             let engine = open_ro_or_exit(&ctx);
             let filter = ItemFilter {
