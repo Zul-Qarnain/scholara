@@ -300,6 +300,7 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         | "library.saved_searches.upsert"
         | "library.saved_searches.delete"
         | "library.saved_searches.items" => saved_search_frame(req, engine).await,
+        "library.search.full_text" | "library.index.run" => full_text_frame(req, engine).await,
         "library.sync.run" => sync_run_frame(req, engine).await,
         _ => Ok(err(
             &req.id,
@@ -728,6 +729,41 @@ async fn saved_search_frame(
                     .unwrap_or_default();
                 eng.saved_search_items(id, cursor, limit, sort)
                     .map(|page| serde_json::to_value(page).unwrap_or(Value::Null))
+                    .map_err(|e| e.to_string())
+            }
+        }
+    })
+    .await;
+    Ok(match res {
+        Ok(Ok(v)) => ok(&req.id, v),
+        Ok(Err(e)) => err(&req.id, -32000, e),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for full-text passage search and index backfill.
+async fn full_text_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
+    let eng = Arc::clone(engine);
+    let method = req.method.clone();
+    let params = req.params.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        match method.as_str() {
+            "library.index.run" => {
+                let force = params
+                    .get("force")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                eng.index_backfill(force)
+                    .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                    .map_err(|e| e.to_string())
+            }
+            _ => {
+                let Some(query) = params.get("query").and_then(Value::as_str) else {
+                    return Err("need query".into());
+                };
+                let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                eng.search_full_text(query, limit)
+                    .map(|hits| serde_json::json!({"hits": hits}))
                     .map_err(|e| e.to_string())
             }
         }

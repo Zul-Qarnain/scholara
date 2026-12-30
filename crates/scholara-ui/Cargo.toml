@@ -43,6 +43,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+scholara-ai = { path = "../scholara-ai" }
 scholara-models = { path = "../scholara-models" }
 scholara-bib = { path = "../scholara-bib" }
 scholara-db = { path = "../scholara-db" }

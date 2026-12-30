@@ -590,6 +590,20 @@ pub mod pdfium_backend {
     fn pdfium() -> Result<&'static Pdfium, PdfError> {
         PDFIUM
             .get_or_init(|| {
+                // SCHOLARA_PDFIUM_LIB may name the directory holding the
+                // shared library (the AppImage / smoke-test convention)
+                // or the library file itself; fall back to the system.
+                if let Ok(raw) = std::env::var("SCHOLARA_PDFIUM_LIB") {
+                    let path = std::path::PathBuf::from(&raw);
+                    let candidate = if path.is_dir() {
+                        Pdfium::pdfium_platform_library_name_at_path(&path)
+                    } else {
+                        path
+                    };
+                    if let Ok(bindings) = Pdfium::bind_to_library(&candidate) {
+                        return Ok(Pdfium::new(bindings));
+                    }
+                }
                 Pdfium::bind_to_system_library()
                     .map(Pdfium::new)
                     .map_err(|e| e.to_string())

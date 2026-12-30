@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use scholara_db::{DbError, LibraryDb};
 use scholara_models::{
-    Annotation, Attachment, Collection, DuplicateGroup, Item, ItemFilter, ItemSort, ItemSummary,
-    Note, Page, SavedSearchSummary, SidebarCounts,
+    Annotation, Attachment, Collection, DuplicateGroup, FullTextHit, Item, ItemFilter, ItemSort,
+    ItemSummary, Note, Page, SavedSearchSummary, SidebarCounts,
 };
 
 /// A read-only handle on the library database.
@@ -92,6 +92,22 @@ impl LibraryStore {
                 .get_saved_search(id)?
                 .ok_or_else(|| DbError::NotFound(format!("saved search {id}")))?;
             db.list_saved_search_items(&search, cursor, limit, sort)
+        })
+    }
+
+    /// Full-text passage hits inside indexed PDFs (hybrid BM25 +
+    /// hashed-embedding ranking, BM25 alone without the vector table).
+    pub fn search_full_text(&self, query: &str, limit: usize) -> Result<Vec<FullTextHit>, DbError> {
+        self.with(|db| {
+            let ranked = scholara_ai::hybrid_search(db, query, &scholara_ai::embed(query), limit)
+                .or_else(|_| {
+                db.fts_chunks(query, limit).map(|rows| {
+                    rows.into_iter()
+                        .map(|(id, r)| (id, f64::from(r)))
+                        .collect::<Vec<_>>()
+                })
+            })?;
+            db.chunk_hits(&ranked, query)
         })
     }
 

@@ -16,7 +16,8 @@
 use crate::{Client, IpcError};
 use scholara_core::{AppEngine, CoreError};
 use scholara_models::{
-    Annotation, DomainEvent, Item, ItemChunk, ItemFilter, ItemSummary, OpLogEntry, Page,
+    Annotation, DomainEvent, FullTextHit, Item, ItemChunk, ItemFilter, ItemSummary, OpLogEntry,
+    Page,
 };
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -85,6 +86,12 @@ pub trait LibraryBackend: Send + Sync + 'static {
     /// The stored text chunks of one item, oldest first.
     fn item_chunks<'a>(&'a self, id: String)
     -> BoxFuture<'a, Result<Vec<ItemChunk>, BackendError>>;
+    /// Full-text passage search inside indexed PDFs.
+    fn search_full_text<'a>(
+        &'a self,
+        query: String,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<FullTextHit>, BackendError>>;
     /// Save a highlight/annotation on an item.
     fn upsert_annotation<'a>(
         &'a self,
@@ -214,6 +221,20 @@ impl LibraryBackend for LocalBackend {
                 .await
                 .map_err(CoreError::Task)??;
             Ok(chunks)
+        })
+    }
+
+    fn search_full_text<'a>(
+        &'a self,
+        query: String,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<FullTextHit>, BackendError>> {
+        let engine = self.engine.clone();
+        Box::pin(async move {
+            let hits = tokio::task::spawn_blocking(move || engine.search_full_text(&query, limit))
+                .await
+                .map_err(CoreError::Task)??;
+            Ok(hits)
         })
     }
 
@@ -386,6 +407,22 @@ impl LibraryBackend for IpcBackend {
                 .call("library.item_chunks", serde_json::json!({ "id": id }))
                 .await?;
             Ok(serde_json::from_value(v["chunks"].clone())?)
+        })
+    }
+
+    fn search_full_text<'a>(
+        &'a self,
+        query: String,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<FullTextHit>, BackendError>> {
+        Box::pin(async move {
+            let v = self
+                .call(
+                    "library.search.full_text",
+                    serde_json::json!({ "query": query, "limit": limit }),
+                )
+                .await?;
+            Ok(serde_json::from_value(v["hits"].clone())?)
         })
     }
 

@@ -701,6 +701,38 @@ pub struct ItemChunk {
     pub text: String,
     /// Bounding boxes as JSON (`[]` when the chunker had none).
     pub bbox: String,
+    /// 0-based PDF page the chunk came from, when indexed from a PDF.
+    #[serde(default)]
+    pub page: Option<i32>,
+    /// Attachment the chunk was indexed from, when known.
+    #[serde(default)]
+    pub attachment_id: Option<String>,
+}
+
+/// One full-text hit inside a paper's PDF: the passage, its page, and
+/// the bounding box that grounds it on that page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FullTextHit {
+    pub item_id: String,
+    pub title: String,
+    pub chunk_id: i64,
+    /// 0-based PDF page.
+    pub page: Option<i32>,
+    /// Bounding boxes as JSON (`[[x0,y0,x1,y1]]` in PDF points).
+    pub bbox: String,
+    /// The matching passage (a window of the chunk around the match).
+    pub snippet: String,
+    /// Fused hybrid score (BM25 + hashed-embedding cosine, RRF).
+    pub score: f64,
+}
+
+/// Outcome of one PDF indexing run (attach, download, or backfill).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexReport {
+    pub attachments_indexed: usize,
+    pub chunks_written: usize,
+    pub attachments_skipped: usize,
+    pub errors: Vec<String>,
 }
 
 /// Live counts for the left sidebar of the library tree.

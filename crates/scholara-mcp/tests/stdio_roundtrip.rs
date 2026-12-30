@@ -97,8 +97,9 @@ async fn stdio_initialize_list_call() {
 
     let list = p.request(2, "tools/list", serde_json::json!({})).await;
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
     assert!(tools.iter().any(|t| t["name"] == "search_library"));
+    assert!(tools.iter().any(|t| t["name"] == "search_full_text"));
 
     let empty = p
         .request(

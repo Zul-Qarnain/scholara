@@ -6405,12 +6405,15 @@ version = "0.1.0-alpha.4"
 dependencies = [
  "blake3",
  "reqwest",
+ "scholara-ai",
  "scholara-db",
  "scholara-ingest",
  "scholara-models",
+ "scholara-pdf",
  "scholara-sync",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "ulid",
 ]
 
@@ -6522,6 +6525,7 @@ dependencies = [
  "image",
  "mimalloc",
  "reqwest",
+ "scholara-ai",
  "scholara-bib",
  "scholara-db",
  "scholara-ipc",

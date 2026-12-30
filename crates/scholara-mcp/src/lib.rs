@@ -1,9 +1,10 @@
-//! Scholara MCP server: 8 tools over `AppEngine` (Spec 03).
+//! Scholara MCP server: 9 tools over `AppEngine` (Spec 03).
 //!
 //! Written against `rmcp` 2.1 (manual `ServerHandler`, no `tool_router`
-//! macros). All eight tools are live: `search_library`,
-//! `get_item`, `add_paper`, `get_citation_graph`, `get_paper_chunks`,
-//! `create_annotation`, `export_bibliography` and `compare_papers`.
+//! macros). All nine tools are live: `search_library`,
+//! `search_full_text`, `get_item`, `add_paper`, `get_citation_graph`,
+//! `get_paper_chunks`, `create_annotation`, `export_bibliography` and
+//! `compare_papers`.
 
 use rmcp::{
     ErrorData as McpError, ServerHandler, ServiceExt,
@@ -66,6 +67,21 @@ impl ScholaraMcp {
         Ok(text(
             json!({"items": items, "next_cursor": page.next_cursor}),
         ))
+    }
+
+    /// Search inside indexed PDFs; hits are grounded passages with
+    /// page numbers and bounding boxes.
+    async fn search_full_text(&self, args: SearchArgs) -> Result<CallToolResult, McpError> {
+        let query = args.query.clone().unwrap_or_default();
+        if query.trim().is_empty() {
+            return Err(McpError::invalid_params("query must not be empty", None));
+        }
+        let hits = self
+            .backend
+            .search_full_text(query, args.limit.unwrap_or(20).clamp(1, 50))
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Ok(text(json!({"hits": hits})))
     }
 
     async fn get_item(&self, args: GetArgs) -> Result<CallToolResult, McpError> {
@@ -144,8 +160,8 @@ impl ScholaraMcp {
 
     /// Compare two papers.
     ///
-    /// The comparison is metadata only — DOI, title, year, creators, tags —
-    /// because there is no embedding store yet. It answers the question an
+    /// The comparison is metadata only — DOI, title, year, creators, tags.
+    /// It answers the question an
     /// AI client actually asks: *"are these two records the same paper?"*
     /// and says how sure it is, instead of pretending to measure meaning.
     async fn compare_papers(&self, args: CompareArgs) -> Result<CallToolResult, McpError> {
@@ -435,6 +451,10 @@ impl ServerHandler for ScholaraMcp {
                     "search_library",
                     "Search the Scholara library by title keywords",
                 ),
+                tool_def::<SearchArgs>(
+                    "search_full_text",
+                    "Search inside indexed PDFs; returns grounded passages with page numbers and bounding boxes",
+                ),
                 tool_def::<GetArgs>("get_item", "Fetch one full Scholara item by id"),
                 tool_def::<AddArgs>("add_paper", "Add a paper stub to the Scholara library"),
                 tool_def::<GraphArgs>(
@@ -466,6 +486,7 @@ impl ServerHandler for ScholaraMcp {
     ) -> Result<CallToolResult, McpError> {
         match request.name.as_ref() {
             "search_library" => self.search_library(parse(request.arguments)?).await,
+            "search_full_text" => self.search_full_text(parse(request.arguments)?).await,
             "get_item" => self.get_item(parse(request.arguments)?).await,
             "add_paper" => self.add_paper(parse(request.arguments)?).await,
             "get_citation_graph" => self.get_citation_graph(parse(request.arguments)?).await,

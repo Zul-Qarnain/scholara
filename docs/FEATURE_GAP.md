@@ -87,16 +87,10 @@ released; see the [changelog](../CHANGELOG.md).
    a duplicates view, notes, a PDF reader with highlights, Zotero import,
    BibLaTeX/BibTeX/RIS/CSL-JSON/CSV export, BibTeX/RIS import, trash with
    restore, group sync over file/folder/Git/WebDAV, an MCP server
-   (8 tools), a browser extension with DOI/arXiv enrichment, a small
+   (9 tools), a browser extension with DOI/arXiv enrichment, a small
    local web shell, a command palette, and themes.
 2. **Several subsystems are built but not wired up** — the biggest single
    pattern in this audit:
-   - PDF full-text chunking, embedding, and hybrid search: the tables
-     (`chunks`, `chunks_fts`, `chunks_vec`), the chunker/embedder in
-     `scholara-ai`, and the database inserters and search queries all
-     exist and are unit-tested, but nothing in production ever indexes a
-     PDF, so there is no full-text search inside PDFs and the MCP
-     `get_paper_chunks` tool returns an empty list for real libraries.
    - Site translators: `scholara-ingest` has a lazy JavaScript runtime
      shell with smoke tests, but no translator format and no site
      extractors. The extension reads two citation meta tags; that is all.
@@ -137,7 +131,7 @@ released; see the [changelog](../CHANGELOG.md).
 | PDF reader (tabs, zoom, page jump, outline, find-in-PDF, reading position) | partial | PDFium reader in the centre pane with zoom steps, page navigation/jump, and a tile cache (`scholara-ui/src/pdf.rs`, `scholara-pdf`); no tabs, outline/TOC, in-PDF find UI, or remembered page | H | M |
 | EPUB / web-snapshot reader | missing | PDF only; attachments are assumed to be PDFs | L | L |
 | Annotations/highlights (colours, comments, underline/note/area/ink, tags, sidebar) | partial | Line-based highlights saved in one fixed colour with a list in the PDF pane; the annotation model has colour/note fields, but the UI sets an empty note and one colour, with no underline/area/ink, no edit/delete UI, and no sync | H | M |
-| Full-text search inside PDFs | partial (unwired) | `chunks_fts` and the chunk search queries exist, but no indexing pipeline ever fills them and library search never looks at chunks | H | M |
+| Full-text search inside PDFs | done | Attach/download/import indexes per-page chunks with bounding boxes in the background; `scholara index` backfills; desktop IN PDFs passage section, `search --full-text`, MCP `search_full_text` + real `get_paper_chunks`; hybrid BM25 + feature-hashed embeddings (not neural) | — | — |
 | Metadata lookup by DOI | done | Browser capture enrichment, plus desktop `+ Add` and `scholara add --identifier`/`--doi` resolving via CrossRef with OpenAlex fallback; duplicates refused; offline/404 adds nothing | — | — |
 | Metadata lookup by arXiv ID | done | Browser capture enrichment, plus desktop/CLI add-by-identifier resolving through the arXiv API, with the arXiv PDF attached | — | — |
 | Metadata lookup by ISBN / PMID | done | ISBN-10/13 checksum-validated and normalised to ISBN-13, resolved via Open Library with Google Books fallback; PMID via PubMed E-utilities. Desktop + CLI | — | — |
@@ -192,12 +186,13 @@ retrieval plumbing:
   shared words, not meaning, so a paraphrase with no shared words is
   not found;
 - cosine similarity, reciprocal-rank fusion, and a hybrid search
-  (BM25 full-text plus vector nearest neighbours) that currently has
-  no production caller;
+  (BM25 full-text plus vector nearest neighbours) over indexed PDF
+  chunks;
 - a bounded LRU bitmap cache used by the PDF renderer.
 
-Real consumers today are the CLI `--semantic` ranking (title+abstract,
-recomputed per query) and the PDF tile cache. Everything chunk- and
+Real consumers today are PDF indexing/passage search, the CLI
+`--semantic` ranking (title+abstract, recomputed per query), and the
+PDF tile cache. Everything chunk- and
 vector-related stays test-only until a PDF indexing pipeline is wired.
 
 ## Where contributors can help
@@ -226,10 +221,6 @@ including the star requirement for merging.
 
 ### Bigger, high-impact work
 
-- **PDF indexing + full-text search** (H, M): wire attach/import →
-  text extraction → chunk → embed → store, then add a search surface.
-  The parts exist; this is mostly the missing pipeline, and it also
-  makes the MCP `get_paper_chunks` tool return real data.
 - **Tag management in the UI** (H, M): add/remove/rename tags and
   filter by more than one tag.
 - **Inspector metadata editing** (M, S–M): edit title/authors/year and

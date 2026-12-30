@@ -192,6 +192,22 @@ enum Cmd {
         #[command(subcommand)]
         action: SavedSearchAction,
     },
+    /// Attach a PDF file to a paper (indexes it for full-text search).
+    Attach {
+        /// The paper id.
+        id: String,
+        /// The PDF file to attach.
+        file: PathBuf,
+    },
+    /// Index attached PDFs for full-text search (backfill).
+    ///
+    /// New attachments index automatically in the daemon; this catches
+    /// PDFs attached before indexing existed. `--force` re-indexes all.
+    Index {
+        /// Re-index every attachment, not only unindexed ones.
+        #[arg(long)]
+        force: bool,
+    },
     /// Search the library.
     ///
     /// Without `--semantic` this is the same text search the app does.
@@ -203,6 +219,10 @@ enum Cmd {
         /// Rank by embedding similarity instead of the text index.
         #[arg(long)]
         semantic: bool,
+        /// Search inside indexed PDFs; prints grounded passages with
+        /// page numbers instead of papers.
+        #[arg(long)]
+        full_text: bool,
         /// How many results to print.
         #[arg(long, default_value_t = 10)]
         limit: usize,
@@ -440,6 +460,37 @@ impl Writer {
             }
             Writer::Local(e) => e
                 .delete_saved_search(id, now_millis)
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn attach_pdf(
+        &mut self,
+        id: &str,
+        file: &std::path::Path,
+    ) -> Result<serde_json::Value, String> {
+        match self {
+            Writer::Daemon(c) => c
+                .request(
+                    "library.attachment.add",
+                    serde_json::json!({ "item_id": id, "path": file.to_string_lossy() }),
+                )
+                .await
+                .map_err(|e| e.to_string()),
+            Writer::Local(e) => tokio::task::block_in_place(|| e.attach_pdf(id, file))
+                .map(|a| serde_json::json!({ "attachment": a }))
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn index_backfill(&mut self, force: bool) -> Result<serde_json::Value, String> {
+        match self {
+            Writer::Daemon(c) => c
+                .request("library.index.run", serde_json::json!({ "force": force }))
+                .await
+                .map_err(|e| e.to_string()),
+            Writer::Local(e) => tokio::task::block_in_place(|| e.index_backfill(force))
+                .map(|r| serde_json::to_value(r).unwrap_or(serde_json::Value::Null))
                 .map_err(|e| e.to_string()),
         }
     }
@@ -1074,9 +1125,30 @@ async fn main() {
                 }
             }
         },
+        Cmd::Attach { id, file } => {
+            let mut writer = open_writer(&ctx).await;
+            match writer.attach_pdf(&id, &file).await {
+                Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
+                Err(e) => {
+                    eprintln!("attach: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Index { force } => {
+            let mut writer = open_writer(&ctx).await;
+            match writer.index_backfill(force).await {
+                Ok(report) => println!("{}", serde_json::to_string_pretty(&report).unwrap()),
+                Err(e) => {
+                    eprintln!("index: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Cmd::Search {
             query,
             semantic,
+            full_text,
             limit,
             scan,
         } => {
@@ -1092,6 +1164,20 @@ async fn main() {
                 );
                 std::process::exit(1);
             });
+
+            if full_text {
+                match engine.search_full_text(&query, limit.clamp(1, 100)) {
+                    Ok(hits) => println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({"hits": hits})).unwrap()
+                    ),
+                    Err(e) => {
+                        eprintln!("search: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
 
             if !semantic {
                 // The plain search is the app's own: the text index.

@@ -14,8 +14,9 @@ use scholara_db::{DbError, LibraryDb};
 use scholara_ingest::ZoteroImporter;
 use scholara_ingest::resolvers::{self, Identifier, MetadataEnricher, ResolverBases};
 use scholara_models::{
-    AddIdentifierOutcome, Annotation, Attachment, Collection, DomainEvent, Item, ItemFilter,
-    ItemSort, ItemSummary, Note, OpLogEntry, Page, PdfStatus, SavedSearch, SavedSearchSummary,
+    AddIdentifierOutcome, Annotation, Attachment, Collection, DomainEvent, FullTextHit,
+    IndexReport, Item, ItemFilter, ItemSort, ItemSummary, Note, OpLogEntry, Page, PdfStatus,
+    SavedSearch, SavedSearchSummary,
 };
 use scholara_sync::{SyncError, Transport};
 use std::path::{Path, PathBuf};
@@ -107,6 +108,57 @@ fn home_dir() -> Option<PathBuf> {
     }
 }
 
+/// Extract chunk rows from one PDF: per page, sentence-window chunks
+/// with the page number and a bounding box unioned from the page lines
+/// the chunk covers (coordinate-grounded passages). Page cap keeps a
+/// pathological file from eating the daemon.
+fn extract_pdf_chunks(path: &Path) -> Result<Vec<scholara_db::ChunkRow>, String> {
+    use scholara_pdf::PdfBackend;
+    let backend =
+        scholara_pdf::pdfium_backend::PdfiumBackend::open(path).map_err(|e| e.to_string())?;
+    let pages = backend.page_count().min(2000) as u32;
+    let mut out = Vec::new();
+    let mut idx: i64 = 0;
+    for page in 0..pages {
+        let page_text = match backend.extract_text(page) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let lines = page_text.lines();
+        for chunk in scholara_ai::chunk_text(&page_text.text, 220, 40) {
+            let text = chunk.text.trim().to_owned();
+            if text.is_empty() {
+                continue;
+            }
+            // Union the boxes of lines whose text the chunk covers.
+            let mut bbox: Option<[f32; 4]> = None;
+            for line in &lines {
+                let needle = line.text.trim();
+                if needle.len() >= 8 && text.contains(needle) {
+                    let b = line.bbox;
+                    bbox = Some(match bbox {
+                        None => [b.left, b.top, b.right, b.bottom],
+                        Some([l, t, r, bo]) => [
+                            l.min(b.left),
+                            t.min(b.top),
+                            r.max(b.right),
+                            bo.max(b.bottom),
+                        ],
+                    });
+                }
+            }
+            let bbox_json = match bbox {
+                Some([l, t, r, b]) => format!("[[{l:.1},{t:.1},{r:.1},{b:.1}]]"),
+                None => "[]".to_owned(),
+            };
+            let embedding = scholara_ai::embed(&text);
+            out.push((idx, text, bbox_json, Some(page as i32), Some(embedding)));
+            idx += 1;
+        }
+    }
+    Ok(out)
+}
+
 /// Map a sync failure onto the core error type.
 ///
 /// A malformed op file is an IO-class problem for the caller: the file lives
@@ -157,7 +209,7 @@ fn pdf_filename(item: &Item, id: &Identifier) -> String {
 /// The single writer. Share with `Arc<AppEngine>`; never construct two
 /// engines on the same `library.sqlite`.
 pub struct AppEngine {
-    db: Mutex<LibraryDb>,
+    db: Arc<Mutex<LibraryDb>>,
     events: broadcast::Sender<DomainEvent>,
     heavy: Arc<Semaphore>,
     /// Root of the content-addressed blob store (`<db dir>/blobs`).
@@ -180,7 +232,7 @@ impl AppEngine {
     ) -> Result<Self, CoreError> {
         let path = db_path.as_ref();
         Ok(Self {
-            db: Mutex::new(LibraryDb::open_rw(path)?),
+            db: Arc::new(Mutex::new(LibraryDb::open_rw(path)?)),
             events: broadcast::channel(64).0,
             heavy: Arc::new(Semaphore::new(2)),
             storage_root: storage_root_for(path),
@@ -197,7 +249,7 @@ impl AppEngine {
     pub fn open_ro(db_path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let path = db_path.as_ref();
         Ok(Self {
-            db: Mutex::new(LibraryDb::open_ro(path)?),
+            db: Arc::new(Mutex::new(LibraryDb::open_ro(path)?)),
             events: broadcast::channel(64).0,
             heavy: Arc::new(Semaphore::new(2)),
             storage_root: storage_root_for(path),
@@ -441,13 +493,35 @@ impl AppEngine {
             .heavy
             .blocking_acquire()
             .map_err(|_| CoreError::Io(std::io::Error::other("the heavy work pool is closed")))?;
-        let mut db = self.db.lock().expect("db mutex poisoned");
-        Ok(scholara_ingest::zotero::ZoteroSqliteImporter::import(
-            &expand_home(zotero_sqlite),
-            &expand_home(zotero_storage),
-            &mut db,
-            &self.storage_root,
-        )?)
+        let report = {
+            let mut db = self.db.lock().expect("db mutex poisoned");
+            scholara_ingest::zotero::ZoteroSqliteImporter::import(
+                &expand_home(zotero_sqlite),
+                &expand_home(zotero_storage),
+                &mut db,
+                &self.storage_root,
+            )?
+        };
+        // Imported PDFs index in the background like attached ones.
+        if let Ok(attachments) = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .list_all_attachments()
+        {
+            for attachment in attachments {
+                let count = self
+                    .db
+                    .lock()
+                    .expect("db mutex poisoned")
+                    .attachment_chunk_count(&attachment.id)
+                    .unwrap_or(0);
+                if count == 0 {
+                    self.queue_index(attachment);
+                }
+            }
+        }
+        Ok(report)
     }
 
     /// Keyset item listing (delegates to `LibraryDb`; never full-scans).
@@ -458,6 +532,118 @@ impl AppEngine {
             .lock()
             .expect("db mutex poisoned")
             .list_item_chunks(item_id)?)
+    }
+
+    /// Full-text search inside indexed PDFs: BM25 over chunk text fused
+    /// (RRF) with hashed-embedding cosine, returning grounded passages
+    /// with page numbers. Falls back to BM25 alone when the vector
+    /// table is unavailable.
+    pub fn search_full_text(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<FullTextHit>, CoreError> {
+        let limit = limit.clamp(1, 100);
+        let db = self.db.lock().expect("db mutex poisoned");
+        let ranked = scholara_ai::hybrid_search(&db, query, &scholara_ai::embed(query), limit)
+            .or_else(|_| {
+                db.fts_chunks(query, limit)
+                    .map(|rows| rows.into_iter().map(|(id, r)| (id, f64::from(r))).collect())
+            })?;
+        Ok(db.chunk_hits(&ranked, query)?)
+    }
+
+    /// Index one attachment now (blocking): extract per-page text with
+    /// PDFium, chunk it, embed each chunk, replace the attachment's
+    /// stored chunks atomically. Returns chunks written.
+    pub fn index_attachment(&self, attachment: &Attachment) -> Result<usize, CoreError> {
+        let Some(hash) = attachment.blob_hash.as_deref() else {
+            return Ok(0);
+        };
+        let path = LibraryDb::blob_path(&self.storage_root, hash);
+        let chunks =
+            extract_pdf_chunks(&path).map_err(|e| CoreError::Io(std::io::Error::other(e)))?;
+        let written = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .replace_attachment_chunks(&attachment.item_id, &attachment.id, &chunks)?;
+        let _ = self.events.send(DomainEvent {
+            kind: "item.indexed".into(),
+            entity_id: attachment.item_id.clone(),
+            hlc: String::new(),
+        });
+        Ok(written)
+    }
+
+    /// Queue one attachment for background indexing (daemon-side; the
+    /// caller — attach, download, import — never waits for PDFium).
+    fn queue_index(&self, attachment: Attachment) {
+        let db = self.db.clone();
+        let storage_root = self.storage_root.clone();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let Some(hash) = attachment.blob_hash.as_deref() else {
+                return;
+            };
+            let path = LibraryDb::blob_path(&storage_root, hash);
+            match extract_pdf_chunks(&path) {
+                Ok(chunks) => {
+                    let written = db
+                        .lock()
+                        .expect("db mutex poisoned")
+                        .replace_attachment_chunks(&attachment.item_id, &attachment.id, &chunks);
+                    match written {
+                        Ok(_) => {
+                            let _ = events.send(DomainEvent {
+                                kind: "item.indexed".into(),
+                                entity_id: attachment.item_id.clone(),
+                                hlc: String::new(),
+                            });
+                        }
+                        Err(e) => {
+                            tracing::warn!(attachment = %attachment.id, error = %e, "index write failed");
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(attachment = %attachment.id, error = %e, "PDF indexing skipped");
+                }
+            }
+        });
+    }
+
+    /// Backfill: index every attachment that has no chunks yet (or all
+    /// of them with `force`). Blocking; callers run it on a blocking
+    /// thread. Extraction failures are reported, never fatal.
+    pub fn index_backfill(&self, force: bool) -> Result<IndexReport, CoreError> {
+        let attachments = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .list_all_attachments()?;
+        let mut report = IndexReport::default();
+        for attachment in attachments {
+            if !force {
+                let count = self
+                    .db
+                    .lock()
+                    .expect("db mutex poisoned")
+                    .attachment_chunk_count(&attachment.id)?;
+                if count > 0 {
+                    report.attachments_skipped += 1;
+                    continue;
+                }
+            }
+            match self.index_attachment(&attachment) {
+                Ok(n) => {
+                    report.attachments_indexed += 1;
+                    report.chunks_written += n;
+                }
+                Err(e) => report.errors.push(format!("{}: {e}", attachment.filename)),
+            }
+        }
+        Ok(report)
     }
 
     /// Every annotation stored for one item, oldest first.
@@ -547,6 +733,9 @@ impl AppEngine {
             entity_id: attachment.id.clone(),
             hlc: String::new(),
         });
+        // Full-text indexing runs in the background: attaching (or an
+        // identifier download, which lands here) never waits for PDFium.
+        self.queue_index(attachment.clone());
         Ok(attachment)
     }
 
@@ -965,6 +1154,71 @@ mod tests {
         assert_eq!(notes[0].body, note.body);
 
         drop(ro);
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_text_search_returns_grounded_passages() {
+        let dir = tmp_dir();
+        let eng = AppEngine::open(dir.join("library.sqlite")).unwrap();
+        let item = Item::new(
+            ItemType::JournalArticle,
+            "Neural Widgets",
+            1_700_000_000_000,
+        )
+        .unwrap();
+        eng.upsert_item(&item).unwrap();
+        // Seed chunks the way the indexer writes them.
+        eng.db
+            .lock()
+            .unwrap()
+            .replace_attachment_chunks(
+                &item.id,
+                "att-1",
+                &[
+                    (
+                        0,
+                        "Widgets learn representations from examples.                          The widget encoder stacks attention layers."
+                            .into(),
+                        "[[10.0,20.0,300.0,60.0]]".into(),
+                        Some(0),
+                        Some(scholara_ai::embed("widgets attention encoder")),
+                    ),
+                    (
+                        1,
+                        "Cooking rice needs water and patience.".into(),
+                        "[]".into(),
+                        Some(4),
+                        Some(scholara_ai::embed("cooking rice water")),
+                    ),
+                ],
+            )
+            .unwrap();
+        let hits = eng.search_full_text("attention layers", 10).unwrap();
+        assert!(!hits.is_empty(), "expected a passage hit");
+        assert_eq!(hits[0].item_id, item.id);
+        assert_eq!(hits[0].page, Some(0));
+        assert!(hits[0].snippet.contains("attention"));
+        assert!(hits[0].bbox.contains("10.0"));
+        // Chunks carry page + attachment for MCP get_paper_chunks.
+        let chunks = eng.item_chunks(&item.id).unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[1].page, Some(4));
+        assert_eq!(chunks[1].attachment_id.as_deref(), Some("att-1"));
+        // Trashing hides passages; restoring brings them back.
+        eng.delete_item(&item.id, 1_700_000_000_100).unwrap();
+        assert!(
+            eng.search_full_text("attention layers", 10)
+                .unwrap()
+                .is_empty()
+        );
+        eng.restore_item(&item.id, 1_700_000_000_200).unwrap();
+        assert!(
+            !eng.search_full_text("attention layers", 10)
+                .unwrap()
+                .is_empty()
+        );
         drop(eng);
         let _ = std::fs::remove_dir_all(&dir);
     }

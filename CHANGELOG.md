@@ -12,6 +12,13 @@ All notable changes to Scholara are documented here, following
   the desktop sidebar, create/edit/delete in the app, and
   `scholara saved-search list|create|delete|items` on the CLI.
   Definitions sync through the group op log.
+- PDF full-text indexing and passage search: attaching, downloading or
+  importing a PDF indexes it in the background (per-page chunks with
+  bounding boxes, BM25 + hashed-embedding hybrid ranking);
+  `scholara index` backfills older attachments, `scholara attach`
+  attaches from the CLI, `scholara search --full-text` and the desktop
+  search box return grounded passages with page numbers, and MCP
+  `search_full_text` / `get_paper_chunks` serve the same chunks.
 
 ## [0.1.0-alpha.4] — 2026-12-30
 

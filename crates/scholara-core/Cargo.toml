@@ -5,7 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+scholara-ai = { path = "../scholara-ai" }
 scholara-db = { path = "../scholara-db" }
+scholara-pdf = { path = "../scholara-pdf" }
 scholara-ingest = { path = "../scholara-ingest" }
 scholara-models = { path = "../scholara-models" }
 scholara-sync = { path = "../scholara-sync" }
@@ -14,3 +16,4 @@ blake3 = { workspace = true }
 ulid = { workspace = true }
 reqwest = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }

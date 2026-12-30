@@ -10,7 +10,7 @@ use rusqlite::{
 };
 use scholara_models::{
     Annotation, Attachment, Collection, CollectionCount, Creator, DuplicateGroup, DuplicateMatch,
-    Item, ItemFilter, ItemSort, ItemSummary, Note, OpLogEntry, Page, SavedSearch,
+    FullTextHit, Item, ItemFilter, ItemSort, ItemSummary, Note, OpLogEntry, Page, SavedSearch,
     SavedSearchSummary, SearchCondition, SearchField, SearchMatchMode, SearchOperator,
     SidebarCounts, TagCount,
 };
@@ -66,6 +66,9 @@ struct HlcState {
 /// never hold the lock across an `.await`. `&mut self` on writers vs `&self`
 /// on readers is the compile-time single-writer signal (`open_ro` additionally
 /// enforces `query_only`, so a reader fails loudly instead of writing).
+/// One chunk row ready to store: `(idx, text, bbox_json, page, embedding)`.
+pub type ChunkRow = (i64, String, String, Option<i32>, Option<[i8; 384]>);
+
 pub struct LibraryDb {
     conn: Connection,
     node_id: String,
@@ -202,7 +205,9 @@ CREATE TABLE IF NOT EXISTS chunks (
     item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
     idx INTEGER NOT NULL,
     text TEXT NOT NULL,
-    bbox TEXT NOT NULL DEFAULT '[]'
+    bbox TEXT NOT NULL DEFAULT '[]',
+    page INTEGER,
+    attachment_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_item ON chunks(item_id, idx);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(text, content='chunks', content_rowid='rowid', tokenize='porter');
@@ -574,6 +579,39 @@ fn text_pattern(op: SearchOperator, value: &str) -> (String, bool) {
     }
 }
 
+/// A readable window of `text` around the first query term that occurs
+/// in it (case-insensitive), or the head of the text when none does
+/// (a vector-only hit). Whitespace is collapsed for display.
+fn snippet_around(text: &str, query: &str) -> String {
+    let lower = text.to_lowercase();
+    let mut at: Option<usize> = None;
+    for term in query.split_whitespace() {
+        let term = term
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase();
+        if term.len() < 2 {
+            continue;
+        }
+        if let Some(pos) = lower.find(&term) {
+            at = Some(pos);
+            break;
+        }
+    }
+    let center = at.unwrap_or(0);
+    let mut start = center.saturating_sub(90).min(text.len());
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut snippet: String = text[start..].chars().take(280).collect();
+    if start > 0 {
+        snippet = format!("…{snippet}");
+    }
+    if start + snippet.len() < text.len() {
+        snippet.push('…');
+    }
+    snippet.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Normalise a DOI so the same paper always produces the same key.
 ///
 /// `10.1000/xyz`, `https://doi.org/10.1000/xyz` and `DOI: 10.1000/XYZ` are
@@ -790,8 +828,17 @@ impl LibraryDb {
         ] {
             add_column(&conn, ddl)?;
         }
+        // v6 migration: chunks know their PDF page + attachment, so a
+        // full-text hit can point at the exact passage.
+        for ddl in [
+            "ALTER TABLE chunks ADD COLUMN page INTEGER",
+            "ALTER TABLE chunks ADD COLUMN attachment_id TEXT",
+        ] {
+            add_column(&conn, ddl)?;
+        }
         conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_items_doi ON items(doi);
+            "CREATE INDEX IF NOT EXISTS idx_chunks_attachment ON chunks(attachment_id);
+             CREATE INDEX IF NOT EXISTS idx_items_doi ON items(doi);
              CREATE INDEX IF NOT EXISTS idx_items_isbn ON items(isbn);
              CREATE INDEX IF NOT EXISTS idx_items_arxiv ON items(arxiv_id);
              CREATE INDEX IF NOT EXISTS idx_items_pmid ON items(pmid);",
@@ -2145,7 +2192,7 @@ impl LibraryDb {
         item_id: &str,
     ) -> Result<Vec<scholara_models::ItemChunk>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT chunk_id, idx, text, bbox FROM chunks \
+            "SELECT chunk_id, idx, text, bbox, page, attachment_id FROM chunks \
              WHERE item_id = ?1 ORDER BY idx, chunk_id",
         )?;
         let rows = stmt.query_map(params![item_id], |r| {
@@ -2154,11 +2201,126 @@ impl LibraryDb {
                 idx: r.get(1)?,
                 text: r.get(2)?,
                 bbox: r.get(3)?,
+                page: r.get(4)?,
+                attachment_id: r.get(5)?,
             })
         })?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Replace every chunk indexed from one attachment, atomically:
+    /// old chunk rows (and their vectors) go, new ones land, in one
+    /// transaction — a re-index can never leave a half-old index.
+    /// `chunks` is `(idx, text, bbox_json, page, embedding)`.
+    pub fn replace_attachment_chunks(
+        &mut self,
+        item_id: &str,
+        attachment_id: &str,
+        chunks: &[ChunkRow],
+    ) -> Result<usize, DbError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if self.vec_enabled {
+            tx.execute(
+                "DELETE FROM chunks_vec WHERE chunk_id IN
+                 (SELECT chunk_id FROM chunks WHERE attachment_id = ?1)",
+                params![attachment_id],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM chunks WHERE attachment_id = ?1",
+            params![attachment_id],
+        )?;
+        for (idx, text, bbox, page, embedding) in chunks {
+            tx.execute(
+                "INSERT INTO chunks (item_id, idx, text, bbox, page, attachment_id)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![item_id, idx, text, bbox, page, attachment_id],
+            )?;
+            if self.vec_enabled
+                && let Some(embedding) = embedding
+            {
+                let chunk_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO chunks_vec (chunk_id, embedding) VALUES (?1, vec_int8(?2))",
+                    params![chunk_id, int8_to_match(embedding)],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(chunks.len())
+    }
+
+    /// Every attachment with a blob, for indexing backfill.
+    pub fn list_all_attachments(&self) -> Result<Vec<Attachment>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id, a.item_id, a.blob_hash, a.filename FROM attachments a
+             JOIN items i ON i.id = a.item_id AND i.deleted = 0
+             WHERE a.blob_hash IS NOT NULL ORDER BY a.id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Attachment {
+                id: r.get(0)?,
+                item_id: r.get(1)?,
+                blob_hash: r.get(2)?,
+                filename: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// How many chunks are indexed from one attachment (0 = not indexed).
+    pub fn attachment_chunk_count(&self, attachment_id: &str) -> Result<i64, DbError> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM chunks WHERE attachment_id = ?1",
+            params![attachment_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Full-text hits for already-ranked `(chunk_id, score)` pairs, in
+    /// the ranked order, with a snippet windowed around the query terms.
+    pub fn chunk_hits(
+        &self,
+        ranked: &[(i64, f64)],
+        query: &str,
+    ) -> Result<Vec<FullTextHit>, DbError> {
+        let mut out = Vec::new();
+        for (chunk_id, score) in ranked {
+            let row = self
+                .conn
+                .query_row(
+                    "SELECT c.item_id, i.title, c.page, c.bbox, c.text
+                     FROM chunks c JOIN items i ON i.id = c.item_id AND i.deleted = 0
+                     WHERE c.chunk_id = ?1",
+                    params![chunk_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<i32>>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((item_id, title, page, bbox, text)) = row {
+                out.push(FullTextHit {
+                    item_id,
+                    title,
+                    chunk_id: *chunk_id,
+                    page,
+                    bbox,
+                    snippet: snippet_around(&text, query),
+                    score: *score,
+                });
+            }
         }
         Ok(out)
     }

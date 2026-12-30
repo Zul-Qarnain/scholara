@@ -33,9 +33,10 @@ use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
 
 use scholara_models::{
-    AddIdentifierOutcome, Annotation, Attachment, Collection, DuplicateGroup, ImportReport, Item,
-    ItemFilter, ItemSort, ItemSummary, ItemType, Note, PdfStatus, SavedSearch, SavedSearchSummary,
-    SearchCondition, SearchField, SearchMatchMode, SearchOperator, SidebarCounts,
+    AddIdentifierOutcome, Annotation, Attachment, Collection, DuplicateGroup, FullTextHit,
+    ImportReport, Item, ItemFilter, ItemSort, ItemSummary, ItemType, Note, PdfStatus, SavedSearch,
+    SavedSearchSummary, SearchCondition, SearchField, SearchMatchMode, SearchOperator,
+    SidebarCounts,
 };
 
 use crate::library::LibraryStore;
@@ -194,6 +195,8 @@ pub struct ScholaraApp {
     counts: SidebarCounts,
     collections: Vec<Collection>,
     saved_searches: Vec<SavedSearchSummary>,
+    /// Passage hits for the current global search query.
+    full_text_hits: Vec<FullTextHit>,
     items: Vec<ItemSummary>,
     /// Keyset cursor for the next page, `None` when the end was reached.
     next_cursor: Option<String>,
@@ -450,6 +453,7 @@ impl ScholaraApp {
             counts: SidebarCounts::default(),
             collections: Vec::new(),
             saved_searches: Vec::new(),
+            full_text_hits: Vec::new(),
             items: Vec::new(),
             next_cursor: None,
             filter: ItemFilter::default(),
@@ -1259,6 +1263,12 @@ impl ScholaraApp {
                     let counts = store.counts();
                     let collections = store.collections();
                     let saved = store.saved_searches();
+                    let hits = match filter.query.as_deref() {
+                        Some(q) if !q.trim().is_empty() => {
+                            store.search_full_text(q, 20).unwrap_or_default()
+                        }
+                        _ => Vec::new(),
+                    };
                     let page = match &saved_id {
                         Some(id) => store.saved_search_page(id, None, PAGE_SIZE, sort),
                         None => store.page(None, PAGE_SIZE, &filter),
@@ -1267,17 +1277,18 @@ impl ScholaraApp {
                     // the sidebar count and the trash view, so neither
                     // needs a second round trip to be honest.
                     let trash = store.trash_page(None, PAGE_SIZE);
-                    (counts, collections, saved, page, trash)
+                    (counts, collections, saved, hits, page, trash)
                 })
                 .await;
 
             let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
-                let (counts, collections, saved, page, trash) = result;
-                match (counts, collections, saved, page, trash) {
-                    (Ok(counts), Ok(collections), Ok(saved), Ok(page), Ok(trash)) => {
+                let (counts, collections, saved, hits, page, trash) = result;
+                match (counts, collections, saved, hits, page, trash) {
+                    (Ok(counts), Ok(collections), Ok(saved), hits, Ok(page), Ok(trash)) => {
                         this.counts = counts;
                         this.collections = collections;
                         this.saved_searches = saved;
+                        this.full_text_hits = hits;
                         this.items = page.items;
                         this.next_cursor = page.next_cursor;
                         this.trash_count_label =
@@ -1286,11 +1297,11 @@ impl ScholaraApp {
                         this.trash_next_cursor = trash.next_cursor;
                         this.error = None;
                     }
-                    (Err(e), _, _, _, _)
-                    | (_, Err(e), _, _, _)
-                    | (_, _, Err(e), _, _)
-                    | (_, _, _, Err(e), _)
-                    | (_, _, _, _, Err(e)) => {
+                    (Err(e), _, _, _, _, _)
+                    | (_, Err(e), _, _, _, _)
+                    | (_, _, Err(e), _, _, _)
+                    | (_, _, _, _, Err(e), _)
+                    | (_, _, _, _, _, Err(e)) => {
                         this.error = Some(e.to_string());
                     }
                 }
@@ -5040,11 +5051,65 @@ impl ScholaraApp {
             )
             .child(self.sort_control(entity.clone()));
 
+        // Passage hits inside PDFs, above the paper cards: the exact
+        // page and snippet that matched, not just the paper.
+        let hits_section = (!self.full_text_hits.is_empty()).then(|| {
+            let rows = self.full_text_hits.iter().map(|hit| {
+                let entity = entity.clone();
+                let item_id = hit.item_id.clone();
+                let page_label = hit
+                    .page
+                    .map(|p| format!("p. {}", p + 1))
+                    .unwrap_or_default();
+                div()
+                    .id(format!("full-text-hit-{}", hit.chunk_id))
+                    .w_full()
+                    .p(px(10.))
+                    .mb(px(6.))
+                    .rounded_lg()
+                    .bg(palette::card_bg())
+                    .border_1()
+                    .border_color(palette::border())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(palette::card_active_bg()))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(palette::accent())
+                            .child(format!("{} · {}", hit.title, page_label)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette::text_muted())
+                            .child(hit.snippet.clone()),
+                    )
+                    .on_click(move |_, _window, cx| {
+                        entity.update(cx, |this, cx| this.select(item_id.clone(), cx));
+                    })
+            });
+            div()
+                .w_full()
+                .max_w(px(720.))
+                .mb(px(12.))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette::text_faint())
+                        .mb(px(6.))
+                        .child("IN PDFs"),
+                )
+                .children(rows)
+        });
+
         let mut body = div()
             .id("library-scroll")
             .flex_1()
             .overflow_y_scroll()
             .p(px(16.))
+            .when_some(hits_section, |this, section| this.child(section))
             .child(div().w_full().max_w(px(720.)).children(cards).when(
                 self.next_cursor.is_some(),
                 |this| {
