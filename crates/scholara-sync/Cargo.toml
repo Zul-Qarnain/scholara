@@ -10,8 +10,11 @@ scholara-models = { path = "../scholara-models" }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
+blake3 = { workspace = true }
 
 [dev-dependencies]
+blake3 = { workspace = true }
 axum = { workspace = true }
 rusqlite = { workspace = true }
 tokio = { workspace = true }
+tokio-stream = { workspace = true }

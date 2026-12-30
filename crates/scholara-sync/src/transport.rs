@@ -21,12 +21,24 @@
 //!
 //! The op log is the payload in every case: one JSON [`OpLogEntry`] per
 //! line, exactly the format the file exchange already used.
+//!
+//! Attachment bytes travel BESIDE the op log (issue #33): the
+//! `attachments` ops carry the row (filename, blob hash, size, mime),
+//! and the transports that can carry files keep the blobs themselves
+//! in a content-addressed `blobs/<hash>.pdf` area next to `ops/`.
+//! Blobs are deduplicated by hash, verified against their hash on
+//! both send and receipt (a corrupt blob is rejected, never stored),
+//! and capped at [`MAX_SYNC_BLOB_BYTES`]. The single-file peer
+//! exchange carries ops only — embedding bytes in the JSONL would
+//! break older peers' import — so its attachments arrive as rows
+//! shown not-downloaded until a folder/Git/WebDAV sync fetches them.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use scholara_models::OpLogEntry;
+use scholara_db::LibraryDb;
+use scholara_models::{OpLogEntry, is_blob_hash};
 
 use crate::SyncError;
 
@@ -46,6 +58,206 @@ pub trait Transport: Send + Sync {
     ///
     /// An empty group is not an error: it is an empty list.
     fn pull(&self) -> Result<Vec<OpLogEntry>, SyncError>;
+
+    /// Whether this transport carries attachment blob bytes beside
+    /// the op log. The single-file exchange does not (see module
+    /// docs); folder, Git and WebDAV do.
+    fn supports_blobs(&self) -> bool {
+        false
+    }
+
+    /// Send local blobs (`(hash, path in the local store)`) to the
+    /// group. Deduplicated by hash; a blob the group already holds
+    /// is not sent again. The default carries nothing and reports
+    /// every blob missing.
+    fn push_blobs(&self, blobs: &[(String, PathBuf)]) -> Result<BlobSyncReport, SyncError> {
+        let unique: HashSet<&str> = blobs.iter().map(|(h, _)| h.as_str()).collect();
+        Ok(BlobSyncReport {
+            missing: unique.len(),
+            ..Default::default()
+        })
+    }
+
+    /// Fetch wanted blob hashes into the library blob store at
+    /// `dest_root`, verifying each against its hash before storing.
+    /// A hash the group does not hold is `missing`, not an error:
+    /// the attachment row stays, shown not-downloaded.
+    fn pull_blobs(
+        &self,
+        wanted: &[String],
+        _dest_root: &Path,
+    ) -> Result<BlobSyncReport, SyncError> {
+        let unique: HashSet<&str> = wanted.iter().map(String::as_str).collect();
+        Ok(BlobSyncReport {
+            missing: unique.len(),
+            ..Default::default()
+        })
+    }
+}
+
+/// Largest attachment blob a transport will carry (100 MiB). Bigger
+/// files still sync their attachment ROW; the bytes stay local and
+/// the sync report counts them `skipped_too_large`, so the limit is
+/// visible instead of silent. (Git groups should stay well under
+/// this: every blob version lives in repo history forever.)
+pub const MAX_SYNC_BLOB_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Outcome of one blob push or pull.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BlobSyncReport {
+    /// Blobs actually transferred this call.
+    pub transferred: usize,
+    /// Blobs the other side already had (dedupe hits).
+    pub already_present: usize,
+    /// Blobs wanted but not held by the group (pull), or not
+    /// carried by this transport at all.
+    pub missing: usize,
+    /// Blobs refused because their bytes do not hash to their name
+    /// (corrupt in transit or at rest). Never stored.
+    pub rejected: usize,
+    /// Blobs over [`MAX_SYNC_BLOB_BYTES`], left where they are.
+    pub skipped_too_large: usize,
+    /// Bytes transferred this call.
+    pub bytes: u64,
+    /// Hashes transferred this call (uploaded on push, downloaded
+    /// on pull), so callers can index exactly what arrived.
+    pub hashes: Vec<String>,
+}
+
+/// BLAKE3 hex digest of a file, streamed.
+fn hash_file(path: &Path) -> Result<String, SyncError> {
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(&mut f)?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Store verified bytes at `dest` atomically (temp file + rename in
+/// the same directory), so a crash never leaves a truncated blob
+/// under its hash name.
+fn store_blob_bytes(dest: &Path, bytes: &[u8]) -> Result<(), SyncError> {
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = dest.with_extension(format!("pdf.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, dest)?;
+    Ok(())
+}
+
+/// Read a blob file and verify it hashes to `hash`, honouring the
+/// size cap. `Ok(None)` = missing, too large, or corrupt; the
+/// caller counts which by checking existence/size first when it
+/// needs the distinction. This helper is for the receipt side,
+/// where all three mean "do not store".
+enum BlobRead {
+    Bytes(Vec<u8>),
+    Missing,
+    TooLarge,
+    Corrupt,
+}
+
+fn read_verified_blob(path: &Path, hash: &str) -> Result<BlobRead, SyncError> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BlobRead::Missing),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.len() > MAX_SYNC_BLOB_BYTES {
+        return Ok(BlobRead::TooLarge);
+    }
+    let bytes = std::fs::read(path)?;
+    if blake3::hash(&bytes).to_hex().as_str() != hash {
+        return Ok(BlobRead::Corrupt);
+    }
+    Ok(BlobRead::Bytes(bytes))
+}
+
+/// Shared pull core for file-shaped transports (folder, Git): read
+/// each wanted hash from `blobs_dir/<hash>.pdf`, verify, and store
+/// into the library blob store under `dest_root`.
+fn pull_blobs_from_dir(
+    blobs_dir: &Path,
+    wanted: &[String],
+    dest_root: &Path,
+) -> Result<BlobSyncReport, SyncError> {
+    let mut report = BlobSyncReport::default();
+    let mut seen = HashSet::new();
+    for hash in wanted {
+        if !seen.insert(hash.clone()) {
+            continue;
+        }
+        if !is_blob_hash(hash) {
+            report.rejected += 1;
+            continue;
+        }
+        let dest = LibraryDb::blob_path(dest_root, hash);
+        if dest.exists() {
+            report.already_present += 1;
+            continue;
+        }
+        match read_verified_blob(&blobs_dir.join(format!("{hash}.pdf")), hash)? {
+            BlobRead::Bytes(bytes) => {
+                report.bytes += bytes.len() as u64;
+                store_blob_bytes(&dest, &bytes)?;
+                report.transferred += 1;
+                report.hashes.push(hash.clone());
+            }
+            BlobRead::Missing => report.missing += 1,
+            BlobRead::TooLarge => report.skipped_too_large += 1,
+            BlobRead::Corrupt => report.rejected += 1,
+        }
+    }
+    Ok(report)
+}
+
+/// Shared push core for file-shaped transports: copy each local
+/// blob into `blobs_dir/<hash>.pdf`, verifying the source really
+/// hashes to its name first (a corrupt local file must not poison
+/// the group), and replacing a same-name file whose size is wrong
+/// (a truncated earlier copy heals instead of being trusted).
+fn push_blobs_to_dir(
+    blobs_dir: &Path,
+    blobs: &[(String, PathBuf)],
+) -> Result<BlobSyncReport, SyncError> {
+    let mut report = BlobSyncReport::default();
+    let mut seen = HashSet::new();
+    for (hash, src) in blobs {
+        if !seen.insert(hash.clone()) {
+            continue;
+        }
+        if !is_blob_hash(hash) {
+            report.rejected += 1;
+            continue;
+        }
+        let meta = match std::fs::metadata(src) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                report.missing += 1;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if meta.len() > MAX_SYNC_BLOB_BYTES {
+            report.skipped_too_large += 1;
+            continue;
+        }
+        let dest = blobs_dir.join(format!("{hash}.pdf"));
+        if std::fs::metadata(&dest).map(|m| m.len()).ok() == Some(meta.len()) {
+            report.already_present += 1;
+            continue;
+        }
+        if hash_file(src)? != *hash {
+            report.rejected += 1;
+            continue;
+        }
+        let bytes = std::fs::read(src)?;
+        report.bytes += bytes.len() as u64;
+        store_blob_bytes(&dest, &bytes)?;
+        report.transferred += 1;
+        report.hashes.push(hash.clone());
+    }
+    Ok(report)
 }
 
 /// A shared folder.
@@ -66,6 +278,11 @@ impl FolderTransport {
     /// The folder the batches live in.
     fn ops_dir(&self) -> PathBuf {
         self.root.join("ops")
+    }
+
+    /// The folder the attachment blobs live in, beside `ops/`.
+    fn blobs_dir(&self) -> PathBuf {
+        self.root.join("blobs")
     }
 }
 
@@ -91,6 +308,22 @@ impl Transport for FolderTransport {
 
     fn pull(&self) -> Result<Vec<OpLogEntry>, SyncError> {
         read_op_files(&self.ops_dir())
+    }
+
+    fn supports_blobs(&self) -> bool {
+        true
+    }
+
+    fn push_blobs(&self, blobs: &[(String, PathBuf)]) -> Result<BlobSyncReport, SyncError> {
+        if blobs.is_empty() {
+            return Ok(BlobSyncReport::default());
+        }
+        std::fs::create_dir_all(self.blobs_dir())?;
+        push_blobs_to_dir(&self.blobs_dir(), blobs)
+    }
+
+    fn pull_blobs(&self, wanted: &[String], dest_root: &Path) -> Result<BlobSyncReport, SyncError> {
+        pull_blobs_from_dir(&self.blobs_dir(), wanted, dest_root)
     }
 }
 
@@ -169,6 +402,20 @@ impl GitTransport {
         )?;
         Ok(())
     }
+
+    /// Fetch the group's branch and merge it in. `false` when the
+    /// group repo has no branch yet (nothing to pull, not an error).
+    fn fetch_merge(&self) -> Result<bool, SyncError> {
+        self.ensure_repo()?;
+        // Anything of ours that is not committed yet has to be committed
+        // before the group's commits can be merged in.
+        self.commit("scholara: sync the operation log")?;
+        if git(&self.repo, &["fetch", "origin", &self.branch]).is_err() {
+            return Ok(false);
+        }
+        git(&self.repo, &["merge", "--no-edit", "FETCH_HEAD"])?;
+        Ok(true)
+    }
 }
 
 impl Transport for GitTransport {
@@ -203,16 +450,49 @@ impl Transport for GitTransport {
     }
 
     fn pull(&self) -> Result<Vec<OpLogEntry>, SyncError> {
-        self.ensure_repo()?;
-        // Anything of ours that is not committed yet has to be committed
-        // before the group's commits can be merged in.
-        self.commit("scholara: sync the operation log")?;
-        if git(&self.repo, &["fetch", "origin", &self.branch]).is_err() {
+        if !self.fetch_merge()? {
             // The group repo has no branch yet: there is nothing to pull.
             return Ok(Vec::new());
         }
-        git(&self.repo, &["merge", "--no-edit", "FETCH_HEAD"])?;
         read_op_files(&self.repo.join("ops"))
+    }
+
+    fn supports_blobs(&self) -> bool {
+        true
+    }
+
+    fn push_blobs(&self, blobs: &[(String, PathBuf)]) -> Result<BlobSyncReport, SyncError> {
+        if blobs.is_empty() {
+            return Ok(BlobSyncReport::default());
+        }
+        self.ensure_repo()?;
+        let dir = self.repo.join("blobs");
+        std::fs::create_dir_all(&dir)?;
+        let report = push_blobs_to_dir(&dir, blobs)?;
+        self.commit("scholara: sync attachment blobs")?;
+        git(
+            &self.repo,
+            &[
+                "push",
+                "origin",
+                &format!("HEAD:refs/heads/{}", self.branch),
+            ],
+        )?;
+        Ok(report)
+    }
+
+    fn pull_blobs(&self, wanted: &[String], dest_root: &Path) -> Result<BlobSyncReport, SyncError> {
+        if wanted.is_empty() {
+            return Ok(BlobSyncReport::default());
+        }
+        if !self.fetch_merge()? {
+            let unique: HashSet<&str> = wanted.iter().map(String::as_str).collect();
+            return Ok(BlobSyncReport {
+                missing: unique.len(),
+                ..Default::default()
+            });
+        }
+        pull_blobs_from_dir(&self.repo.join("blobs"), wanted, dest_root)
     }
 }
 
@@ -275,6 +555,11 @@ impl WebDavTransport {
         format!("{}/ops/", self.base_url)
     }
 
+    /// The blobs collection inside the group's collection.
+    fn blobs_url(&self) -> String {
+        format!("{}/blobs/", self.base_url)
+    }
+
     fn client(&self) -> Result<reqwest::blocking::Client, SyncError> {
         self.validate_base_url()?;
         reqwest::blocking::Client::builder()
@@ -325,7 +610,15 @@ impl WebDavTransport {
     /// 201 = created, 200/405 = already there (Apache answers 405 to MKCOL
     /// on an existing collection). Anything else is a real failure.
     fn ensure_collection(&self, client: &reqwest::blocking::Client) -> Result<(), SyncError> {
-        let url = self.ops_url();
+        self.ensure_collection_at(client, &self.ops_url())
+    }
+
+    fn ensure_collection_at(
+        &self,
+        client: &reqwest::blocking::Client,
+        url: &str,
+    ) -> Result<(), SyncError> {
+        let url = url.to_owned();
         let resp = self
             .authed(client.request(dav_method(b"MKCOL"), &url))
             .send()
@@ -365,6 +658,19 @@ impl WebDavTransport {
             format!("{origin}/{href}")
         }
     }
+}
+
+/// Stored length from a HEAD response. `Response::content_length`
+/// reports 0 for HEAD (the body is empty by definition) even when
+/// the server sent the real `Content-Length`, so the header is
+/// parsed directly.
+fn head_content_length(resp: &reqwest::blocking::Response) -> Option<u64> {
+    resp.headers()
+        .get(reqwest::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
 }
 
 /// Custom DAV methods, built the way HTTP extension methods are built.
@@ -457,7 +763,7 @@ impl Transport for WebDavTransport {
             .authed(client.head(&url))
             .send()
             .map_err(|e| SyncError::Http(format!("HEAD {url}: {e}")))?;
-        if head.status().is_success() && head.content_length() == Some(body.len() as u64) {
+        if head.status().is_success() && head_content_length(&head) == Some(body.len() as u64) {
             return Ok(ops.len());
         }
         // If-None-Match makes the write create-only: a peer that stored
@@ -546,6 +852,141 @@ impl Transport for WebDavTransport {
         }
         ops.sort_by(|a, b| a.hlc.cmp(&b.hlc));
         Ok(ops)
+    }
+    fn supports_blobs(&self) -> bool {
+        true
+    }
+
+    fn push_blobs(&self, blobs: &[(String, PathBuf)]) -> Result<BlobSyncReport, SyncError> {
+        let mut report = BlobSyncReport::default();
+        if blobs.is_empty() {
+            return Ok(report);
+        }
+        let client = self.client()?;
+        self.ensure_collection_at(&client, &self.blobs_url())?;
+        let mut seen = HashSet::new();
+        for (hash, src) in blobs {
+            if !seen.insert(hash.clone()) {
+                continue;
+            }
+            if !is_blob_hash(hash) {
+                report.rejected += 1;
+                continue;
+            }
+            let meta = match std::fs::metadata(src) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    report.missing += 1;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if meta.len() > MAX_SYNC_BLOB_BYTES {
+                report.skipped_too_large += 1;
+                continue;
+            }
+            let url = format!("{}{hash}.pdf", self.blobs_url());
+            // Same verified skip as op batches: only a stored length
+            // matching ours counts as already present. A wrong-length
+            // stored blob (truncated PUT) is healed by overwriting
+            // with hash-verified bytes; an absent one is create-only.
+            let head = self
+                .authed(client.head(&url))
+                .send()
+                .map_err(|e| SyncError::Http(format!("HEAD {url}: {e}")))?;
+            if head.status().is_success() && head_content_length(&head) == Some(meta.len()) {
+                report.already_present += 1;
+                continue;
+            }
+            let heal = head.status().is_success();
+            if hash_file(src)? != *hash {
+                report.rejected += 1;
+                continue;
+            }
+            let bytes = std::fs::read(src)?;
+            let mut req = client.put(&url).header("Content-Type", "application/pdf");
+            if !heal {
+                req = req.header("If-None-Match", "*");
+            }
+            let resp = self
+                .authed(req.body(bytes.clone()))
+                .send()
+                .map_err(|e| SyncError::Http(format!("PUT {url}: {e}")))?;
+            let status = resp.status();
+            if status.is_success() {
+                report.bytes += bytes.len() as u64;
+                report.transferred += 1;
+                report.hashes.push(hash.clone());
+            } else if status.as_u16() == 412 {
+                // A peer stored it first.
+                report.already_present += 1;
+            } else {
+                return Err(status_error(&format!("PUT {url}"), resp));
+            }
+        }
+        Ok(report)
+    }
+
+    fn pull_blobs(&self, wanted: &[String], dest_root: &Path) -> Result<BlobSyncReport, SyncError> {
+        let mut report = BlobSyncReport::default();
+        if wanted.is_empty() {
+            return Ok(report);
+        }
+        let client = self.client()?;
+        let mut seen = HashSet::new();
+        for hash in wanted {
+            if !seen.insert(hash.clone()) {
+                continue;
+            }
+            if !is_blob_hash(hash) {
+                report.rejected += 1;
+                continue;
+            }
+            let dest = LibraryDb::blob_path(dest_root, hash);
+            if dest.exists() {
+                report.already_present += 1;
+                continue;
+            }
+            // The URL is built from the validated hash only, never
+            // from a server-supplied href.
+            let url = format!("{}{hash}.pdf", self.blobs_url());
+            let resp = self
+                .authed(client.get(&url))
+                .send()
+                .map_err(|e| SyncError::Http(format!("GET {url}: {e}")))?;
+            if resp.status().as_u16() == 404 {
+                report.missing += 1;
+                continue;
+            }
+            if !resp.status().is_success() {
+                return Err(status_error(&format!("GET {url}"), resp));
+            }
+            if resp
+                .content_length()
+                .is_some_and(|len| len > MAX_SYNC_BLOB_BYTES)
+            {
+                report.skipped_too_large += 1;
+                continue;
+            }
+            let bytes = resp
+                .bytes()
+                .map_err(|e| SyncError::Http(format!("GET {url} body: {e}")))?;
+            if bytes.len() as u64 > MAX_SYNC_BLOB_BYTES {
+                report.skipped_too_large += 1;
+                continue;
+            }
+            if blake3::hash(&bytes).to_hex().as_str() != hash.as_str() {
+                // Corrupt on the server or in transit: reject, store
+                // nothing, keep the attachment not-downloaded.
+                report.rejected += 1;
+                continue;
+            }
+            report.bytes += bytes.len() as u64;
+            store_blob_bytes(&dest, &bytes)?;
+            report.transferred += 1;
+            report.hashes.push(hash.clone());
+        }
+        Ok(report)
     }
 }
 
@@ -792,7 +1233,7 @@ mod tests {
     /// In-memory DAV-ish server for tests: MKCOL/PUT/HEAD/GET/PROPFIND over
     /// a map, on an ephemeral localhost port. A directory is a key ending
     /// in `/` with an empty body.
-    type DavStore = std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, String>>>;
+    type DavStore = std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, Vec<u8>>>>;
 
     async fn dav(
         axum::extract::State(store): axum::extract::State<DavStore>,
@@ -805,9 +1246,10 @@ mod tests {
         let path = parts.uri.path().to_owned();
         let method = parts.method.as_str().to_owned();
         let if_none_match = parts.headers.contains_key("if-none-match");
-        let text = axum::body::to_bytes(body, 1 << 20)
+        // Bytes, not text: blobs are binary PDFs.
+        let bytes = axum::body::to_bytes(body, 1 << 20)
             .await
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .map(|b| b.to_vec())
             .unwrap_or_default();
         let mut files = store.write().unwrap();
         match method.as_str() {
@@ -815,7 +1257,7 @@ mod tests {
                 use std::collections::hash_map::Entry;
                 match files.entry(path) {
                     Entry::Vacant(entry) => {
-                        entry.insert(String::new());
+                        entry.insert(Vec::new());
                         (StatusCode::CREATED, String::new()).into_response()
                     }
                     Entry::Occupied(_) => {
@@ -827,21 +1269,32 @@ mod tests {
                 if if_none_match && files.contains_key(&path) {
                     (StatusCode::PRECONDITION_FAILED, String::new()).into_response()
                 } else {
-                    files.insert(path, text);
+                    files.insert(path, bytes);
                     (StatusCode::CREATED, String::new()).into_response()
                 }
             }
-            "HEAD" => {
-                let status = if files.contains_key(&path) {
-                    StatusCode::OK
-                } else {
-                    StatusCode::NOT_FOUND
-                };
-                (status, String::new()).into_response()
-            }
+            "HEAD" => match files.get(&path) {
+                // Explicit Content-Length: the stored length, exactly
+                // what the transport's verified-skip reads.
+                Some(body) => axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-length", body.len().to_string())
+                    .body({
+                        // Unknown-size stream body: hyper would
+                        // otherwise rewrite Content-Length to the
+                        // (empty, HEAD-discarded) body size.
+                        let (_tx, rx) =
+                            tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+                        axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(
+                            rx,
+                        ))
+                    })
+                    .unwrap(),
+                None => (StatusCode::NOT_FOUND, Vec::new()).into_response(),
+            },
             "GET" => match files.get(&path) {
                 Some(body) => (StatusCode::OK, body.clone()).into_response(),
-                None => (StatusCode::NOT_FOUND, String::new()).into_response(),
+                None => (StatusCode::NOT_FOUND, Vec::new()).into_response(),
             },
             "PROPFIND" => {
                 if !files.contains_key(&path) {
@@ -933,6 +1386,163 @@ mod tests {
             .filter(|k| k.ends_with(".jsonl"))
             .count();
         assert_eq!(files, 1);
+    }
+
+    fn fake_blob(dir: &Path, bytes: &[u8]) -> (String, PathBuf) {
+        std::fs::create_dir_all(dir).unwrap();
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        let path = LibraryDb::blob_path(dir, &hash);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        (hash, path)
+    }
+
+    /// Folder blobs: upload once (dedupe), download identical bytes,
+    /// a corrupt group blob is rejected and stores nothing, a
+    /// missing one is counted, and an over-cap blob is skipped.
+    #[test]
+    fn folder_blob_round_trip_dedupe_and_corruption() {
+        let base = std::env::temp_dir().join(format!("scholara-blobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let group = base.join("group");
+        let a_store = base.join("a-blobs");
+        let b_store = base.join("b-blobs");
+        let pdf = b"%PDF-1.4 fake paper bytes for sync";
+        let (hash, src) = fake_blob(&a_store, pdf);
+
+        let t = FolderTransport::new(&group);
+        assert!(t.supports_blobs());
+        let up = t
+            .push_blobs(&[(hash.clone(), src.clone()), (hash.clone(), src.clone())])
+            .unwrap();
+        assert_eq!(up.transferred, 1);
+        assert_eq!(up.bytes, pdf.len() as u64);
+        // Second push is a dedupe hit, no re-upload.
+        let up2 = t.push_blobs(&[(hash.clone(), src)]).unwrap();
+        assert_eq!(up2.transferred, 0);
+        assert_eq!(up2.already_present, 1);
+
+        let down = t.pull_blobs(std::slice::from_ref(&hash), &b_store).unwrap();
+        assert_eq!(down.transferred, 1);
+        assert_eq!(
+            std::fs::read(LibraryDb::blob_path(&b_store, &hash)).unwrap(),
+            pdf
+        );
+        // Already local: no re-download.
+        let down2 = t.pull_blobs(std::slice::from_ref(&hash), &b_store).unwrap();
+        assert_eq!(down2.already_present, 1);
+
+        // Corrupt the group copy: a fresh peer rejects it and
+        // stores nothing (attachment stays not-downloaded).
+        std::fs::write(group.join("blobs").join(format!("{hash}.pdf")), b"tampered").unwrap();
+        let c_store = base.join("c-blobs");
+        let bad = t.pull_blobs(std::slice::from_ref(&hash), &c_store).unwrap();
+        assert_eq!(bad.rejected, 1);
+        assert_eq!(bad.transferred, 0);
+        assert!(!LibraryDb::blob_path(&c_store, &hash).exists());
+
+        // Missing + malformed hashes are counted, never errors.
+        let missing_hash = blake3::hash(b"never uploaded").to_hex().to_string();
+        let r = t
+            .pull_blobs(&[missing_hash, "../escape".into()], &c_store)
+            .unwrap();
+        assert_eq!(r.missing, 1);
+        assert_eq!(r.rejected, 1);
+
+        // Over the cap: skipped on push without reading the file
+        // (sparse file, so the test stays cheap).
+        let big = base.join("big.pdf");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_SYNC_BLOB_BYTES + 1).unwrap();
+        drop(f);
+        let big_hash = blake3::hash(b"big").to_hex().to_string();
+        let r = t.push_blobs(&[(big_hash, big)]).unwrap();
+        assert_eq!(r.skipped_too_large, 1);
+        assert_eq!(r.transferred, 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Git blobs: `blobs/` rides the same repo as `ops/`; the peer
+    /// fetches and gets identical, hash-verified bytes.
+    #[test]
+    fn git_blob_round_trip() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("scholara-git-blobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let remote = base.join("group.git");
+        std::fs::create_dir_all(&base).unwrap();
+        let out = Command::new("git")
+            .args(["init", "--bare", "-b", "main"])
+            .arg(&remote)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let remote_url = remote.to_string_lossy().replace('\\', "/");
+        let a = GitTransport::new(base.join("peer-a"), remote_url.clone(), "main");
+        let b = GitTransport::new(base.join("peer-b"), remote_url, "main");
+
+        let pdf = b"%PDF-1.4 git-carried fake paper";
+        let (hash, src) = fake_blob(&base.join("a-blobs"), pdf);
+        let up = a.push_blobs(&[(hash.clone(), src)]).unwrap();
+        assert_eq!(up.transferred, 1);
+
+        let b_store = base.join("b-blobs");
+        let down = b.pull_blobs(std::slice::from_ref(&hash), &b_store).unwrap();
+        assert_eq!(down.transferred, 1);
+        assert_eq!(
+            std::fs::read(LibraryDb::blob_path(&b_store, &hash)).unwrap(),
+            pdf
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// WebDAV blobs over the mock server: PUT once (HEAD-verified
+    /// dedupe on re-push), GET identical bytes, corrupt stored
+    /// bytes rejected on receipt.
+    #[test]
+    fn webdav_blob_round_trip_and_corruption() {
+        let dav = MockDav::start();
+        let base = std::env::temp_dir().join(format!("scholara-dav-blobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pdf: &[u8] = b"%PDF-1.4 dav-carried fake paper \x00\x01\x02";
+        let (hash, src) = fake_blob(&base.join("a-blobs"), pdf);
+
+        let a = WebDavTransport::new(dav.base_url.clone(), "", "");
+        assert!(a.supports_blobs());
+        let up = a.push_blobs(&[(hash.clone(), src.clone())]).unwrap();
+        assert_eq!(up.transferred, 1);
+        let up2 = a.push_blobs(&[(hash.clone(), src)]).unwrap();
+        assert_eq!(up2.transferred, 0);
+        assert_eq!(up2.already_present, 1);
+
+        let b = WebDavTransport::new(dav.base_url.clone(), "", "");
+        let b_store = base.join("b-blobs");
+        let down = b.pull_blobs(std::slice::from_ref(&hash), &b_store).unwrap();
+        assert_eq!(down.transferred, 1);
+        assert_eq!(
+            std::fs::read(LibraryDb::blob_path(&b_store, &hash)).unwrap(),
+            pdf
+        );
+
+        // Tamper with the stored bytes: receipt verification rejects.
+        dav.store
+            .write()
+            .unwrap()
+            .insert(format!("/group/blobs/{hash}.pdf"), b"tampered".to_vec());
+        let c_store = base.join("c-blobs");
+        let bad = b.pull_blobs(std::slice::from_ref(&hash), &c_store).unwrap();
+        assert_eq!(bad.rejected, 1);
+        assert!(!LibraryDb::blob_path(&c_store, &hash).exists());
+
+        // A hash the server does not hold is missing, not an error.
+        let missing_hash = blake3::hash(b"absent").to_hex().to_string();
+        let r = b.pull_blobs(&[missing_hash], &c_store).unwrap();
+        assert_eq!(r.missing, 1);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

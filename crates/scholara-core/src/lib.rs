@@ -55,7 +55,24 @@ pub struct SyncOutcome {
     pub skipped: usize,
     /// Ops written back to the peer file.
     pub exported: usize,
+    /// Attachment blobs uploaded to the group this sync.
+    pub blobs_uploaded: usize,
+    /// Attachment blobs downloaded from the group this sync.
+    pub blobs_downloaded: usize,
+    /// Attachments whose blob bytes are still not on this device
+    /// after the sync (not held by the group, or the transport —
+    /// the single file — does not carry bytes). Their rows are
+    /// present and shown not-downloaded.
+    pub blobs_missing: usize,
+    /// Blobs refused because their bytes did not hash to their
+    /// name. Nothing corrupt was stored or sent.
+    pub blobs_rejected: usize,
+    /// Blobs over the transport size cap, left where they are.
+    pub blobs_skipped_too_large: usize,
 }
+
+/// `(wanted hashes, held (hash, path) pairs)` for one blob sync.
+type BlobSyncSets = (Vec<String>, Vec<(String, std::path::PathBuf)>);
 
 /// Content-addressed blob root for a library file: `<db dir>/blobs`.
 ///
@@ -1329,6 +1346,14 @@ impl AppEngine {
             return Ok(0);
         };
         let path = LibraryDb::blob_path(&self.storage_root, hash);
+        if !path.exists() {
+            // Synced row, bytes not here yet: not-downloaded is a
+            // state, not corruption. Say so plainly.
+            return Err(CoreError::Io(std::io::Error::other(format!(
+                "attachment {} is not downloaded yet (sync to fetch its file)",
+                attachment.filename
+            ))));
+        }
         let chunks =
             extract_pdf_chunks(&path).map_err(|e| CoreError::Io(std::io::Error::other(e)))?;
         let written = self
@@ -1355,6 +1380,9 @@ impl AppEngine {
                 return;
             };
             let path = LibraryDb::blob_path(&storage_root, hash);
+            if !path.exists() {
+                return; // Not downloaded yet; a later sync queues it.
+            }
             match extract_pdf_chunks(&path) {
                 Ok(chunks) => {
                     let written = db
@@ -1430,16 +1458,35 @@ impl AppEngine {
     ///
     /// Only the daemon calls this: the desktop app proxies it over IPC.
     pub fn upsert_annotation(&self, annotation: &Annotation) -> Result<(), CoreError> {
-        self.db
+        let entry = self
+            .db
             .lock()
             .expect("db mutex poisoned")
             .upsert_annotation(annotation)?;
         let _ = self.events.send(DomainEvent {
             kind: "annotation.upserted".into(),
             entity_id: annotation.id.clone(),
-            hlc: String::new(),
+            hlc: entry.hlc,
         });
         Ok(())
+    }
+
+    /// Delete a highlight / annotation; the tombstone syncs
+    /// through the op log. Returns true when one was removed.
+    pub fn delete_annotation(&self, id: &str) -> Result<bool, CoreError> {
+        let removed = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .delete_annotation(id)?;
+        if removed {
+            let _ = self.events.send(DomainEvent {
+                kind: "annotation.deleted".into(),
+                entity_id: id.to_owned(),
+                hlc: String::new(),
+            });
+        }
+        Ok(removed)
     }
 
     /// Star or unstar an item; syncs through the op log (issue #33).
@@ -1505,13 +1552,14 @@ impl AppEngine {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "attachment.pdf".to_owned());
-        let attachment = {
+        let mut attachment = {
             let mut guard = self.db.lock().expect("db mutex poisoned");
             let (hash, _stored) = guard.ingest_blob(src_path, self.storage_root())?;
             let attachment = guard.insert_attachment(item_id, &hash, &filename)?;
             guard.link_blob(item_id, &hash)?;
             attachment
         };
+        attachment.downloaded = true;
         let _ = self.events.send(DomainEvent {
             kind: "attachment.added".into(),
             entity_id: attachment.id.clone(),
@@ -1852,13 +1900,114 @@ impl AppEngine {
         }
     }
 
-    /// All attachments of an item.
+    /// All attachments of an item, each marked `downloaded` when
+    /// its blob bytes are in this device's store. A synced
+    /// attachment whose bytes have not arrived reads
+    /// not-downloaded, never corrupt.
     pub fn list_attachments(&self, item_id: &str) -> Result<Vec<Attachment>, CoreError> {
-        Ok(self
+        let mut attachments = self
             .db
             .lock()
             .expect("db mutex poisoned")
-            .list_attachments(item_id)?)
+            .list_attachments(item_id)?;
+        for attachment in &mut attachments {
+            attachment.downloaded = attachment
+                .blob_hash
+                .as_deref()
+                .is_some_and(|hash| LibraryDb::blob_path(&self.storage_root, hash).exists());
+        }
+        Ok(attachments)
+    }
+
+    /// Delete one attachment row; the tombstone syncs through the
+    /// op log. The blob bytes stay in the append-only store.
+    /// Returns true when a row was removed.
+    pub fn delete_attachment(&self, id: &str) -> Result<bool, CoreError> {
+        let removed = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .delete_attachment(id)?;
+        if removed {
+            let _ = self.events.send(DomainEvent {
+                kind: "attachment.deleted".into(),
+                entity_id: id.to_owned(),
+                hlc: String::new(),
+            });
+        }
+        Ok(removed)
+    }
+
+    /// Rename one attachment; the new filename syncs through the
+    /// op log. `None` for an unknown id.
+    pub fn rename_attachment(
+        &self,
+        id: &str,
+        filename: &str,
+    ) -> Result<Option<Attachment>, CoreError> {
+        let renamed = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .rename_attachment(id, filename)?;
+        Ok(renamed.map(|mut attachment| {
+            attachment.downloaded = attachment
+                .blob_hash
+                .as_deref()
+                .is_some_and(|hash| LibraryDb::blob_path(&self.storage_root, hash).exists());
+            attachment
+        }))
+    }
+
+    /// `(wanted, held)` blob hashes for sync: wanted = attachment
+    /// blobs whose file is missing locally, held = `(hash, path)`
+    /// for blobs present locally. Deduplicated by hash — one blob
+    /// may back several attachment rows.
+    fn blob_sync_sets(&self) -> Result<BlobSyncSets, CoreError> {
+        let attachments = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .list_all_attachments()?;
+        let mut wanted: Vec<String> = Vec::new();
+        let mut held: Vec<(String, std::path::PathBuf)> = Vec::new();
+        for attachment in attachments {
+            let Some(hash) = attachment.blob_hash else {
+                continue;
+            };
+            if wanted.contains(&hash) || held.iter().any(|(h, _)| h == &hash) {
+                continue;
+            }
+            let path = LibraryDb::blob_path(&self.storage_root, &hash);
+            if path.exists() {
+                held.push((hash, path));
+            } else {
+                wanted.push(hash);
+            }
+        }
+        Ok((wanted, held))
+    }
+
+    /// Queue indexing for attachments whose blob just downloaded.
+    fn queue_index_downloaded(&self, hashes: &[String]) {
+        if hashes.is_empty() {
+            return;
+        }
+        let attachments = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .list_all_attachments()
+            .unwrap_or_default();
+        for attachment in attachments {
+            if attachment
+                .blob_hash
+                .as_deref()
+                .is_some_and(|hash| hashes.iter().any(|h| h == hash))
+            {
+                self.queue_index(attachment);
+            }
+        }
     }
 
     /// Exchange the op log with a group through a transport.
@@ -1868,6 +2017,14 @@ impl AppEngine {
     /// the group is missing are sent to it. The group never receives an op
     /// it already holds, so syncing twice in a row does not grow the
     /// transport.
+    ///
+    /// Attachment bytes move beside the ops (issue #33): after replay,
+    /// blobs this library is missing are fetched from the transport's
+    /// `blobs/` area (hash-verified, then queued for indexing), and
+    /// blobs held locally are uploaded (deduplicated by hash) before
+    /// the ops go out, so a peer never sees an attachment row whose
+    /// bytes the group could have had. A blob the group does not hold
+    /// is counted missing — the row stays, shown not-downloaded.
     ///
     /// The transport does the moving — a shared folder, a Git repository —
     /// and the library does the merging, so every transport behaves the
@@ -1890,6 +2047,21 @@ impl AppEngine {
             let local_ops = scholara_sync::all_ops(&guard).map_err(map_sync_err)?;
             scholara_sync::transport::ops_missing_from(&remote_ops, &local_ops)
         };
+        // Blob phase, still outside the lock. Fetch what replay just
+        // told us about, then offer what we hold.
+        let (wanted, held) = self.blob_sync_sets()?;
+        let pulled = transport
+            .pull_blobs(&wanted, &self.storage_root)
+            .map_err(map_sync_err)?;
+        outcome.blobs_downloaded = pulled.transferred;
+        outcome.blobs_missing = pulled.missing;
+        outcome.blobs_rejected += pulled.rejected;
+        outcome.blobs_skipped_too_large += pulled.skipped_too_large;
+        self.queue_index_downloaded(&pulled.hashes);
+        let pushed = transport.push_blobs(&held).map_err(map_sync_err)?;
+        outcome.blobs_uploaded = pushed.transferred;
+        outcome.blobs_rejected += pushed.rejected;
+        outcome.blobs_skipped_too_large += pushed.skipped_too_large;
         outcome.exported = transport.push(&missing).map_err(map_sync_err)?;
         Ok(outcome)
     }
@@ -1900,21 +2072,30 @@ impl AppEngine {
     /// applied are skipped), then the merged stream is written back to the
     /// same file. A missing file simply means "nothing to import" — only the
     /// export half runs.
+    ///
+    /// The single file carries ops only, never attachment bytes
+    /// (embedding them would break older peers' import): attachment
+    /// rows arrive shown not-downloaded, counted in
+    /// `blobs_missing`, until a folder/Git/WebDAV sync fetches them.
     pub fn sync_ops(&self, ops_file: &Path) -> Result<SyncOutcome, CoreError> {
         if let Some(parent) = ops_file.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        let mut guard = self.db.lock().expect("db mutex poisoned");
         let mut outcome = SyncOutcome::default();
-        if ops_file.exists() {
-            let report = scholara_sync::import_ops(&mut guard, ops_file).map_err(map_sync_err)?;
-            outcome.applied = report.applied;
-            outcome.skipped = report.skipped;
+        {
+            let mut guard = self.db.lock().expect("db mutex poisoned");
+            if ops_file.exists() {
+                let report =
+                    scholara_sync::import_ops(&mut guard, ops_file).map_err(map_sync_err)?;
+                outcome.applied = report.applied;
+                outcome.skipped = report.skipped;
+            }
+            outcome.exported = scholara_sync::export_ops(&guard, ops_file, None, 1_000_000)
+                .map_err(map_sync_err)?;
         }
-        outcome.exported =
-            scholara_sync::export_ops(&guard, ops_file, None, 1_000_000).map_err(map_sync_err)?;
+        outcome.blobs_missing = self.blob_sync_sets()?.0.len();
         Ok(outcome)
     }
 
@@ -2350,6 +2531,119 @@ mod tests {
         drop(bob);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// Issue #33 end to end: attach a fake PDF + highlight in A,
+    /// sync through a shared folder, B holds the attachment row
+    /// AND identical blob bytes (downloaded, openable/indexable),
+    /// the annotation, and later the attachment delete. The
+    /// single-file exchange moves the row only and reports the
+    /// blob missing.
+    #[test]
+    fn attachment_and_annotation_sync_via_folder() {
+        let dir = tmp_dir();
+        // Separate directories: each library owns its blob store.
+        let alice_dir = dir.join("alice");
+        let bob_dir = dir.join("bob");
+        std::fs::create_dir_all(&alice_dir).unwrap();
+        std::fs::create_dir_all(&bob_dir).unwrap();
+        let group = dir.join("group");
+        let alice = AppEngine::open(alice_dir.join("library.sqlite")).unwrap();
+        let bob = AppEngine::open(bob_dir.join("library.sqlite")).unwrap();
+
+        let paper = Item::new(
+            ItemType::JournalArticle,
+            "Synced PDF Paper",
+            1_700_000_000_000,
+        )
+        .unwrap();
+        alice.upsert_item(&paper).unwrap();
+        let pdf: &[u8] = b"%PDF-1.4 fake synced paper bytes";
+        let src = dir.join("paper.pdf");
+        std::fs::write(&src, pdf).unwrap();
+        let attachment = alice.attach_pdf(&paper.id, &src).unwrap();
+        assert!(attachment.downloaded);
+        let hash = attachment.blob_hash.clone().unwrap();
+        alice
+            .upsert_annotation(&Annotation {
+                id: "01ARZ3NDEKTSV4RRFFQ69G5FAT".into(),
+                item_id: paper.id.clone(),
+                chunk_id: None,
+                page: Some(0),
+                bbox: "[[1,2,3,4]]".into(),
+                text: "highlighted claim".into(),
+                note: String::new(),
+                color: Some("yellow".into()),
+                created_at: 10,
+                updated_at: 10,
+            })
+            .unwrap();
+
+        let outcome = alice.sync_transport(&FolderTransport::new(&group)).unwrap();
+        assert_eq!(outcome.blobs_uploaded, 1);
+        assert_eq!(outcome.blobs_missing, 0);
+
+        // Before syncing, Bob has neither row nor bytes.
+        assert!(bob.list_attachments(&paper.id).unwrap().is_empty());
+        let outcome = bob.sync_transport(&FolderTransport::new(&group)).unwrap();
+        assert_eq!(outcome.blobs_downloaded, 1);
+        assert_eq!(outcome.blobs_missing, 0);
+        let got = bob.list_attachments(&paper.id).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, attachment.id);
+        assert!(got[0].downloaded, "bytes arrived with the row");
+        let bob_blob = scholara_db::LibraryDb::blob_path(bob.storage_root(), &hash);
+        assert_eq!(std::fs::read(&bob_blob).unwrap(), pdf, "identical bytes");
+        // Openable/indexable: indexing reaches extraction (and may
+        // fail on the fake PDF / missing PDFium), it does not fail
+        // as not-downloaded.
+        if let Err(e) = bob.index_attachment(&got[0]) {
+            assert!(
+                !e.to_string().contains("not downloaded"),
+                "unexpected index error: {e}"
+            );
+        }
+        let anns = bob.item_annotations(&paper.id).unwrap();
+        assert_eq!(anns.len(), 1);
+        assert_eq!(anns[0].text, "highlighted claim");
+
+        // Re-sync is a no-op for blobs (dedupe both ways).
+        let outcome = bob.sync_transport(&FolderTransport::new(&group)).unwrap();
+        assert_eq!(outcome.blobs_downloaded, 0);
+        assert_eq!(outcome.blobs_uploaded, 0);
+
+        // Delete in A syncs: row gone in B (bytes stay in the
+        // append-only store, by design).
+        assert!(alice.delete_attachment(&attachment.id).unwrap());
+        alice.sync_transport(&FolderTransport::new(&group)).unwrap();
+        bob.sync_transport(&FolderTransport::new(&group)).unwrap();
+        assert!(bob.list_attachments(&paper.id).unwrap().is_empty());
+        assert!(bob_blob.exists());
+
+        // Single-file exchange: row arrives, bytes do not, and the
+        // outcome says so.
+        let carol_dir = dir.join("carol");
+        std::fs::create_dir_all(&carol_dir).unwrap();
+        let carol = AppEngine::open(carol_dir.join("library.sqlite")).unwrap();
+        let att2 = alice.attach_pdf(&paper.id, &src).unwrap();
+        let ops_file = dir.join("peer.jsonl");
+        alice.sync_ops(&ops_file).unwrap();
+        let outcome = carol.sync_ops(&ops_file).unwrap();
+        assert_eq!(outcome.blobs_missing, 1);
+        let got = carol.list_attachments(&paper.id).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, att2.id);
+        assert!(!got[0].downloaded, "file transport: row only");
+        // …and a folder sync then fetches the bytes.
+        alice.sync_transport(&FolderTransport::new(&group)).unwrap();
+        let outcome = carol.sync_transport(&FolderTransport::new(&group)).unwrap();
+        assert_eq!(outcome.blobs_downloaded, 1);
+        assert!(carol.list_attachments(&paper.id).unwrap()[0].downloaded);
+
+        drop(alice);
+        drop(bob);
+        drop(carol);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// End-to-end magic wand against a mock CrossRef/Unpaywall: resolve,
     /// insert with rich fields, attach the OA PDF, then refuse the
     /// duplicate on a second add.

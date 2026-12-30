@@ -4,11 +4,14 @@
 //! db, [`push_ops`] replays a remote batch through [`LibraryDb::replay_op`].
 //! Entities that sync: items (incl. trash/restore/purge), collections,
 //! saved searches, tags, related-item links, favourites
-//! (`item_favorites`), reading status/priority (`item_reading`) and
-//! notes (`notes`, tombstoned deletes) — each last-writer-wins by HLC
-//! against its own row HLC. Annotations, attachment files, feed
-//! settings, the retraction cache and the last-read PDF page stay
-//! local (issue #33 remainder). Unknown entities are skipped on
+//! (`item_favorites`), reading status/priority (`item_reading`),
+//! notes (`notes`), annotations (`annotations`) and attachment rows
+//! (`attachments`) — each last-writer-wins by HLC against its own
+//! row HLC, deletes tombstoned. Attachment BYTES travel beside the
+//! op log in the transport's content-addressed `blobs/` area (folder,
+//! Git and WebDAV; the single-file exchange carries rows only, shown
+//! not-downloaded). Feed settings, the retraction cache and the
+//! last-read PDF page stay local. Unknown entities are skipped on
 //! replay, so older and newer peers can share a group.
 //! The [`transport`] module moves these batches to the group and back: a
 //! shared folder, a Git repository, or a file handed over by hand.
@@ -42,7 +45,9 @@ pub enum SyncError {
 /// file handed over by hand.
 pub mod transport;
 
-pub use transport::{FolderTransport, GitTransport, Transport, WebDavTransport};
+pub use transport::{
+    BlobSyncReport, FolderTransport, GitTransport, MAX_SYNC_BLOB_BYTES, Transport, WebDavTransport,
+};
 
 /// Outcome of one [`push_ops`] batch.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -102,8 +107,10 @@ pub fn push_ops(db: &mut LibraryDb, ops: &[OpLogEntry]) -> Result<SyncReport, Sy
 }
 
 /// Export ops after `since` to a JSONL file (one [`OpLogEntry`] per line).
-/// Returns the number of ops written. S3/R2/WebDAV transports move this
-/// same file format; only the fetch/store differs.
+/// Returns the number of ops written. This single-file exchange
+/// carries ops only, never attachment bytes: embedding them would
+/// break older peers' import, so attachments arrive as rows shown
+/// not-downloaded until a folder/Git/WebDAV sync fetches the blobs.
 pub fn export_ops(
     db: &LibraryDb,
     path: &Path,
@@ -510,9 +517,270 @@ mod tests {
         assert_eq!(notes[0].body, "legacy note");
     }
 
+    fn annotation(
+        id: &str,
+        item_id: &str,
+        text: &str,
+        note: &str,
+        at: i64,
+    ) -> scholara_models::Annotation {
+        scholara_models::Annotation {
+            id: id.to_owned(),
+            item_id: item_id.to_owned(),
+            chunk_id: None,
+            page: Some(2),
+            bbox: "[[10,20,110,40]]".into(),
+            text: text.to_owned(),
+            note: note.to_owned(),
+            color: Some("yellow".into()),
+            created_at: at,
+            updated_at: at,
+        }
+    }
+
+    /// Issue #33: annotations create/edit/delete sync with
+    /// tombstones, concurrent edits resolve whole-annotation HLC
+    /// LWW, `chunk_id` (a local rowid) never travels, a highlight
+    /// on a trashed item is preserved, and one arriving before its
+    /// item is skipped safely until the item lands.
+    #[test]
+    fn annotations_converge_edit_delete_trash_and_missing_item() {
+        let id = "01ARZ3NDEKTSV4RRFFQ69G5FAJ";
+        let h1 = "01ARZ3NDEKTSV4RRFFQ69G5FAK";
+        let h2 = "01ARZ3NDEKTSV4RRFFQ69G5FAM";
+        let mut a = Node::new("anna");
+        let mut b = Node::new("annb");
+        a.put(id, "Highlighted Paper");
+        // A real local chunk grounding: its rowid must stay local.
+        let chunk_id =
+            a.db.insert_chunk(id, 0, "key claim", "[[10,20,110,40]]")
+                .unwrap();
+        let mut first = annotation(h1, id, "key claim", "", 10);
+        first.chunk_id = Some(chunk_id);
+        a.db.upsert_annotation(&first).unwrap();
+        assert_eq!(
+            a.db.list_annotations(id).unwrap()[0].chunk_id,
+            Some(chunk_id)
+        );
+        sync_both(&mut a, &mut b);
+        let got = b.db.list_annotations(id).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].text, "key claim");
+        assert_eq!(got[0].page, Some(2));
+        assert_eq!(got[0].bbox, "[[10,20,110,40]]");
+        assert_eq!(got[0].color.as_deref(), Some("yellow"));
+        assert_eq!(got[0].chunk_id, None, "local chunk rowid must not travel");
+        assert_eq!(got[0].created_at, 10);
+
+        // Concurrent edits: B comments, then A edits later (higher
+        // HLC) without seeing B's. A's whole annotation wins.
+        b.db.upsert_annotation(&annotation(h1, id, "key claim", "B comment", 20))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        a.db.upsert_annotation(&annotation(h1, id, "key claim!", "A comment", 30))
+            .unwrap();
+        sync_both(&mut a, &mut b);
+        for node in [&a, &b] {
+            let anns = node.db.list_annotations(id).unwrap();
+            assert_eq!(anns.len(), 1);
+            assert_eq!(anns[0].text, "key claim!");
+            assert_eq!(anns[0].note, "A comment");
+            assert_eq!(anns[0].created_at, 10);
+        }
+
+        // Delete syncs as a tombstone and beats replaying the older
+        // upserts; a later re-create resurrects deliberately.
+        a.db.upsert_annotation(&annotation(h2, id, "to delete", "", 40))
+            .unwrap();
+        sync_both(&mut a, &mut b);
+        let stale = all_ops(&a.db).unwrap();
+        assert!(b.db.delete_annotation(h2).unwrap());
+        sync_both(&mut a, &mut b);
+        assert_eq!(a.db.list_annotations(id).unwrap().len(), 1);
+        assert_eq!(push_ops(&mut a.db, &stale).unwrap().applied, 0);
+        assert_eq!(a.db.list_annotations(id).unwrap().len(), 1);
+        a.db.upsert_annotation(&annotation(h2, id, "resurrected", "", 50))
+            .unwrap();
+        sync_both(&mut a, &mut b);
+        assert_eq!(b.db.list_annotations(id).unwrap().len(), 2);
+
+        // Trash on A while B edits the highlight: preserved on
+        // both, restore revives item + highlight together.
+        a.db.delete_item(id, 1_700_000_002_000).unwrap();
+        b.db.upsert_annotation(&annotation(h1, id, "edited while trashed", "", 60))
+            .unwrap();
+        sync_both(&mut a, &mut b);
+        for node in [&a, &b] {
+            assert!(node.db.get_item(id).unwrap().unwrap().deleted);
+            assert_eq!(node.db.list_annotations(id).unwrap().len(), 2);
+        }
+        a.db.restore_item(id, 1_700_000_003_000).unwrap();
+        sync_both(&mut a, &mut b);
+        assert!(
+            b.db.list_annotations(id)
+                .unwrap()
+                .iter()
+                .any(|x| x.text == "edited while trashed")
+        );
+
+        // An annotation op arriving before its item is skipped, not
+        // an error; once the item lands, re-pushing applies it.
+        let mut c = Node::new("annc");
+        let latest = all_ops(&a.db)
+            .unwrap()
+            .into_iter()
+            .rfind(|op| op.entity == "annotations" && op.entity_id == h1)
+            .unwrap();
+        let r = push_ops(&mut c.db, std::slice::from_ref(&latest)).unwrap();
+        assert_eq!(r.applied, 0);
+        assert!(c.db.list_annotations(id).unwrap().is_empty());
+        sync_both(&mut a, &mut c);
+        assert_eq!(c.db.list_annotations(id).unwrap().len(), 2);
+    }
+
+    /// Issue #33: attachment rows (link, filename, unlink) sync as
+    /// ops with size/mime; the peer holds the row before any bytes
+    /// arrive. A malformed blob hash in an op is skipped, never
+    /// stored; a row arriving before its item applies on re-push.
+    #[test]
+    fn attachment_rows_converge_rename_delete_and_bad_hash() {
+        let id = "01ARZ3NDEKTSV4RRFFQ69G5FAN";
+        let mut a = Node::new("atta");
+        let mut b = Node::new("attb");
+        a.put(id, "Paper With PDF");
+        let dir = std::env::temp_dir().join(format!("scholara-att-sync-{}", ulid_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("paper.pdf");
+        std::fs::write(&src, b"%PDF-1.4 fake attachment bytes").unwrap();
+        let store = dir.join("a-blobs");
+        let (hash, _) = a.db.ingest_blob(&src, &store).unwrap();
+        let att = a.db.insert_attachment(id, &hash, "paper.pdf").unwrap();
+        a.db.link_blob(id, &hash).unwrap();
+
+        sync_both(&mut a, &mut b);
+        let got = b.db.list_attachments(id).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, att.id);
+        assert_eq!(got[0].filename, "paper.pdf");
+        assert_eq!(got[0].blob_hash.as_deref(), Some(hash.as_str()));
+        assert_eq!(got[0].blob_size, Some(30));
+        assert_eq!(got[0].mime.as_deref(), Some("application/pdf"));
+        assert!(!got[0].downloaded, "row synced, bytes have not");
+
+        // Rename syncs as a fresh snapshot (whole-row LWW).
+        a.db.rename_attachment(&att.id, "renamed.pdf").unwrap();
+        sync_both(&mut a, &mut b);
+        assert_eq!(
+            b.db.list_attachments(id).unwrap()[0].filename,
+            "renamed.pdf"
+        );
+
+        // Delete syncs as a tombstone; stale upserts cannot
+        // resurrect the row.
+        let stale = all_ops(&a.db).unwrap();
+        assert!(b.db.delete_attachment(&att.id).unwrap());
+        sync_both(&mut a, &mut b);
+        assert!(a.db.list_attachments(id).unwrap().is_empty());
+        assert_eq!(push_ops(&mut a.db, &stale).unwrap().applied, 0);
+        assert!(a.db.list_attachments(id).unwrap().is_empty());
+
+        // A peer op with a path-traversal "hash" is skipped whole.
+        let evil = OpLogEntry {
+            hlc: "1999999999999-000000-evilnode".into(),
+            node_id: "evilnode".into(),
+            entity: "attachments".into(),
+            entity_id: "01ARZ3NDEKTSV4RRFFQ69G5FAP".into(),
+            op: serde_json::json!({
+                "id": "01ARZ3NDEKTSV4RRFFQ69G5FAP", "item_id": id,
+                "blob_hash": "../../etc/passwd", "filename": "evil.pdf",
+                "blob_size": 1, "mime": "application/pdf"
+            }),
+            ts: 1_999_999_999_999,
+        };
+        let r = push_ops(&mut b.db, std::slice::from_ref(&evil)).unwrap();
+        assert_eq!(r.applied, 0);
+        assert!(b.db.list_attachments(id).unwrap().is_empty());
+
+        // Row before item: skipped safely, applies on re-push.
+        let att2 = a.db.insert_attachment(id, &hash, "again.pdf").unwrap();
+        let mut c = Node::new("attc");
+        let latest = all_ops(&a.db)
+            .unwrap()
+            .into_iter()
+            .rfind(|op| op.entity == "attachments" && op.entity_id == att2.id)
+            .unwrap();
+        assert_eq!(
+            push_ops(&mut c.db, std::slice::from_ref(&latest))
+                .unwrap()
+                .applied,
+            0
+        );
+        sync_both(&mut a, &mut c);
+        assert_eq!(c.db.list_attachments(id).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #33 backfill: a pre-change library (annotations and
+    /// attachments in rows only, no ops for them) propagates both
+    /// after the first upgraded open, exactly once — including a
+    /// library that already took the favourites/notes backfill.
+    #[test]
+    fn pre_change_annotations_and_attachments_backfill() {
+        let id = "01ARZ3NDEKTSV4RRFFQ69G5FAQ";
+        let mut a = Node::new("bfilla");
+        a.put(id, "Legacy Highlighted Paper");
+        let path = a._path.clone();
+        drop(a);
+        let hash = blake3::hash(b"legacy pdf").to_hex().to_string();
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO annotations
+                   (id, item_id, chunk_id, page, bbox, text, note, color,
+                    created_at, updated_at, hlc)
+                 VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAR', '{id}', NULL, 0,
+                         '[[1,2,3,4]]', 'legacy highlight', '', 'green', 5, 6, '');
+                 INSERT INTO blobs (hash, size, mime, created_at)
+                 VALUES ('{hash}', 10, 'application/pdf', 5);
+                 INSERT INTO attachments (id, item_id, blob_hash, filename, hlc)
+                 VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAS', '{id}', '{hash}', 'legacy.pdf', '');
+                 DELETE FROM meta
+                  WHERE key = 'sync_annotations_attachments_backfill_v1';"
+            ))
+            .unwrap();
+        }
+        let a = Node {
+            db: LibraryDb::open_rw(&path).unwrap(),
+            _path: path.clone(),
+        };
+        let entities: Vec<String> = all_ops(&a.db)
+            .unwrap()
+            .into_iter()
+            .map(|op| op.entity)
+            .collect();
+        assert_eq!(entities, ["items", "annotations", "attachments"]);
+        drop(a);
+        let mut a = Node {
+            db: LibraryDb::open_rw(&path).unwrap(),
+            _path: path,
+        };
+        assert_eq!(all_ops(&a.db).unwrap().len(), 3, "backfill runs once");
+
+        let mut b = Node::new("bfillb");
+        sync_both(&mut a, &mut b);
+        assert_eq!(
+            b.db.list_annotations(id).unwrap()[0].text,
+            "legacy highlight"
+        );
+        let atts = b.db.list_attachments(id).unwrap();
+        assert_eq!(atts[0].filename, "legacy.pdf");
+        assert_eq!(atts[0].blob_size, Some(10));
+    }
+
     /// Backward/forward compatibility: an old peer's item snapshot
     /// (no rich fields) still replays, and entities this build does
-    /// not know (e.g. a future annotations op) are skipped, never
+    /// not know (e.g. a future feed-settings op) are skipped, never
     /// an error that breaks the batch.
     #[test]
     fn old_snapshots_and_unknown_entities_replay_safely() {
@@ -534,7 +802,7 @@ mod tests {
         let future = OpLogEntry {
             hlc: "1700000000001-000000-futurenode".into(),
             node_id: "futurenode".into(),
-            entity: "annotations".into(),
+            entity: "feed_settings".into(),
             entity_id: "01ARZ3NDEKTSV4RRFFQ69G5FAH".into(),
             op: serde_json::json!({"op": "upsert"}),
             ts: 1_700_000_000_001,

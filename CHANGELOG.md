@@ -7,6 +7,29 @@ All notable changes to Scholara are documented here, following
 ## [Unreleased]
 
 ### Added
+- Annotations and attachment files now sync (issue #33, the rest).
+  Highlights create/edit/delete as their own op-log entity
+  (`annotations`, tombstoned deletes, whole-annotation HLC
+  last-writer-wins; page/bbox/text/comment/colour travel, the local
+  chunk rowid never does), and attachment rows sync the same way
+  (`attachments`: link, rename and unlink, carrying filename, blob
+  hash, size and MIME). The file bytes travel beside the op log in a
+  content-addressed `blobs/` area on the folder, Git and WebDAV
+  transports — deduplicated by BLAKE3 hash, verified against the
+  hash on send and receipt (a corrupt blob is rejected and never
+  stored), capped at 100 MiB per file. A peer that has the row but
+  not yet the bytes shows the attachment as not-downloaded (in the
+  inspector and the CLI sync report's `blobs_*` counts); downloaded
+  PDFs are queued for full-text indexing. The single-file exchange
+  carries rows only — embedding bytes would break older peers'
+  import — and says so in its report. Existing libraries backfill
+  annotations and attachments once on first upgraded open;
+  duplicate merge re-emits moved highlights/attachments and
+  tombstones dropped duplicates. IPC gains
+  `library.attachment.delete` and `library.annotation.delete`.
+  Still local by design: the last-read PDF page, feed settings and
+  the retraction cache. Older peers skip the new op entities and
+  ignore `blobs/`, so mixed groups keep syncing everything else.
 - Favourites, reading state and notes now sync through the group op
   log (issue #33, in part). Starring/unstarring, reading
   status/priority changes and note create/edit/delete each append an
@@ -25,10 +48,7 @@ All notable changes to Scholara are documented here, following
   propagate on the next sync (default state emits nothing, so a
   peer's untouched default cannot erase a real star). Duplicate
   merge re-emits moved notes and a gained star. IPC gains
-  `library.note.delete`. Deliberately still local: the last-read
-  PDF page (high-frequency and per-device), annotations and
-  attachment files (the rest of #33), feed settings and the
-  retraction cache. Older peers skip the new op entities, so mixed
+  `library.note.delete`. Older peers skip the new op entities, so mixed
   groups keep syncing everything else.
 - Multi-tag filter and subcollections. The sidebar tag list is now a
   multi-select: click several tags to keep only papers carrying all of

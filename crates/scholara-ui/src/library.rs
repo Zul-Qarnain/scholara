@@ -154,9 +154,18 @@ impl LibraryStore {
         self.with(|db| db.find_duplicates())
     }
 
-    /// Files attached to an item.
+    /// Files attached to an item, each marked `downloaded` when its
+    /// blob bytes are in this device's store (a synced attachment
+    /// whose file has not arrived shows as not-downloaded).
     pub fn attachments(&self, item_id: &str) -> Result<Vec<Attachment>, DbError> {
-        self.with(|db| db.list_attachments(item_id))
+        let mut attachments = self.with(|db| db.list_attachments(item_id))?;
+        for attachment in &mut attachments {
+            attachment.downloaded = attachment
+                .blob_hash
+                .as_deref()
+                .is_some_and(|hash| self.blob_path(hash).exists());
+        }
+        Ok(attachments)
     }
 
     /// Root of the content-addressed blob store.

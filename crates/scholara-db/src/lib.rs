@@ -12,7 +12,7 @@ use scholara_models::{
     Annotation, Attachment, Collection, CollectionCount, Creator, DuplicateGroup, DuplicateMatch,
     Feed, FullTextHit, Item, ItemFilter, ItemSort, ItemSummary, Note, OpLogEntry, Page,
     SavedSearch, SavedSearchSummary, SearchCondition, SearchField, SearchMatchMode, SearchOperator,
-    SidebarCounts, TagCount, TagOutcome,
+    SidebarCounts, TagCount, TagOutcome, is_blob_hash,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
@@ -176,7 +176,8 @@ CREATE TABLE IF NOT EXISTS attachments (
     id TEXT PRIMARY KEY,
     item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
     blob_hash TEXT REFERENCES blobs(hash) ON DELETE SET NULL,
-    filename TEXT NOT NULL
+    filename TEXT NOT NULL,
+    hlc TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated_at);
 CREATE INDEX IF NOT EXISTS idx_items_type ON items(item_type);
@@ -254,7 +255,8 @@ CREATE TABLE IF NOT EXISTS annotations (
     note TEXT NOT NULL DEFAULT '',
     color TEXT,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    hlc TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS saved_searches (
     id TEXT PRIMARY KEY,
@@ -1002,6 +1004,18 @@ impl LibraryDb {
         ] {
             add_column(&conn, ddl)?;
         }
+        // v9 migration: annotations and attachments sync through the
+        // op log (issue #33 remainder). Each row carries its OWN
+        // last-writer HLC, like notes; existing rows read back with
+        // '' and are backfilled into the op log below, once. The
+        // blob BYTES travel beside the op log (transport `blobs/`),
+        // never inside an op.
+        for ddl in [
+            "ALTER TABLE annotations ADD COLUMN hlc TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE attachments ADD COLUMN hlc TEXT NOT NULL DEFAULT ''",
+        ] {
+            add_column(&conn, ddl)?;
+        }
         // v6 migration: chunks know their PDF page + attachment, so a
         // full-text hit can point at the exact passage.
         for ddl in [
@@ -1050,6 +1064,7 @@ impl LibraryDb {
             vec_enabled,
         };
         db.backfill_sync_state()?;
+        db.backfill_annotations_attachments()?;
         Ok(db)
     }
 
@@ -1155,6 +1170,109 @@ impl LibraryDb {
         }
         tx.execute(
             "INSERT INTO meta (key, value) VALUES ('sync_state_backfill_v1', '1')",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(emitted)
+    }
+
+    /// One-time backfill (issue #33 remainder): libraries written
+    /// before annotations/attachments synced hold them only in rows.
+    /// On the first upgraded open, emit one upsert op per annotation
+    /// and per attachment (with blob size/mime, so peers can show the
+    /// file before its bytes arrive) and stamp each row's HLC. A
+    /// separate flag from `sync_state_backfill_v1`: libraries that
+    /// already took the favourites/notes backfill still need this
+    /// one. Unlike favourites there is no "default" annotation or
+    /// attachment, so every row emits — if both peers backfill the
+    /// same row, LWW picks one identical snapshot. Guarded by a
+    /// `meta` flag; a fresh library just sets it.
+    fn backfill_annotations_attachments(&mut self) -> Result<usize, DbError> {
+        let done: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'sync_annotations_attachments_backfill_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if done.is_some() {
+            return Ok(0);
+        }
+        let annotations: Vec<Annotation> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, item_id, page, bbox, text, note, color, created_at, updated_at
+                 FROM annotations ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(Annotation {
+                    id: r.get(0)?,
+                    item_id: r.get(1)?,
+                    // Local rowid: never in an op snapshot.
+                    chunk_id: None,
+                    page: r.get(2)?,
+                    bbox: r.get(3)?,
+                    text: r.get(4)?,
+                    note: r.get(5)?,
+                    color: r.get(6)?,
+                    created_at: r.get(7)?,
+                    updated_at: r.get(8)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let attachments: Vec<Attachment> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT a.id, a.item_id, a.blob_hash, a.filename, b.size, b.mime
+                 FROM attachments a LEFT JOIN blobs b ON b.hash = a.blob_hash
+                 ORDER BY a.id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(Attachment {
+                    id: r.get(0)?,
+                    item_id: r.get(1)?,
+                    blob_hash: r.get(2)?,
+                    filename: r.get(3)?,
+                    blob_size: r.get(4)?,
+                    mime: r.get(5)?,
+                    downloaded: false,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut emitted = 0usize;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for ann in &annotations {
+            let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+            tx.execute(
+                "UPDATE annotations SET hlc = ?2 WHERE id = ?1",
+                params![ann.id, hlc],
+            )?;
+            tx.execute(
+                "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+                 VALUES (?1,?2,'annotations',?3,?4,?5)",
+                params![hlc, self.node_id, ann.id, serde_json::to_string(ann)?, ms],
+            )?;
+            emitted += 1;
+        }
+        for att in &attachments {
+            let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+            tx.execute(
+                "UPDATE attachments SET hlc = ?2 WHERE id = ?1",
+                params![att.id, hlc],
+            )?;
+            tx.execute(
+                "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+                 VALUES (?1,?2,'attachments',?3,?4,?5)",
+                params![hlc, self.node_id, att.id, serde_json::to_string(att)?, ms],
+            )?;
+            emitted += 1;
+        }
+        tx.execute(
+            "INSERT INTO meta (key, value)
+             VALUES ('sync_annotations_attachments_backfill_v1', '1')",
             [],
         )?;
         tx.commit()?;
@@ -1576,13 +1694,26 @@ impl LibraryDb {
                 |r| r.get(0),
             )
             .optional()?;
-        if exists.is_none() {
-            std::fs::copy(src, &path)?;
+        // A `blobs` row alone is not the bytes: a synced attachment
+        // creates the row (size/mime) before its blob file arrives,
+        // and a placeholder size of 0 must heal here. The file is
+        // stored whenever it is missing or the wrong size; only a
+        // present, right-sized file is a dedup hit.
+        let file_ok = std::fs::metadata(&path)
+            .map(|m| m.len() == size as u64)
+            .unwrap_or(false);
+        if exists.is_none() || !file_ok {
+            if !file_ok {
+                std::fs::copy(src, &path)?;
+            }
             self.conn.execute(
-                "INSERT INTO blobs (hash, size, mime, created_at) VALUES (?1,?2,'application/pdf',?3)",
+                "INSERT INTO blobs (hash, size, mime, created_at)
+                 VALUES (?1,?2,'application/pdf',?3)
+                 ON CONFLICT(hash) DO UPDATE SET size = excluded.size,
+                   mime = COALESCE(blobs.mime, excluded.mime)",
                 params![hash, size, now_ms()],
             )?;
-            Ok((hash, true))
+            Ok((hash, !file_ok))
         } else {
             Ok((hash, false))
         }
@@ -1601,11 +1732,15 @@ impl LibraryDb {
         }
     }
 
-    /// Record an attachment row for an item.
+    /// Record an attachment row for an item, appending an
+    /// `attachments` op carrying the full snapshot (filename, blob
+    /// hash, size, mime) in the same transaction so the attachment
+    /// syncs (issue #33). The blob BYTES travel beside the op log
+    /// through the transport's `blobs/` area; a peer that has the
+    /// row but not yet the bytes shows it as not-downloaded.
     ///
     /// The blob must already exist in `blobs` (see [`Self::ingest_blob`]) —
-    /// the `blob_hash` foreign key is enforced. No `op_log` row is appended:
-    /// an attachment is local metadata pointing at the blob store.
+    /// the `blob_hash` foreign key is enforced.
     pub fn insert_attachment(
         &mut self,
         item_id: &str,
@@ -1613,23 +1748,64 @@ impl LibraryDb {
         filename: &str,
     ) -> Result<Attachment, DbError> {
         let id = ulid::Ulid::new().to_string();
-        self.conn.execute(
-            "INSERT INTO attachments (id, item_id, blob_hash, filename) VALUES (?1,?2,?3,?4)",
-            params![id, item_id, blob_hash, filename],
-        )?;
-        Ok(Attachment {
+        let (blob_size, mime): (Option<i64>, Option<String>) = self
+            .conn
+            .query_row(
+                "SELECT size, mime FROM blobs WHERE hash = ?1",
+                params![blob_hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .map(|(size, mime)| (Some(size), mime))
+            .unwrap_or((None, None));
+        let attachment = Attachment {
             id,
             item_id: item_id.to_owned(),
             blob_hash: Some(blob_hash.to_owned()),
             filename: filename.to_owned(),
-        })
+            blob_size,
+            mime,
+            downloaded: false,
+        };
+        let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO attachments (id, item_id, blob_hash, filename, hlc)
+             VALUES (?1,?2,?3,?4,?5)",
+            params![
+                attachment.id,
+                attachment.item_id,
+                attachment.blob_hash,
+                attachment.filename,
+                hlc
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+             VALUES (?1,?2,'attachments',?3,?4,?5)",
+            params![
+                hlc,
+                self.node_id,
+                attachment.id,
+                serde_json::to_string(&attachment)?,
+                ms
+            ],
+        )?;
+        tx.commit()?;
+        Ok(attachment)
     }
 
-    /// All attachments of an item, oldest first.
+    /// All attachments of an item, oldest first. `downloaded` is
+    /// left `false`: only a caller that knows the storage root can
+    /// answer it (see [`Attachment`]).
     pub fn list_attachments(&self, item_id: &str) -> Result<Vec<Attachment>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, item_id, blob_hash, filename FROM attachments WHERE item_id = ?1
-             ORDER BY filename COLLATE NOCASE, id",
+            "SELECT a.id, a.item_id, a.blob_hash, a.filename, b.size, b.mime
+             FROM attachments a LEFT JOIN blobs b ON b.hash = a.blob_hash
+             WHERE a.item_id = ?1
+             ORDER BY a.filename COLLATE NOCASE, a.id",
         )?;
         let rows = stmt
             .query_map(params![item_id], |r| {
@@ -1638,10 +1814,145 @@ impl LibraryDb {
                     item_id: r.get(1)?,
                     blob_hash: r.get(2)?,
                     filename: r.get(3)?,
+                    blob_size: r.get(4)?,
+                    mime: r.get(5)?,
+                    downloaded: false,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Rename one attachment, appending a fresh `attachments`
+    /// snapshot op so the new filename syncs (whole-row LWW, like
+    /// notes). Returns the updated row, or `None` for an unknown id
+    /// (no op then: nothing here to rename).
+    pub fn rename_attachment(
+        &mut self,
+        id: &str,
+        filename: &str,
+    ) -> Result<Option<Attachment>, DbError> {
+        let current: Option<Attachment> = self
+            .conn
+            .query_row(
+                "SELECT a.id, a.item_id, a.blob_hash, a.filename, b.size, b.mime
+                 FROM attachments a LEFT JOIN blobs b ON b.hash = a.blob_hash
+                 WHERE a.id = ?1",
+                params![id],
+                |r| {
+                    Ok(Attachment {
+                        id: r.get(0)?,
+                        item_id: r.get(1)?,
+                        blob_hash: r.get(2)?,
+                        filename: r.get(3)?,
+                        blob_size: r.get(4)?,
+                        mime: r.get(5)?,
+                        downloaded: false,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(mut attachment) = current else {
+            return Ok(None);
+        };
+        attachment.filename = filename.to_owned();
+        let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE attachments SET filename = ?2, hlc = ?3 WHERE id = ?1",
+            params![id, filename, hlc],
+        )?;
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+             VALUES (?1,?2,'attachments',?3,?4,?5)",
+            params![
+                hlc,
+                self.node_id,
+                id,
+                serde_json::to_string(&attachment)?,
+                ms
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Some(attachment))
+    }
+
+    /// Delete one attachment row, appending an `attachments`
+    /// tombstone op in the same transaction so the delete syncs and
+    /// beats older upserts on replay (issue #33). The blob bytes and
+    /// `blobs` row stay: the store is append-only and another item
+    /// (or a peer) may still reference the same hash. Returns true
+    /// when a row was removed; an unknown id is a no-op with no op.
+    pub fn delete_attachment(&mut self, id: &str) -> Result<bool, DbError> {
+        let row: Option<(String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT item_id, blob_hash FROM attachments WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((item_id, blob_hash)) = row else {
+            return Ok(false);
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM attachments WHERE id = ?1", params![id])?;
+        Self::unlink_blob_if_unreferenced(&tx, &item_id, blob_hash.as_deref())?;
+        Self::emit_attachment_delete(
+            &tx,
+            &self.hlc,
+            &self.node_id,
+            id,
+            &item_id,
+            blob_hash.as_deref(),
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Drop the `item_blobs` link when no attachment of the item
+    /// references the hash any more.
+    fn unlink_blob_if_unreferenced(
+        tx: &Transaction,
+        item_id: &str,
+        blob_hash: Option<&str>,
+    ) -> Result<(), DbError> {
+        if let Some(hash) = blob_hash {
+            tx.execute(
+                "DELETE FROM item_blobs WHERE item_id = ?1 AND hash = ?2
+                 AND NOT EXISTS (SELECT 1 FROM attachments
+                                 WHERE item_id = ?1 AND blob_hash = ?2)",
+                params![item_id, hash],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Append an `attachments` tombstone op inside `tx` (shared by
+    /// local delete and duplicate merge, where the row is already
+    /// gone by SQL).
+    fn emit_attachment_delete(
+        tx: &Transaction,
+        hlc_state: &Mutex<HlcState>,
+        node_id: &str,
+        id: &str,
+        item_id: &str,
+        blob_hash: Option<&str>,
+    ) -> Result<(), DbError> {
+        let (hlc, ms) = Self::next_hlc(hlc_state, node_id);
+        let op = serde_json::json!({
+            "op": "delete", "id": id, "item_id": item_id, "blob_hash": blob_hash
+        });
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+             VALUES (?1,?2,'attachments',?3,?4,?5)",
+            params![hlc, node_id, id, op.to_string(), ms],
+        )?;
+        Ok(())
     }
 
     /// Link an ingested blob hash to an item (idempotent).
@@ -2935,6 +3246,228 @@ impl LibraryDb {
                 self.observe_hlc(&entry.hlc);
                 Ok(applied)
             }
+            // Annotations / attachments (issue #33 remainder): same
+            // shape as notes — own row HLC, whole-snapshot LWW,
+            // tombstone deletes, trashed item preserved, missing
+            // item recorded-but-skipped so re-push after the item
+            // lands applies it. Older peers skip both entities via
+            // the `_` arm.
+            "annotations" => {
+                let is_delete =
+                    entry.op.get("op").and_then(serde_json::Value::as_str) == Some("delete");
+                let cur: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT hlc FROM annotations WHERE id = ?1",
+                        params![entry.entity_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if cur.as_deref().is_some_and(|h| entry.hlc.as_str() <= h) {
+                    return Ok(false);
+                }
+                if !is_delete {
+                    let deleted_after: bool = self.conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM op_log
+                         WHERE entity = 'annotations' AND entity_id = ?1 AND hlc > ?2
+                           AND json_extract(op, '$.op') = 'delete')",
+                        params![entry.entity_id, entry.hlc],
+                        |r| r.get(0),
+                    )?;
+                    if deleted_after {
+                        return Ok(false);
+                    }
+                }
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mut applied = true;
+                if is_delete {
+                    tx.execute(
+                        "DELETE FROM annotations WHERE id = ?1",
+                        params![entry.entity_id],
+                    )?;
+                } else {
+                    let ann: Annotation =
+                        serde_json::from_value(entry.op.clone()).map_err(DbError::OpEncode)?;
+                    if ann.id != entry.entity_id {
+                        return Ok(false);
+                    }
+                    let item_exists: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1)",
+                        params![ann.item_id],
+                        |r| r.get(0),
+                    )?;
+                    if item_exists {
+                        // `chunk_id` is a local indexing rowid and
+                        // never travels: a fresh row lands with NULL,
+                        // an existing row keeps its local grounding.
+                        tx.execute(
+                            "INSERT INTO annotations
+                                 (id, item_id, chunk_id, page, bbox, text, note, color,
+                                  created_at, updated_at, hlc)
+                             VALUES (?1,?2,NULL,?3,?4,?5,?6,?7,?8,?9,?10)
+                             ON CONFLICT(id) DO UPDATE SET
+                               item_id = excluded.item_id,
+                               page = excluded.page,
+                               bbox = excluded.bbox,
+                               text = excluded.text,
+                               note = excluded.note,
+                               color = excluded.color,
+                               created_at = excluded.created_at,
+                               updated_at = excluded.updated_at,
+                               hlc = excluded.hlc",
+                            params![
+                                ann.id,
+                                ann.item_id,
+                                ann.page,
+                                ann.bbox,
+                                ann.text,
+                                ann.note,
+                                ann.color,
+                                ann.created_at,
+                                ann.updated_at,
+                                entry.hlc
+                            ],
+                        )?;
+                    } else {
+                        applied = false;
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+                     VALUES (?1,?2,'annotations',?3,?4,?5) ON CONFLICT(hlc) DO NOTHING",
+                    params![
+                        entry.hlc,
+                        entry.node_id,
+                        entry.entity_id,
+                        serde_json::to_string(&entry.op)?,
+                        entry.ts
+                    ],
+                )?;
+                tx.commit()?;
+                self.observe_hlc(&entry.hlc);
+                Ok(applied)
+            }
+            "attachments" => {
+                let is_delete =
+                    entry.op.get("op").and_then(serde_json::Value::as_str) == Some("delete");
+                let cur: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT hlc FROM attachments WHERE id = ?1",
+                        params![entry.entity_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if cur.as_deref().is_some_and(|h| entry.hlc.as_str() <= h) {
+                    return Ok(false);
+                }
+                if !is_delete {
+                    let deleted_after: bool = self.conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM op_log
+                         WHERE entity = 'attachments' AND entity_id = ?1 AND hlc > ?2
+                           AND json_extract(op, '$.op') = 'delete')",
+                        params![entry.entity_id, entry.hlc],
+                        |r| r.get(0),
+                    )?;
+                    if deleted_after {
+                        return Ok(false);
+                    }
+                }
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mut applied = true;
+                if is_delete {
+                    let row: Option<(String, Option<String>)> = tx
+                        .query_row(
+                            "SELECT item_id, blob_hash FROM attachments WHERE id = ?1",
+                            params![entry.entity_id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    tx.execute(
+                        "DELETE FROM attachments WHERE id = ?1",
+                        params![entry.entity_id],
+                    )?;
+                    if let Some((item_id, blob_hash)) = row {
+                        Self::unlink_blob_if_unreferenced(&tx, &item_id, blob_hash.as_deref())?;
+                    }
+                    // The blob bytes/`blobs` row stay (append-only
+                    // store; another item may share the hash).
+                } else {
+                    let att: Attachment =
+                        serde_json::from_value(entry.op.clone()).map_err(DbError::OpEncode)?;
+                    if att.id != entry.entity_id {
+                        return Ok(false);
+                    }
+                    // A peer-supplied hash reaches filesystem paths
+                    // and URLs later: only a well-formed digest may
+                    // be stored. A malformed one skips the op, it
+                    // never fails the batch.
+                    if att.blob_hash.as_deref().is_some_and(|h| !is_blob_hash(h)) {
+                        return Ok(false);
+                    }
+                    let item_exists: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1)",
+                        params![att.item_id],
+                        |r| r.get(0),
+                    )?;
+                    if item_exists {
+                        if let Some(hash) = &att.blob_hash {
+                            // Placeholder blob row: size/mime are
+                            // known from the op, the bytes may not
+                            // have arrived yet (not-downloaded). A
+                            // real size never regresses to 0.
+                            tx.execute(
+                                "INSERT INTO blobs (hash, size, mime, created_at)
+                                 VALUES (?1,?2,?3,?4)
+                                 ON CONFLICT(hash) DO UPDATE SET
+                                   size = MAX(blobs.size, excluded.size),
+                                   mime = COALESCE(blobs.mime, excluded.mime)",
+                                params![
+                                    hash,
+                                    att.blob_size.unwrap_or(0).max(0),
+                                    att.mime,
+                                    entry.ts
+                                ],
+                            )?;
+                            tx.execute(
+                                "INSERT INTO item_blobs (item_id, hash) VALUES (?1,?2)
+                                 ON CONFLICT DO NOTHING",
+                                params![att.item_id, hash],
+                            )?;
+                        }
+                        tx.execute(
+                            "INSERT INTO attachments (id, item_id, blob_hash, filename, hlc)
+                             VALUES (?1,?2,?3,?4,?5)
+                             ON CONFLICT(id) DO UPDATE SET
+                               item_id = excluded.item_id,
+                               blob_hash = excluded.blob_hash,
+                               filename = excluded.filename,
+                               hlc = excluded.hlc",
+                            params![att.id, att.item_id, att.blob_hash, att.filename, entry.hlc],
+                        )?;
+                    } else {
+                        applied = false;
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+                     VALUES (?1,?2,'attachments',?3,?4,?5) ON CONFLICT(hlc) DO NOTHING",
+                    params![
+                        entry.hlc,
+                        entry.node_id,
+                        entry.entity_id,
+                        serde_json::to_string(&entry.op)?,
+                        entry.ts
+                    ],
+                )?;
+                tx.commit()?;
+                self.observe_hlc(&entry.hlc);
+                Ok(applied)
+            }
             _ => Ok(false),
         }
     }
@@ -3147,8 +3680,10 @@ impl LibraryDb {
     /// Every attachment with a blob, for indexing backfill.
     pub fn list_all_attachments(&self) -> Result<Vec<Attachment>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT a.id, a.item_id, a.blob_hash, a.filename FROM attachments a
+            "SELECT a.id, a.item_id, a.blob_hash, a.filename, b.size, b.mime
+             FROM attachments a
              JOIN items i ON i.id = a.item_id AND i.deleted = 0
+             LEFT JOIN blobs b ON b.hash = a.blob_hash
              WHERE a.blob_hash IS NOT NULL ORDER BY a.id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -3157,6 +3692,9 @@ impl LibraryDb {
                 item_id: r.get(1)?,
                 blob_hash: r.get(2)?,
                 filename: r.get(3)?,
+                blob_size: r.get(4)?,
+                mime: r.get(5)?,
+                downloaded: false,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -3394,8 +3932,9 @@ impl LibraryDb {
     ///
     /// The merged item and the trash both enter the op log, so group
     /// sync sees the merge. Moved notes and a gained favourite emit
-    /// their own ops too (issue #33); annotations/attachments do not
-    /// sync yet, so their move is still local-only. The kept
+    /// their own ops too (issue #33), as do moved annotations and
+    /// attachments (a dropped duplicate attachment emits its
+    /// tombstone). The kept
     /// record's reading state wins; the dropped record's is lost
     /// with its trash op.
     pub fn merge_items(
@@ -3456,6 +3995,13 @@ impl LibraryDb {
         // State that must move with its own sync op: the dropped
         // record's notes, and whether the merge stars the kept one.
         let moved_notes = self.list_notes(drop_id)?;
+        let moved_annotations = self.list_annotations(drop_id)?;
+        let drop_attachments = self.list_attachments(drop_id)?;
+        let keep_hashes: std::collections::HashSet<Option<String>> = self
+            .list_attachments(keep_id)?
+            .into_iter()
+            .map(|a| a.blob_hash)
+            .collect();
         let keep_was_favorite = self.is_favorite(keep_id)?;
         let merged_favorite = keep_was_favorite || self.is_favorite(drop_id)?;
         merged.updated_at = now_millis;
@@ -3511,6 +4057,55 @@ impl LibraryDb {
             let mut moved = note.clone();
             moved.item_id = keep_id.to_owned();
             self.upsert_note(&moved)?;
+        }
+        // Same for moved annotations (chunk grounding stays local).
+        for ann in &moved_annotations {
+            let mut moved = ann.clone();
+            moved.item_id = keep_id.to_owned();
+            self.upsert_annotation(&moved)?;
+        }
+        // Attachments: moved ones re-emit under the kept record;
+        // ones dropped as duplicates of a blob the kept record
+        // already has emit their tombstone, so peers drop them too
+        // instead of resurrecting them under the trashed record.
+        for att in &drop_attachments {
+            if att.blob_hash.is_some() && keep_hashes.contains(&att.blob_hash) {
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                Self::emit_attachment_delete(
+                    &tx,
+                    &self.hlc,
+                    &self.node_id,
+                    &att.id,
+                    drop_id,
+                    att.blob_hash.as_deref(),
+                )?;
+                tx.commit()?;
+            } else {
+                let mut moved = att.clone();
+                moved.item_id = keep_id.to_owned();
+                let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "UPDATE attachments SET hlc = ?2 WHERE id = ?1",
+                    params![moved.id, hlc],
+                )?;
+                tx.execute(
+                    "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+                     VALUES (?1,?2,'attachments',?3,?4,?5)",
+                    params![
+                        hlc,
+                        self.node_id,
+                        moved.id,
+                        serde_json::to_string(&moved)?,
+                        ms
+                    ],
+                )?;
+                tx.commit()?;
+            }
         }
         self.delete_item(drop_id, now_millis)?;
         Ok(merged)
@@ -4718,34 +5313,85 @@ impl LibraryDb {
         Ok(true)
     }
 
-    /// Insert or replace a PDF highlight / annotation.
-    pub fn upsert_annotation(&mut self, ann: &Annotation) -> Result<(), DbError> {
-        self.conn.execute(
+    /// Insert or replace a PDF highlight / annotation, appending an
+    /// `annotations` op carrying the full snapshot in the same
+    /// transaction so highlights sync (issue #33). Concurrent edits
+    /// resolve whole-annotation LWW by HLC on replay. The snapshot's
+    /// `chunk_id` is nulled — chunk ids are local indexing rowids —
+    /// while the local row keeps the caller's. An existing
+    /// annotation keeps its original `created_at`, and the snapshot
+    /// carries that stamp so peers converge on it; `item_id` may
+    /// move (duplicate merge). The item must exist (foreign key); a
+    /// trashed item is fine, restore revives the highlight with it.
+    pub fn upsert_annotation(&mut self, ann: &Annotation) -> Result<OpLogEntry, DbError> {
+        let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let created_at: i64 = tx
+            .query_row(
+                "SELECT created_at FROM annotations WHERE id = ?1",
+                params![ann.id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(ann.created_at);
+        let effective = Annotation {
+            created_at,
+            ..ann.clone()
+        };
+        tx.execute(
             "INSERT INTO annotations
-                 (id, item_id, chunk_id, page, bbox, text, note, color, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                 (id, item_id, chunk_id, page, bbox, text, note, color, created_at, updated_at, hlc)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT(id) DO UPDATE SET
+               item_id = excluded.item_id,
                chunk_id = excluded.chunk_id,
                page = excluded.page,
                bbox = excluded.bbox,
                text = excluded.text,
                note = excluded.note,
                color = excluded.color,
-               updated_at = excluded.updated_at",
+               updated_at = excluded.updated_at,
+               hlc = excluded.hlc",
             params![
-                ann.id,
-                ann.item_id,
-                ann.chunk_id,
-                ann.page,
-                ann.bbox,
-                ann.text,
-                ann.note,
-                ann.color,
-                ann.created_at,
-                ann.updated_at
+                effective.id,
+                effective.item_id,
+                effective.chunk_id,
+                effective.page,
+                effective.bbox,
+                effective.text,
+                effective.note,
+                effective.color,
+                effective.created_at,
+                effective.updated_at,
+                hlc
             ],
         )?;
-        Ok(())
+        let snapshot = Annotation {
+            chunk_id: None,
+            ..effective.clone()
+        };
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+             VALUES (?1,?2,'annotations',?3,?4,?5)",
+            params![
+                hlc,
+                self.node_id,
+                effective.id,
+                serde_json::to_string(&snapshot)?,
+                ms
+            ],
+        )?;
+        tx.commit()?;
+        Ok(OpLogEntry {
+            hlc,
+            node_id: self.node_id.clone(),
+            entity: "annotations".to_owned(),
+            entity_id: effective.id.clone(),
+            op: serde_json::to_value(&snapshot)?,
+            ts: ms,
+        })
     }
 
     /// All annotations for an item, in page order.
@@ -4774,12 +5420,35 @@ impl LibraryDb {
         Ok(rows)
     }
 
-    /// Delete one annotation. Returns true when a row was removed.
+    /// Delete one annotation, appending an `annotations` tombstone
+    /// op in the same transaction so the delete syncs and beats
+    /// older upserts on replay (issue #33). Returns true when a row
+    /// was removed; deleting an unknown id is a no-op with no op.
     pub fn delete_annotation(&mut self, id: &str) -> Result<bool, DbError> {
-        let n = self
+        let item_id: Option<String> = self
             .conn
-            .execute("DELETE FROM annotations WHERE id = ?1", params![id])?;
-        Ok(n > 0)
+            .query_row(
+                "SELECT item_id FROM annotations WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(item_id) = item_id else {
+            return Ok(false);
+        };
+        let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM annotations WHERE id = ?1", params![id])?;
+        let op = serde_json::json!({"op": "delete", "id": id, "item_id": item_id});
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+             VALUES (?1,?2,'annotations',?3,?4,?5)",
+            params![hlc, self.node_id, id, op.to_string(), ms],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 }
 
@@ -6147,6 +6816,24 @@ mod tests {
         })
         .unwrap();
         db.set_favorite(&drop.id, true).unwrap();
+        db.upsert_annotation(&Annotation {
+            id: ulid::Ulid::new().to_string(),
+            item_id: drop.id.clone(),
+            chunk_id: None,
+            page: Some(1),
+            bbox: "[[1,2,3,4]]".into(),
+            text: "highlight".into(),
+            note: String::new(),
+            color: None,
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+        let src = t.path.with_extension("merge.pdf");
+        std::fs::write(&src, b"%PDF-1.4 merge fake").unwrap();
+        let root = t.path.with_extension("merge-blobstore");
+        let (hash, _) = db.ingest_blob(&src, &root).unwrap();
+        db.insert_attachment(&drop.id, &hash, "merge.pdf").unwrap();
 
         let merged = db.merge_items(&keep.id, &drop.id, 2_000).unwrap();
         assert_eq!(
@@ -6169,6 +6856,20 @@ mod tests {
             ops.iter()
                 .any(|op| op.entity == "notes" && op.op["item_id"] == keep.id.as_str())
         );
+        // Moved annotation + attachment re-emit under the kept
+        // record too (issue #33 remainder).
+        assert_eq!(db.list_annotations(&keep.id).unwrap().len(), 1);
+        assert_eq!(db.list_attachments(&keep.id).unwrap().len(), 1);
+        assert!(
+            ops.iter()
+                .any(|op| op.entity == "annotations" && op.op["item_id"] == keep.id.as_str())
+        );
+        assert!(
+            ops.iter()
+                .any(|op| op.entity == "attachments" && op.op["item_id"] == keep.id.as_str())
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_dir_all(&root);
         assert!(db.get_item(&drop.id).unwrap().unwrap().deleted);
         assert!(db.find_duplicates().unwrap().is_empty());
         assert!(db.merge_items(&keep.id, &keep.id, 3_000).is_err());

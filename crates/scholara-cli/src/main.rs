@@ -566,7 +566,7 @@ impl Writer {
         transport: &str,
         remote: &str,
         branch: &str,
-    ) -> Result<(u64, u64, u64), String> {
+    ) -> Result<serde_json::Value, String> {
         // WebDAV credentials ride the environment, never the op log.
         let dav_user = std::env::var("SCHOLARA_WEBDAV_USERNAME").unwrap_or_default();
         let dav_pass = std::env::var("SCHOLARA_WEBDAV_PASSWORD").unwrap_or_default();
@@ -586,11 +586,7 @@ impl Writer {
                     )
                     .await
                     .map_err(|e| e.to_string())?;
-                Ok((
-                    v["applied"].as_u64().unwrap_or(0),
-                    v["skipped"].as_u64().unwrap_or(0),
-                    v["exported"].as_u64().unwrap_or(0),
-                ))
+                Ok(v)
             }
             Writer::Local(e) => {
                 let outcome = match transport {
@@ -614,11 +610,16 @@ impl Writer {
                     }
                     _ => e.sync_ops(path).map_err(|e| e.to_string())?,
                 };
-                Ok((
-                    outcome.applied as u64,
-                    outcome.skipped as u64,
-                    outcome.exported as u64,
-                ))
+                Ok(serde_json::json!({
+                    "applied": outcome.applied,
+                    "skipped": outcome.skipped,
+                    "exported": outcome.exported,
+                    "blobs_uploaded": outcome.blobs_uploaded,
+                    "blobs_downloaded": outcome.blobs_downloaded,
+                    "blobs_missing": outcome.blobs_missing,
+                    "blobs_rejected": outcome.blobs_rejected,
+                    "blobs_skipped_too_large": outcome.blobs_skipped_too_large,
+                }))
             }
         }
     }
@@ -1948,15 +1949,18 @@ async fn main() {
             }
             let mut writer = open_writer(&ctx).await;
             match writer.sync(&path, &transport, &remote, &branch).await {
-                Ok((applied, skipped, exported)) => println!(
-                    "{}",
-                    serde_json::json!({
-                        "transport": transport,
-                        "applied": applied,
-                        "skipped": skipped,
-                        "exported": exported,
-                    })
-                ),
+                Ok(mut report) => {
+                    report["transport"] = serde_json::json!(transport);
+                    // The single file carries no attachment bytes:
+                    // say so where the user reads the result, not
+                    // only in the docs.
+                    if transport == "file" && report["blobs_missing"].as_u64().unwrap_or(0) > 0 {
+                        report["note"] = serde_json::json!(
+                            "the file transport syncs attachment rows only;                              sync via folder, git or webdav to fetch the files"
+                        );
+                    }
+                    println!("{report}");
+                }
                 Err(e) => {
                     eprintln!("sync: {e}");
                     std::process::exit(1);
@@ -2354,7 +2358,7 @@ fn group_readme(remote: &str, branch: &str) -> String {
         "# The Scholara group\n\nThis repository is the shared operation log of the group. Every member's\nlibrary writes its changes here, and every member reads the others'\nchanges from here. The log is a set of append-only batches under `ops/`,\none file per batch, so two members never write the same file and a merge\nis never a real conflict.\n\nThe merge rule is last writer wins, per field, with tombstones for\ndeletions — the same rule the desktop app and the daemon use.\n\n## Joining\n\n```bash\ngit clone {remote} papers-group\n\
 scholara --db library.sqlite sync papers-group \\\n\
     --transport git --remote {remote} --branch {branch}\n\
-```\n\nIn the app, the same thing: **Sync** -> **Git repository**, the local\nclone, the remote and the branch. The connection is remembered on the\ndevice, so the next sync is one click.\n\n## What is not in here\n\nThe operation log only. The papers' PDFs and images stay on the machine\nthat has them: the log carries the references, not the bytes.\n"
+```\n\nIn the app, the same thing: **Sync** -> **Git repository**, the local\nclone, the remote and the branch. The connection is remembered on the\ndevice, so the next sync is one click.\n\n## What is in here\n\nThe operation log under `ops/` (papers, notes, highlights, attachment\nrows) and the attachment files themselves under `blobs/`, named by\ntheir content hash and verified on receipt. A member whose sync has\nnot fetched a file yet sees its attachment as not-downloaded.\n"
     )
 }
 

@@ -6507,6 +6507,7 @@ name = "scholara-sync"
 version = "0.1.0-alpha.5"
 dependencies = [
  "axum",
+ "blake3",
  "reqwest",
  "rusqlite",
  "scholara-db",
@@ -6514,6 +6515,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
 ]
 
 [[package]]

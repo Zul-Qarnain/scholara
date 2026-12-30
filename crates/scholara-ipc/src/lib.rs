@@ -9,7 +9,8 @@
 //! `library.collections.upsert`, `library.collections.delete`,
 //! `library.duplicates`, `library.annotation.upsert`, `library.annotations.list`, `library.item_chunks`,
 //! `library.favorite.set`, `library.note.upsert`, `library.note.delete`,
-//! `library.attachment.add`,
+//! `library.attachment.add`, `library.attachment.delete`,
+//! `library.annotation.delete`,
 //! `library.add_by_identifier`, `library.add_pdf`,
 //! `library.sync.run`, `library.subscribe` (after the ack, the
 //! server streams `{"jsonrpc":"2.0","method":"event","params":{...}}`
@@ -299,6 +300,8 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         "library.note.upsert" => note_upsert_frame(req, engine).await,
         "library.note.delete" => note_delete_frame(req, engine).await,
         "library.attachment.add" => attachment_add_frame(req, engine).await,
+        "library.attachment.delete" => attachment_delete_frame(req, engine).await,
+        "library.annotation.delete" => annotation_delete_frame(req, engine).await,
         "library.add_by_identifier" => add_by_identifier_frame(req, engine).await,
         "library.add_pdf" => add_pdf_frame(req, engine).await,
         "library.saved_searches.list"
@@ -695,6 +698,45 @@ async fn attachment_add_frame(
     let res = tokio::task::spawn_blocking(move || eng.attach_pdf(&item_id, &path)).await;
     Ok(match res {
         Ok(Ok(attachment)) => ok(&req.id, serde_json::json!({"attachment": attachment})),
+        Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for `library.attachment.delete`: params `{id}`,
+/// result `{deleted}`. The tombstone syncs through the op log; the
+/// blob bytes stay in the append-only store.
+async fn attachment_delete_frame(
+    req: &RpcRequest,
+    engine: &Arc<AppEngine>,
+) -> Result<Vec<u8>, IpcError> {
+    let Some(id) = req.params.get("id").and_then(Value::as_str) else {
+        return Ok(bad_params(&req.id, "need id"));
+    };
+    let id = id.to_owned();
+    let eng = Arc::clone(engine);
+    let res = tokio::task::spawn_blocking(move || eng.delete_attachment(&id)).await;
+    Ok(match res {
+        Ok(Ok(deleted)) => ok(&req.id, serde_json::json!({"deleted": deleted})),
+        Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for `library.annotation.delete`: params `{id}`,
+/// result `{deleted}`. The tombstone syncs through the op log.
+async fn annotation_delete_frame(
+    req: &RpcRequest,
+    engine: &Arc<AppEngine>,
+) -> Result<Vec<u8>, IpcError> {
+    let Some(id) = req.params.get("id").and_then(Value::as_str) else {
+        return Ok(bad_params(&req.id, "need id"));
+    };
+    let id = id.to_owned();
+    let eng = Arc::clone(engine);
+    let res = tokio::task::spawn_blocking(move || eng.delete_annotation(&id)).await;
+    Ok(match res {
+        Ok(Ok(deleted)) => ok(&req.id, serde_json::json!({"deleted": deleted})),
         Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
         Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
     })
@@ -1184,6 +1226,11 @@ async fn sync_run_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
                 "applied": outcome.applied,
                 "skipped": outcome.skipped,
                 "exported": outcome.exported,
+                "blobs_uploaded": outcome.blobs_uploaded,
+                "blobs_downloaded": outcome.blobs_downloaded,
+                "blobs_missing": outcome.blobs_missing,
+                "blobs_rejected": outcome.blobs_rejected,
+                "blobs_skipped_too_large": outcome.blobs_skipped_too_large,
                 "transport": transport
             }),
         ),
@@ -1446,15 +1493,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res["attachment"]["filename"], "paper.pdf");
+        assert_eq!(res["attachment"]["downloaded"], true);
+        let attachment_id = res["attachment"]["id"].as_str().unwrap().to_owned();
 
         let ops = dir.join("ops.jsonl");
         let res = c
             .request("library.sync.run", json!({"path": ops.to_str().unwrap()}))
             .await
             .unwrap();
-        // Item + favourite + note upsert + note tombstone all export
-        // (issue #33).
-        assert_eq!(res["exported"].as_u64(), Some(4));
+        // Item + favourite + note upsert + note tombstone +
+        // attachment row all export (issue #33). The single file
+        // carries no blob bytes, and the report says the one
+        // attachment is present locally (nothing missing here).
+        assert_eq!(res["exported"].as_u64(), Some(5));
+        assert_eq!(res["blobs_missing"].as_u64(), Some(0));
+
+        // Attachment + annotation deletes over IPC (tombstones sync).
+        let ann_id = ulid::Ulid::new().to_string();
+        let res = c
+            .request(
+                "library.annotation.upsert",
+                json!({
+                    "annotation": {
+                        "id": ann_id, "item_id": item.id, "chunk_id": null,
+                        "page": 0, "bbox": "[[1,2,3,4]]", "text": "claim",
+                        "note": "", "color": "yellow",
+                        "created_at": 0, "updated_at": 0
+                    },
+                    "now_millis": 1_700_000_000_000_i64
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["saved"], true);
+        let res = c
+            .request("library.annotation.delete", json!({"id": ann_id}))
+            .await
+            .unwrap();
+        assert_eq!(res["deleted"], true);
+        let res = c
+            .request("library.attachment.delete", json!({"id": attachment_id}))
+            .await
+            .unwrap();
+        assert_eq!(res["deleted"], true);
 
         // Dropped-PDF add over IPC: an unidentifiable file still
         // lands as a stub with the PDF attached, never lost.

@@ -40,7 +40,7 @@
 - **Migration:** Zotero import (items, creators, tags, PDFs); BibTeX and RIS import from the CLI
 - **Feeds:** RSS/Atom subscriptions refreshed manually into a collection as unread papers
 - **Capture:** add by identifier — paste a DOI, arXiv ID, ISBN or PMID in the desktop `+ Add` dialog or `scholara add --identifier <id>` and the metadata (plus the legal open-access PDF, when one exists) is fetched automatically; add by PDF — `scholara add --pdf <file.pdf>` (or "Add a PDF" in `+ Add`) identifies a dropped PDF from its first pages, resolves and attaches it, and keeps a stub with the file attached when identification fails; browser extension save enriched from CrossRef/arXiv, with an offline fallback that still saves the page
-- **Group sync:** shared file, folder, Git repository or WebDAV — items, collections, saved searches, tags, related links, favorites, reading status/priority and notes travel through the op log (last writer wins); annotations and attachment files do not yet
+- **Group sync:** shared file, folder, Git repository or WebDAV — items, collections, saved searches, tags, related links, favorites, reading status/priority, notes, highlights and attachment rows travel through the op log (last writer wins), and the attachment files themselves travel as hash-verified blobs on the folder/Git/WebDAV transports (the single file carries rows only, shown not-downloaded)
 - **Automation:** CLI, single-writer daemon, MCP server (10 tools) and a browser extension
 
 What is missing compared with Zotero — the thousands of other CSL
@@ -269,7 +269,7 @@ or `$SCHOLARA_DB`.
 | `scholara collection list` / `rename <id> "NAME" [--parent ID\|--top-level]` / `delete <id>` | Lists the tree as JSON, renames/moves, or deletes (papers stay; subcollections move up) |
 | `scholara serve [--socket PATH]` | Runs the IPC daemon in the foreground |
 | `scholara search "TEXT" [--semantic] [--limit N]` | Searches the library; `--semantic` ranks by embedding similarity |
-| `scholara sync <PATH> [--transport file\|folder\|git] [--remote URL] [--branch B]` | Exchanges the op log with a peer or a group |
+| `scholara sync <PATH> [--transport file\|folder\|git\|webdav] [--remote URL] [--branch B]` | Exchanges the op log (and, except on `file`, attachment files) with a peer or a group; the report counts `blobs_uploaded/downloaded/missing/rejected/skipped_too_large` |
 | `scholara group init <PATH> --remote <URL>` | Sets up a group: the local copy, the remote and a README for the next member |
 | `scholara group status <PATH> --remote <URL>` | What the group holds, and what this library has of it |
 
@@ -294,7 +294,7 @@ points their copy at the same place, and the operations are merged there:
 last writer wins, so the same paper edited in two places keeps the newer
 edit and the older one is skipped.
 
-Three places to meet, chosen in the app's **Sync** dialog or on the command
+Four places to meet, chosen in the app's **Sync** dialog or on the command
 line:
 
 | Transport | The group is | Good for |
@@ -302,6 +302,15 @@ line:
 | `file` | one JSONL file | handing a library over by hand |
 | `folder` | a shared folder — a cloud drive, a sync folder, a network mount | a small group on Dropbox, OneDrive or Syncthing |
 | `git` | a Git repository | a group working on a repository together |
+| `webdav` | a WebDAV collection (Nextcloud, mod_dav…) | a group with a DAV server |
+
+Attachment files ride beside the log on the folder, Git and WebDAV
+transports, in a content-addressed `blobs/` area: deduplicated by
+hash, verified on receipt, capped at 100 MiB per file. The single
+`file` exchange carries attachment rows only (embedding bytes would
+break older peers), so those attachments show as not-downloaded
+until a folder/Git/WebDAV sync fetches them; the sync report counts
+uploaded/downloaded/missing/rejected blobs either way.
 
 **The Git one is the interesting one.** The operation log lives in the
 repository as ordinary files under `ops/`, so the group gets the history,
@@ -317,7 +326,7 @@ $ scholara group init ~/papers-group --remote git@github.com:our-lab/papers.git
 # every member points their library at it
 $ scholara --db library.sqlite sync ~/papers-group \
     --transport git --remote git@github.com:our-lab/papers.git --branch main
-{"applied":3,"exported":2,"skipped":1,"transport":"git"}
+{"applied":3,"blobs_downloaded":1,"blobs_missing":0,"blobs_rejected":0,"blobs_skipped_too_large":0,"blobs_uploaded":0,"exported":2,"skipped":1,"transport":"git"}
 
 # and asks what the group holds
 $ scholara group status ~/papers-group --remote git@github.com:our-lab/papers.git
@@ -411,10 +420,11 @@ This is an **alpha**, not production software:
   a paraphrase that shares no words with the query is not found.
 - The `Year ↓` sort reads `COALESCE(year, 0)`, which is not indexed; it is
   the first thing that will slow down on a very large library.
-- Annotations and attachments are not written to the op-log, so they do
-  not travel through sync yet; neither do feed settings, the retraction
-  cache, or the last-read PDF page (device-local by design). Favorites,
-  reading status/priority and notes do sync.
+- Feed settings, the retraction cache and the last-read PDF page do
+  not travel through sync (the page is device-local by design).
+  Favorites, reading status/priority, notes, highlights and
+  attachments (rows everywhere, files on folder/Git/WebDAV) do.
+  Attachment blobs over 100 MiB sync their row only.
 - Sync moves over the file, folder, Git and WebDAV transports; S3/R2 object
   transports are still to come.
 - MCP transport is stdio only; there is no Streamable HTTP transport yet.

@@ -7656,7 +7656,12 @@ impl ScholaraApp {
                 self.attachments.iter().map(|attachment| {
                     let entity = entity.clone();
                     let hash = attachment.blob_hash.clone();
-                    let filename = attachment.filename.clone();
+                    let downloaded = attachment.downloaded;
+                    let filename = if downloaded {
+                        attachment.filename.clone()
+                    } else {
+                        format!("{} (not downloaded)", attachment.filename)
+                    };
                     div()
                         .id(SharedString::from(format!("att-{}", attachment.id)))
                         .w_full()
@@ -7681,7 +7686,7 @@ impl ScholaraApp {
                             div()
                                 .text_size(px(10.))
                                 .text_color(palette::accent())
-                                .child("Open"),
+                                .child(if downloaded { "Open" } else { "Sync to fetch" }),
                         )
                         .on_click(move |_, _window, cx| {
                             let Some(hash) = hash.clone() else {

@@ -962,32 +962,79 @@ pub struct Note {
 
 /// A file attached to an item (PDF today; the blob may live in the
 /// content-addressed blob store).
+///
+/// The row syncs through the op log (issue #33): the snapshot carries
+/// `blob_size`/`mime` so a peer can show the attachment before (or
+/// without) the bytes arriving. `downloaded` is NOT stored and never
+/// travels in an op — it is this device's answer to "is the blob file
+/// in the local store?", filled in by whoever knows the storage root
+/// (core, the desktop store); the database layer leaves it `false`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
     pub id: String,
     pub item_id: String,
     pub blob_hash: Option<String>,
     pub filename: String,
+    /// Blob size in bytes, when known.
+    #[serde(default)]
+    pub blob_size: Option<i64>,
+    /// Blob MIME type, when known (`application/pdf` today).
+    #[serde(default)]
+    pub mime: Option<String>,
+    /// True when the blob bytes are present in this device's store.
+    /// A synced attachment whose blob has not arrived (or whose
+    /// transport does not carry bytes) reads `false`: shown as
+    /// not-downloaded, never as a corrupt file.
+    #[serde(default)]
+    pub downloaded: bool,
 }
 
 /// A highlight / annotation on a PDF page, grounded by a bounding box.
+///
+/// Syncs through the op log as its own entity (issue #33). The op
+/// snapshot deliberately carries `chunk_id: null`: chunk ids are local
+/// rowids of the indexing pass, meaningless (and possibly dangling)
+/// on a peer. Page/bbox/text/note/color are the portable grounding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Annotation {
     pub id: String,
     pub item_id: String,
     /// Chunk this annotation was grounded in, when it came from chunked text.
+    /// Local-only: never synced (see above).
+    #[serde(default)]
     pub chunk_id: Option<i64>,
     /// 0-based PDF page.
+    #[serde(default)]
     pub page: Option<i32>,
     /// Bounding box as JSON, e.g. `[[x0,y0,x1,y1]]` in PDF points.
+    #[serde(default = "default_bbox")]
     pub bbox: String,
     /// The highlighted text.
+    #[serde(default)]
     pub text: String,
     /// Optional user comment on the highlight.
+    #[serde(default)]
     pub note: String,
+    #[serde(default)]
     pub color: Option<String>,
+    #[serde(default)]
     pub created_at: i64,
+    #[serde(default)]
     pub updated_at: i64,
+}
+
+fn default_bbox() -> String {
+    "[]".to_owned()
+}
+
+/// True for a well-formed blob hash: a 64-char lowercase hex BLAKE3
+/// digest. Anything else must never reach a filesystem path or a URL
+/// — a peer-supplied hash is untrusted input.
+#[must_use]
+pub fn is_blob_hash(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// One stored text chunk of a paper (chunker output over its full text).
