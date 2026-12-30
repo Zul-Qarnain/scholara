@@ -302,6 +302,7 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         | "library.saved_searches.delete"
         | "library.saved_searches.items" => saved_search_frame(req, engine).await,
         "library.item.update" => item_update_frame(req, engine).await,
+        "library.reading.set" | "library.reading.set_page" => reading_frame(req, engine).await,
         "library.tags.update" | "library.tags.delete" | "library.item.tags.set" => {
             tag_frame(req, engine).await
         }
@@ -755,6 +756,36 @@ async fn saved_search_frame(
     Ok(match res {
         Ok(Ok(v)) => ok(&req.id, v),
         Ok(Err(e)) => err(&req.id, -32000, e),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for reading state (status/priority/page).
+async fn reading_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
+    let Some(id) = req.params.get("id").and_then(Value::as_str) else {
+        return Ok(bad_params(&req.id, "need id"));
+    };
+    let id = id.to_owned();
+    let method = req.method.clone();
+    let status = req
+        .params
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let priority = req.params.get("priority").and_then(Value::as_i64);
+    let page = req.params.get("page").and_then(Value::as_i64).unwrap_or(0) as i32;
+    let eng = Arc::clone(engine);
+    let res = tokio::task::spawn_blocking(move || {
+        if method == "library.reading.set_page" {
+            eng.set_last_read_page(&id, page)
+        } else {
+            eng.set_reading_state(&id, status.as_deref(), priority)
+        }
+    })
+    .await;
+    Ok(match res {
+        Ok(Ok(())) => ok(&req.id, serde_json::json!({"saved": true})),
+        Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
         Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
     })
 }

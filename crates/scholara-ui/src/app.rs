@@ -100,6 +100,10 @@ pub enum Scope {
     Trash,
     /// A saved search (smart collection) by id; results are live.
     SavedSearch(String),
+    /// Unread + reading papers, priority first.
+    ReadingQueue,
+    /// Papers with a recorded retraction notice.
+    Retracted,
 }
 
 /// The dialog that takes over the workspace while it is open.
@@ -286,6 +290,8 @@ pub struct ScholaraApp {
     note_task: Option<Task<()>>,
     /// The in-flight favorite toggle.
     favorite_task: Option<Task<()>>,
+    /// The in-flight reading-state update.
+    reading_task: Option<Task<()>>,
     /// The in-flight delete.
     delete_task: Option<Task<()>>,
     /// The loaded page(s) of the trash, most recently trashed first.
@@ -553,6 +559,7 @@ impl ScholaraApp {
             sync_task: None,
             note_task: None,
             favorite_task: None,
+            reading_task: None,
             delete_task: None,
             trash_items: Vec::new(),
             trash_next_cursor: None,
@@ -1321,8 +1328,18 @@ impl ScholaraApp {
             return;
         }
         let item_id = self.selected.as_ref().map(|item| item.id.clone());
+        let start_page = item_id
+            .as_ref()
+            .and_then(|id| {
+                self.store
+                    .as_ref()
+                    .and_then(|store| store.reading_state(id).ok().flatten())
+            })
+            .and_then(|(_, _, page)| page)
+            .unwrap_or(0)
+            .max(0) as u32;
         let shown = path.clone();
-        let pane = cx.new(|cx| PdfPane::open(path, item_id, cx));
+        let pane = cx.new(|cx| PdfPane::open_at(path, item_id, start_page, cx));
         self.pdf = Some(pane);
         self.workspace = Workspace::Pdf;
         self.status_message = format!("Opened {}", shown.display());
@@ -1477,6 +1494,18 @@ impl ScholaraApp {
         self.filter.unfiled = match scope {
             Scope::Unfiled => Some(true),
             _ => None,
+        };
+        self.filter.reading_statuses = match scope {
+            Scope::ReadingQueue => vec!["unread".into(), "reading".into()],
+            _ => Vec::new(),
+        };
+        self.filter.retracted = match scope {
+            Scope::Retracted => Some(true),
+            _ => None,
+        };
+        self.filter.sort = match scope {
+            Scope::ReadingQueue => scholara_models::ItemSort::PriorityQueue,
+            _ => scholara_models::ItemSort::AddedOldest,
         };
         if scope == Scope::Trash {
             // The inspector describes a live paper; a trashed one is
@@ -1691,6 +1720,38 @@ impl ScholaraApp {
             });
         });
         self.favorite_task = Some(task);
+    }
+
+    /// Set the selected paper's reading status and/or priority.
+    fn set_reading(&mut self, status: Option<&str>, priority: Option<i64>, cx: &mut Context<Self>) {
+        let Some(item) = self.selected.clone() else {
+            return;
+        };
+        let socket = socket_path();
+        let status_owned = status.map(str::to_owned);
+        let task = cx.spawn(async move |this, cx| {
+            let result =
+                set_reading_state(&socket, &item.id, status_owned.as_deref(), priority).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                Ok(()) => {
+                    if let Some(row) = this.items.iter_mut().find(|i| i.id == item.id) {
+                        if let Some(status) = &status_owned {
+                            row.reading_status = status.clone();
+                        }
+                        if let Some(priority) = priority {
+                            row.priority = priority;
+                        }
+                    }
+                    this.status_message = format!("Reading state saved for {}", item.title);
+                    this.reload(cx);
+                }
+                Err(e) => {
+                    this.status_message = format!("Could not save reading state: {e}");
+                    cx.notify();
+                }
+            });
+        });
+        self.reading_task = Some(task);
     }
 
     /// Delete the selected paper.
@@ -5338,6 +5399,20 @@ impl ScholaraApp {
                 self.counts.trash.to_string(),
                 Scope::Trash,
             ))
+            .child(scope_row(
+                "scope-queue",
+                "Reading Queue",
+                crate::icons::library(15.),
+                counts.reading_queue.to_string(),
+                Scope::ReadingQueue,
+            ))
+            .child(scope_row(
+                "scope-retracted",
+                "Retracted",
+                crate::icons::inbox(15.),
+                counts.retracted.to_string(),
+                Scope::Retracted,
+            ))
             // The records that look like the same paper — Zotero's
             // "duplicate items" view.
             .child({
@@ -5742,6 +5817,8 @@ impl ScholaraApp {
             Scope::Unfiled => "Unfiled".to_string(),
             // Handled by `trash_view` above.
             Scope::Trash => "Trash".to_string(),
+            Scope::ReadingQueue => "Reading Queue".to_string(),
+            Scope::Retracted => "Retracted".to_string(),
             Scope::SavedSearch(id) => self
                 .saved_searches
                 .iter()
@@ -5798,6 +5875,28 @@ impl ScholaraApp {
                         .flex_row()
                         .flex_wrap()
                         .gap(px(4.))
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded_sm()
+                                .bg(palette::button_bg())
+                                .text_size(px(10.))
+                                .text_color(palette::text_muted())
+                                .child(format!("{} · P{}", item.reading_status, item.priority)),
+                        )
+                        .when(item.retracted, |this| {
+                            this.child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded_sm()
+                                    .bg(palette::code_bg())
+                                    .text_size(px(10.))
+                                    .text_color(palette::accent())
+                                    .child("RETRACTED"),
+                            )
+                        })
                         .children(item.tags.iter().take(5).map(|tag| {
                             let (bg, text) =
                                 palette::tag_chip_colors(self.tag_color(tag).as_deref());
@@ -6324,6 +6423,12 @@ impl ScholaraApp {
             .find(|i| i.id == item.id)
             .map(|i| i.is_favorite)
             .unwrap_or(false);
+        let (reading_status, priority, retracted) = self
+            .items
+            .iter()
+            .find(|i| i.id == item.id)
+            .map(|i| (i.reading_status.clone(), i.priority, i.retracted))
+            .unwrap_or_else(|| ("unread".into(), 0, false));
 
         let mut body = div()
             .flex()
@@ -6446,6 +6551,95 @@ impl ScholaraApp {
                     }),
             ),
         );
+
+        if retracted {
+            body = body.child(
+                div()
+                    .w_full()
+                    .p(px(8.))
+                    .rounded_md()
+                    .bg(palette::code_bg())
+                    .border_1()
+                    .border_color(palette::accent())
+                    .text_size(px(11.))
+                    .text_color(palette::accent())
+                    .child("Retraction notice recorded — check the publisher page before citing."),
+            );
+        }
+        body = body.child(
+            div()
+                .text_size(px(10.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(palette::text_faint())
+                .mt(px(6.))
+                .child("READING"),
+        );
+        body = body.child(
+            div().flex().flex_row().flex_wrap().gap(px(6.)).children(
+                [
+                    ("unread", "Unread"),
+                    ("reading", "Reading"),
+                    ("read", "Read"),
+                ]
+                .into_iter()
+                .map(|(value, label)| {
+                    let entity = entity.clone();
+                    let active = reading_status == value;
+                    div()
+                        .id(format!("reading-{value}"))
+                        .h(px(26.))
+                        .px(px(10.))
+                        .rounded_md()
+                        .bg(if active {
+                            palette::button_hover_bg()
+                        } else {
+                            palette::button_bg()
+                        })
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(if active {
+                            palette::accent()
+                        } else {
+                            palette::text_muted()
+                        })
+                        .child(label)
+                        .on_click(move |_, _window, cx| {
+                            entity.update(cx, |this, cx| this.set_reading(Some(value), None, cx));
+                        })
+                }),
+            ),
+        );
+        body = body.child(div().flex().flex_row().flex_wrap().gap(px(6.)).children(
+            (0_i64..=3).map(|value| {
+                let entity = entity.clone();
+                let active = priority == value;
+                div()
+                    .id(format!("priority-{value}"))
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded_md()
+                    .bg(if active {
+                        palette::button_hover_bg()
+                    } else {
+                        palette::button_bg()
+                    })
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(if active {
+                        palette::accent()
+                    } else {
+                        palette::text_muted()
+                    })
+                    .child(format!("Priority {value}"))
+                    .on_click(move |_, _window, cx| {
+                        entity.update(cx, |this, cx| this.set_reading(None, Some(value), cx));
+                    })
+            }),
+        ));
 
         // Tags: coloured chips with remove, an add box, and suggestions
         // from the existing vocabulary.
@@ -6953,6 +7147,22 @@ async fn set_favorite(socket: &Path, id: &str, favorite: bool) -> Result<(), Str
         socket,
         "library.favorite.set",
         serde_json::json!({ "id": id, "favorite": favorite }),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Set reading status/priority through the daemon.
+async fn set_reading_state(
+    socket: &Path,
+    id: &str,
+    status: Option<&str>,
+    priority: Option<i64>,
+) -> Result<(), String> {
+    daemon_request(
+        socket,
+        "library.reading.set",
+        serde_json::json!({"id": id, "status": status, "priority": priority}),
     )
     .await
     .map(|_| ())

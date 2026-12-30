@@ -35,6 +35,11 @@ All notable changes to Scholara are documented here, following
   with identifier normalisation/validation in the daemon; tags,
   collections, favourite, notes and attachments are never clobbered.
   CLI parity via `scholara edit`.
+- Reading queue: unread/reading/read status plus priority 0-3 in the
+  inspector, a priority-ordered Reading Queue sidebar view with live
+  count, status/priority badges on paper cards, `scholara status` and
+  `scholara queue`, and the PDF reader now reopens at the last-read
+  page. Reading state is local-only, like favourites.
 
 ## [0.1.0-alpha.4] — 2026-12-30
 

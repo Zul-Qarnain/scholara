@@ -277,6 +277,19 @@ pub struct ItemSummary {
     /// Journal/proceedings/series, for the list venue line.
     #[serde(default)]
     pub container_title: Option<String>,
+    /// `unread` / `reading` / `read` (local reading state).
+    #[serde(default = "default_reading_status")]
+    pub reading_status: String,
+    /// Reading priority 0 (none) to 3 (high).
+    #[serde(default)]
+    pub priority: i64,
+    /// A retraction/withdrawal notice is recorded for this paper.
+    #[serde(default)]
+    pub retracted: bool,
+}
+
+fn default_reading_status() -> String {
+    "unread".into()
 }
 
 /// What happened to the open-access PDF during an identifier add.
@@ -384,6 +397,8 @@ pub enum ItemSort {
     YearNewest,
     /// Title A→Z (case-insensitive).
     TitleAz,
+    /// Reading queue: priority high→low, then oldest added.
+    PriorityQueue,
 }
 
 /// Filters for [`crate`] list queries. All fields optional (AND-combined).
@@ -407,6 +422,12 @@ pub struct ItemFilter {
     /// How the list is ordered.
     #[serde(default)]
     pub sort: ItemSort,
+    /// Only these reading statuses (empty = all).
+    #[serde(default)]
+    pub reading_statuses: Vec<String>,
+    /// Only retracted (`true`) or only non-retracted (`false`) items.
+    #[serde(default)]
+    pub retracted: Option<bool>,
 }
 
 /// Whether every condition in a saved search must match, or any one.
@@ -820,6 +841,12 @@ pub struct SidebarCounts {
     /// Exact number of trashed items.
     #[serde(default)]
     pub trash: i64,
+    /// Unread + reading papers (the reading queue).
+    #[serde(default)]
+    pub reading_queue: i64,
+    /// Papers with a recorded retraction notice.
+    #[serde(default)]
+    pub retracted: i64,
 }
 
 /// Item count for one collection.
@@ -910,6 +937,9 @@ mod tests {
                 is_favorite: false,
                 updated_at: 1_700_000_000_000,
                 container_title: None,
+                reading_status: "unread".into(),
+                priority: 0,
+                retracted: false,
             }],
             next_cursor: None,
         };

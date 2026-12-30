@@ -90,10 +90,20 @@ pub struct PdfPane {
 impl PdfPane {
     /// Open `path` and start rendering its first page.
     pub fn open(path: PathBuf, item_id: Option<String>, cx: &mut Context<Self>) -> Self {
+        Self::open_at(path, item_id, 0, cx)
+    }
+
+    /// Open at a remembered page (clamped once the page count is known).
+    pub fn open_at(
+        path: PathBuf,
+        item_id: Option<String>,
+        start_page: u32,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut pane = Self {
             path,
             doc: None,
-            page: 0,
+            page: start_page,
             page_count: 0,
             zoom: 2,
             image_path: None,
@@ -136,6 +146,9 @@ impl PdfPane {
                     Ok((doc, pages)) => {
                         this.doc = Some(doc);
                         this.page_count = pages;
+                        if pages > 0 && this.page as usize >= pages {
+                            this.page = (pages - 1) as u32;
+                        }
                         this.status = format!("{pages} page(s)");
                         this.error = None;
                         // The document is open: rasterize the first page
@@ -261,6 +274,13 @@ impl PdfPane {
             return;
         }
         self.page = page;
+        // Remember where reading stopped (fire-and-forget).
+        if let Some(item_id) = self.item_id.clone() {
+            let socket = socket_path();
+            std::thread::spawn(move || {
+                let _ = set_last_read_page(&socket, &item_id, page);
+            });
+        }
         // The previous page's lines must not be savable against the new
         // page while its re-render is in flight.
         self.lines.clear();
@@ -853,6 +873,27 @@ async fn save_annotation(socket: &Path, annotation: Annotation) -> Result<(), St
                     "annotation": annotation,
                     "now_millis": now_millis(),
                 }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
+/// Tell the daemon the last-read page (blocking; call off the UI thread).
+fn set_last_read_page(socket: &Path, item_id: &str, page: u32) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        let mut client = scholara_ipc::Client::connect(socket)
+            .await
+            .map_err(|e| e.to_string())?;
+        client
+            .request(
+                "library.reading.set_page",
+                serde_json::json!({ "id": item_id, "page": page }),
             )
             .await
             .map_err(|e| e.to_string())?;

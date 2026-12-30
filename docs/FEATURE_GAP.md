@@ -127,7 +127,7 @@ released; see the [changelog](../CHANGELOG.md).
 | Child notes (rich text, multiple per item, searchable) | partial | `notes` table and an inspector editor, but the UI edits only the first note; plain text/Markdown body, no rich text; notes are not covered by search and do not sync | M | M |
 | Standalone notes | missing | `notes.item_id` is `NOT NULL`; a note item type exists but there is no standalone-note workflow | L | S–M |
 | Notes from annotations (extract highlights with citations) | missing | Annotations are listed in the PDF pane; there is no extract-to-note action | M | S–M |
-| PDF reader (tabs, zoom, page jump, outline, find-in-PDF, reading position) | partial | PDFium reader in the centre pane with zoom steps, page navigation/jump, and a tile cache (`scholara-ui/src/pdf.rs`, `scholara-pdf`); no tabs, outline/TOC, in-PDF find UI, or remembered page | H | M |
+| PDF reader (tabs, zoom, page jump, outline, find-in-PDF, reading position) | partial | PDFium reader in the centre pane with zoom steps, page navigation/jump, tile cache, and remembered last-read page; no tabs, outline/TOC, or in-PDF find UI | H | M |
 | EPUB / web-snapshot reader | missing | PDF only; attachments are assumed to be PDFs | L | L |
 | Annotations/highlights (colours, comments, underline/note/area/ink, tags, sidebar) | partial | Line-based highlights saved in one fixed colour with a list in the PDF pane; the annotation model has colour/note fields, but the UI sets an empty note and one colour, with no underline/area/ink, no edit/delete UI, and no sync | H | M |
 | Full-text search inside PDFs | done | Attach/download/import indexes per-page chunks with bounding boxes in the background; `scholara index` backfills; desktop IN PDFs passage section, `search --full-text`, MCP `search_full_text` + real `get_paper_chunks`; hybrid BM25 + feature-hashed embeddings (not neural) | — | — |
@@ -154,7 +154,7 @@ released; see the [changelog](../CHANGELOG.md).
 | Groups/sharing (roles, permissions, public/private, member management) | partial | A "group" is a shared op-log location; there is no identity, roles, permissions, or revocation — anyone with access to the repo or folder can write | M | L |
 | RSS feeds (subscribe, read/unread, save to library) | missing | No feed code | M | M |
 | Retraction alerts | missing | No retraction check or flag anywhere | M | M |
-| Reading status (to-read/read, read position) | partial | Favorites (star) and tags-as-workflow only; no status field and no remembered page | M | S |
+| Reading status (to-read/read, read position) | done (local-only) | Unread/reading/read + priority 0-3, priority-ordered Reading Queue sidebar/CLI, card badges, inspector controls, remembered PDF page; not synced | — | — |
 | Attachments: stored files | done | BLAKE3 content-addressed blob store with deduplication, attach via UI/IPC, open in the reader | — | — |
 | Attachments: linked files / linked URLs, rename-from-metadata, show in folder | missing | Attachments hold only a blob hash and filename; no path or link column | M | S–M |
 | Import from Zotero | partial | Items, creators, tags, collections (flattened), PDF blobs, and rich fields (journal, volume, pages, publisher, ISBN/ISSN, edition) come across; notes and annotations are skipped | H | M |
@@ -203,8 +203,6 @@ including the star requirement for merging.
 
 ### Good first areas (small, self-contained)
 
-- **Reading status** (M, S): a to-read/reading/read field plus
-  remembering the last PDF page. Small schema change, visible payoff.
 - **Subcollection tree in the sidebar** (M, S–M): parent IDs are stored
   and the CLI can set them; the sidebar just renders flat. Indentation
   plus a "new subcollection" action closes most of the gap.

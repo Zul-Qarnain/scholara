@@ -248,6 +248,18 @@ enum Cmd {
         #[command(subcommand)]
         action: SavedSearchAction,
     },
+    /// Set reading status (unread|reading|read) and/or priority 0-3.
+    Status {
+        id: String,
+        status: Option<String>,
+        #[arg(long)]
+        priority: Option<i64>,
+    },
+    /// The reading queue: unread/reading papers, priority first.
+    Queue {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Tag management: list, rename/merge, colour, delete, add/remove.
     Tag {
         #[command(subcommand)]
@@ -537,6 +549,27 @@ impl Writer {
             }
             Writer::Local(e) => e
                 .delete_saved_search(id, now_millis)
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn set_reading_state(
+        &mut self,
+        id: &str,
+        status: Option<&str>,
+        priority: Option<i64>,
+    ) -> Result<(), String> {
+        match self {
+            Writer::Daemon(c) => c
+                .request(
+                    "library.reading.set",
+                    serde_json::json!({ "id": id, "status": status, "priority": priority }),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            Writer::Local(e) => e
+                .set_reading_state(id, status, priority)
                 .map_err(|e| e.to_string()),
         }
     }
@@ -1454,6 +1487,41 @@ async fn main() {
                 }
             }
         },
+        Cmd::Status {
+            id,
+            status,
+            priority,
+        } => {
+            let mut writer = open_writer(&ctx).await;
+            match writer
+                .set_reading_state(&id, status.as_deref(), priority)
+                .await
+            {
+                Ok(()) => println!(
+                    "{}",
+                    serde_json::json!({"id": id, "status": status, "priority": priority})
+                ),
+                Err(e) => {
+                    eprintln!("status: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Queue { limit } => {
+            let engine = open_ro_or_exit(&ctx);
+            let filter = ItemFilter {
+                reading_statuses: vec!["unread".into(), "reading".into()],
+                sort: scholara_models::ItemSort::PriorityQueue,
+                ..Default::default()
+            };
+            match engine.list_items(None, limit.clamp(1, 200), &filter) {
+                Ok(page) => println!("{}", serde_json::to_string_pretty(&page).unwrap()),
+                Err(e) => {
+                    eprintln!("queue: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Cmd::Tag { action } => match action {
             TagAction::List => {
                 let engine = open_ro_or_exit(&ctx);

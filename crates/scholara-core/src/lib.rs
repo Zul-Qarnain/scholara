@@ -681,6 +681,43 @@ impl AppEngine {
         Ok(item)
     }
 
+    /// Set reading status/priority (local-only).
+    pub fn set_reading_state(
+        &self,
+        id: &str,
+        status: Option<&str>,
+        priority: Option<i64>,
+    ) -> Result<(), CoreError> {
+        self.db
+            .lock()
+            .expect("db mutex poisoned")
+            .set_reading_state(id, status, priority)?;
+        let _ = self.events.send(DomainEvent {
+            kind: "item.reading.updated".into(),
+            entity_id: id.to_owned(),
+            hlc: String::new(),
+        });
+        Ok(())
+    }
+
+    /// Remember the last-read PDF page.
+    pub fn set_last_read_page(&self, id: &str, page: i32) -> Result<(), CoreError> {
+        Ok(self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .set_last_read_page(id, page)?)
+    }
+
+    /// `(reading_status, priority, last_read_page)`.
+    pub fn reading_state(&self, id: &str) -> Result<Option<(String, i64, Option<i32>)>, CoreError> {
+        Ok(self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .reading_state(id)?)
+    }
+
     /// Exact trash count.
     pub fn trash_count(&self) -> Result<i64, CoreError> {
         Ok(self.db.lock().expect("db mutex poisoned").trash_count()?)

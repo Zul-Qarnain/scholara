@@ -111,6 +111,11 @@ impl LibraryStore {
         })
     }
 
+    /// `(reading_status, priority, last_read_page)` for one paper.
+    pub fn reading_state(&self, id: &str) -> Result<Option<(String, i64, Option<i32>)>, DbError> {
+        self.with(|db| db.reading_state(id))
+    }
+
     /// A full item record, for the inspector.
     pub fn item(&self, id: &str) -> Result<Option<Item>, DbError> {
         self.with(|db| db.get_item(id))

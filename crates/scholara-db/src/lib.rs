@@ -809,7 +809,7 @@ fn decode_cursor(cursor: Option<&str>, sort: ItemSort) -> Result<KeyCursor, DbEr
             }
             Ok(KeyCursor::Id(c.to_owned()))
         }
-        ItemSort::YearNewest => {
+        ItemSort::YearNewest | ItemSort::PriorityQueue => {
             let Some((year, id)) = split_cursor(c) else {
                 return Err(DbError::InvalidCursor(c.to_owned()));
             };
@@ -1130,13 +1130,13 @@ impl LibraryDb {
                     COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators,
                     i.is_favorite,
                     COALESCE((SELECT GROUP_CONCAT(t.tag, char(31)) FROM item_tags t WHERE t.item_id = i.id), '') AS tags,
-                    i.updated_at, i.container_title
+                    i.updated_at, i.container_title, i.reading_status, i.priority, i.retracted
              FROM items i
              LEFT JOIN item_creators ic ON ic.item_id = i.id
              LEFT JOIN creators c ON c.id = ic.creator_id
              WHERE i.deleted = 1
                AND (?1 IS NULL OR i.updated_at < ?1 OR (i.updated_at = ?1 AND i.id < ?2))
-             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite, i.updated_at, i.container_title
+             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite, i.updated_at, i.container_title, i.reading_status, i.priority, i.retracted, i.reading_status, i.priority, i.retracted
              ORDER BY i.updated_at DESC, i.id DESC LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![cursor_at, cursor_id, (limit + 1) as i64], |r| {
@@ -1156,6 +1156,9 @@ impl LibraryDb {
                     .collect(),
                 updated_at: r.get(7)?,
                 container_title: r.get(8)?,
+                reading_status: r.get(9)?,
+                priority: r.get(10)?,
+                retracted: r.get::<_, i64>(11)? != 0,
             })
         })?;
         let mut items = rows.collect::<Result<Vec<_>, _>>()?;
@@ -1641,11 +1644,18 @@ impl LibraryDb {
                 "i.title COLLATE NOCASE ASC, i.id ASC".to_owned(),
                 3,
             ),
+            ItemSort::PriorityQueue => (
+                "(?1 IS NULL OR i.priority < ?1 \
+                 OR (i.priority = ?1 AND i.id > ?2))"
+                    .to_owned(),
+                "i.priority DESC, i.id ASC".to_owned(),
+                3,
+            ),
         };
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         match &decoded {
             KeyCursor::None => match sort {
-                ItemSort::YearNewest => {
+                ItemSort::YearNewest | ItemSort::PriorityQueue => {
                     args.push(Box::new(None::<i32>));
                     args.push(Box::new(None::<String>));
                 }
@@ -1767,6 +1777,27 @@ impl LibraryDb {
                 conds.push_str(&format!(" AND {exists}"));
             }
         }
+        if !filter.reading_statuses.is_empty() {
+            let marks = filter
+                .reading_statuses
+                .iter()
+                .map(|_| {
+                    let mark = format!("?{next_idx}");
+                    next_idx += 1;
+                    mark
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            conds.push_str(&format!(" AND i.reading_status IN ({marks})"));
+            for status in &filter.reading_statuses {
+                args.push(Box::new(status.clone()));
+            }
+        }
+        if let Some(retracted) = filter.retracted {
+            conds.push_str(&format!(" AND i.retracted = ?{next_idx}"));
+            args.push(Box::new(i64::from(retracted)));
+            next_idx += 1;
+        }
         if !filter.include_deleted {
             conds.push_str(" AND i.deleted = 0");
         }
@@ -1775,12 +1806,12 @@ impl LibraryDb {
                     COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators,
                     i.is_favorite,
                     COALESCE((SELECT GROUP_CONCAT(t.tag, char(31)) FROM item_tags t WHERE t.item_id = i.id), '') AS tags,
-                    i.updated_at, i.container_title
+                    i.updated_at, i.container_title, i.reading_status, i.priority, i.retracted
              FROM items i
              LEFT JOIN item_creators ic ON ic.item_id = i.id
              LEFT JOIN creators c ON c.id = ic.creator_id
              WHERE {cursor_cond}{conds}
-             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite, i.updated_at, i.container_title
+             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite, i.updated_at, i.container_title, i.reading_status, i.priority, i.retracted, i.reading_status, i.priority, i.retracted
              ORDER BY {order_by} LIMIT ?{next_idx}"
         );
         let fetch_n = (limit + 1) as i64;
@@ -1807,6 +1838,9 @@ impl LibraryDb {
                     .collect(),
                 updated_at: r.get(7)?,
                 container_title: r.get(8)?,
+                reading_status: r.get(9)?,
+                priority: r.get(10)?,
+                retracted: r.get::<_, i64>(11)? != 0,
             });
         }
         let next_cursor = if items.len() > limit {
@@ -1814,6 +1848,7 @@ impl LibraryDb {
             items.last().map(|i| match sort {
                 ItemSort::AddedOldest | ItemSort::AddedNewest => i.id.clone(),
                 ItemSort::YearNewest => format!("{}|{}", i.year.unwrap_or(0), i.id),
+                ItemSort::PriorityQueue => format!("{}|{}", i.priority, i.id),
                 ItemSort::TitleAz => format!("{}|{}", i.title, i.id),
             })
         } else {
@@ -2971,12 +3006,12 @@ impl LibraryDb {
                     COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators,
                     i.is_favorite,
                     COALESCE((SELECT GROUP_CONCAT(t.tag, char(31)) FROM item_tags t WHERE t.item_id = i.id), '') AS tags,
-                    i.updated_at, i.container_title
+                    i.updated_at, i.container_title, i.reading_status, i.priority, i.retracted
              FROM items i
              LEFT JOIN item_creators ic ON ic.item_id = i.id
              LEFT JOIN creators c ON c.id = ic.creator_id
              WHERE i.id IN ({placeholders})
-             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite, i.updated_at, i.container_title"
+             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite, i.updated_at, i.container_title, i.reading_status, i.priority, i.retracted"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let params: Vec<&dyn rusqlite::ToSql> =
@@ -2998,6 +3033,9 @@ impl LibraryDb {
                     .collect(),
                 updated_at: r.get(7)?,
                 container_title: r.get(8)?,
+                reading_status: r.get(9)?,
+                priority: r.get(10)?,
+                retracted: r.get::<_, i64>(11)? != 0,
             })
         })?;
         let mut found: Vec<ItemSummary> = Vec::new();
@@ -3167,11 +3205,17 @@ impl LibraryDb {
                 "i.title COLLATE NOCASE ASC, i.id ASC".to_owned(),
                 3,
             ),
+            ItemSort::PriorityQueue => (
+                "(?1 IS NULL OR i.priority < ?1 OR (i.priority = ?1 AND i.id > ?2))"
+                    .to_owned(),
+                "i.priority DESC, i.id ASC".to_owned(),
+                3,
+            ),
         };
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         match &decoded {
             KeyCursor::None => match sort {
-                ItemSort::YearNewest => {
+                ItemSort::YearNewest | ItemSort::PriorityQueue => {
                     args.push(Box::new(None::<i32>));
                     args.push(Box::new(None::<String>));
                 }
@@ -3199,12 +3243,12 @@ impl LibraryDb {
                     COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators,
                     i.is_favorite,
                     COALESCE((SELECT GROUP_CONCAT(t.tag, char(31)) FROM item_tags t WHERE t.item_id = i.id), '') AS tags,
-                    i.updated_at, i.container_title
+                    i.updated_at, i.container_title, i.reading_status, i.priority, i.retracted
              FROM items i
              LEFT JOIN item_creators ic ON ic.item_id = i.id
              LEFT JOIN creators c ON c.id = ic.creator_id
              WHERE {cursor_cond} AND i.deleted = 0 AND ({conds})
-             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite, i.updated_at, i.container_title
+             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite, i.updated_at, i.container_title, i.reading_status, i.priority, i.retracted, i.reading_status, i.priority, i.retracted
              ORDER BY {order_by} LIMIT ?{next_idx}"
         );
         args.push(Box::new((limit + 1) as i64));
@@ -3229,6 +3273,9 @@ impl LibraryDb {
                     .collect(),
                 updated_at: r.get(7)?,
                 container_title: r.get(8)?,
+                reading_status: r.get(9)?,
+                priority: r.get(10)?,
+                retracted: r.get::<_, i64>(11)? != 0,
             });
         }
         let next_cursor = if items.len() > limit {
@@ -3236,6 +3283,7 @@ impl LibraryDb {
             items.last().map(|i| match sort {
                 ItemSort::AddedOldest | ItemSort::AddedNewest => i.id.clone(),
                 ItemSort::YearNewest => format!("{}|{}", i.year.unwrap_or(0), i.id),
+                ItemSort::PriorityQueue => format!("{}|{}", i.priority, i.id),
                 ItemSort::TitleAz => format!("{}|{}", i.title, i.id),
             })
         } else {
@@ -3244,11 +3292,56 @@ impl LibraryDb {
         Ok(Page { items, next_cursor })
     }
 
-    /// Live counts for the left sidebar: totals, favourites, unfiled items,
-    /// and per-collection / per-tag counts.
-    ///
-    /// Computed in one round trip so the sidebar never mixes counts from
-    /// different database snapshots. Trashed items are excluded everywhere.
+    /// Set local reading state (status and/or priority). Local-only,
+    /// like favourites: not in the op log, not clobbered by snapshots.
+    pub fn set_reading_state(
+        &mut self,
+        id: &str,
+        status: Option<&str>,
+        priority: Option<i64>,
+    ) -> Result<(), DbError> {
+        if let Some(status) = status
+            && !matches!(status, "unread" | "reading" | "read")
+        {
+            return Err(DbError::InvalidTag(format!(
+                "reading status must be unread, reading or read, got {status:?}"
+            )));
+        }
+        let priority = priority.map(|p| p.clamp(0, 3));
+        let changed = self.conn.execute(
+            "UPDATE items SET
+               reading_status = COALESCE(?2, reading_status),
+               priority = COALESCE(?3, priority)
+             WHERE id = ?1 AND deleted = 0",
+            params![id, status, priority],
+        )?;
+        if changed == 0 {
+            return Err(DbError::ItemNotFound(id.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Remember the last-read PDF page for a paper.
+    pub fn set_last_read_page(&mut self, id: &str, page: i32) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE items SET last_read_page = ?2 WHERE id = ?1",
+            params![id, page.max(0)],
+        )?;
+        Ok(())
+    }
+
+    /// `(reading_status, priority, last_read_page)` for one paper.
+    pub fn reading_state(&self, id: &str) -> Result<Option<(String, i64, Option<i32>)>, DbError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT reading_status, priority, last_read_page FROM items WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+    }
+
     /// Every tag in the vocabulary with its colour and live count.
     pub fn list_tags(&self) -> Result<Vec<TagCount>, DbError> {
         let mut stmt = self.conn.prepare(
@@ -3426,6 +3519,11 @@ impl LibraryDb {
         ))
     }
 
+    /// Live counts for the left sidebar: totals, favourites, unfiled items,
+    /// and per-collection / per-tag counts.
+    ///
+    /// Computed in one round trip so the sidebar never mixes counts from
+    /// different database snapshots. Trashed items are excluded everywhere.
     pub fn sidebar_counts(&self) -> Result<SidebarCounts, DbError> {
         let all: i64 =
             self.conn
@@ -3485,6 +3583,16 @@ impl LibraryDb {
                 .query_row("SELECT COUNT(*) FROM items WHERE deleted = 1", [], |r| {
                     r.get(0)
                 })?;
+        let reading_queue: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM items WHERE deleted = 0 AND reading_status IN ('unread','reading')",
+            [],
+            |r| r.get(0),
+        )?;
+        let retracted: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM items WHERE deleted = 0 AND retracted = 1",
+            [],
+            |r| r.get(0),
+        )?;
         Ok(SidebarCounts {
             all,
             favorites,
@@ -3492,6 +3600,8 @@ impl LibraryDb {
             collections,
             tags,
             trash,
+            reading_queue,
+            retracted,
         })
     }
 
@@ -4984,5 +5094,45 @@ mod tests {
         assert!(db.get_item(&drop.id).unwrap().unwrap().deleted);
         assert!(db.find_duplicates().unwrap().is_empty());
         assert!(db.merge_items(&keep.id, &keep.id, 3_000).is_err());
+    }
+    #[test]
+    fn reading_queue_orders_by_priority_and_remembers_page() {
+        let mut t = TempDb::new();
+        let low = sample("Low Priority Paper", None);
+        let high = sample("High Priority Paper", None);
+        let done = sample("Finished Paper", None);
+        for item in [&low, &high, &done] {
+            t.db.insert_item(item).unwrap();
+        }
+        t.db.set_reading_state(&low.id, Some("unread"), Some(1))
+            .unwrap();
+        t.db.set_reading_state(&high.id, Some("reading"), Some(3))
+            .unwrap();
+        t.db.set_reading_state(&done.id, Some("read"), Some(3))
+            .unwrap();
+        t.db.set_last_read_page(&high.id, 7).unwrap();
+        assert!(
+            t.db.set_reading_state(&high.id, Some("bogus"), None)
+                .is_err()
+        );
+        let filter = ItemFilter {
+            reading_statuses: vec!["unread".into(), "reading".into()],
+            sort: ItemSort::PriorityQueue,
+            ..Default::default()
+        };
+        let page = t.db.list_items_keyset(None, 10, &filter).unwrap();
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|i| i.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["High Priority Paper", "Low Priority Paper"]
+        );
+        assert_eq!(page.items[0].reading_status, "reading");
+        assert_eq!(
+            t.db.reading_state(&high.id).unwrap(),
+            Some(("reading".into(), 3, Some(7)))
+        );
+        assert_eq!(t.db.sidebar_counts().unwrap().reading_queue, 2);
     }
 }
