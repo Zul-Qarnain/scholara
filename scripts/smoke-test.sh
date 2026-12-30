@@ -35,27 +35,61 @@ say() { printf '\n==> %s\n' "$*"; }
 # Real authors/years/DOIs, so the captures (library cards, inspector
 # citation block) show a believable library instead of placeholders.
 say "Seeding the test library"
-"$ROOT/target/release/scholara" --db "$LIB" --standalone add \
+ATTENTION_ID="$("$ROOT/target/release/scholara" --db "$LIB" --standalone add \
   "Attention Is All You Need" --kind preprint --year 2017 \
   --doi 10.48550/arXiv.1706.03762 \
   --author "Vaswani, Ashish" --author "Shazeer, Noam" \
-  --author "Parmar, Niki" --author "Uszkoreit, Jakob" --tag ml >/dev/null
+  --author "Parmar, Niki" --author "Uszkoreit, Jakob" --tag ml | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 "$ROOT/target/release/scholara" --db "$LIB" --standalone add \
   "Attention Is All You Need" --kind preprint --year 2017 \
   --doi 10.48550/arXiv.1706.03762 \
   --author "Vaswani, Ashish" --author "Shazeer, Noam" \
   --author "Parmar, Niki" --author "Uszkoreit, Jakob" >/dev/null
-"$ROOT/target/release/scholara" --db "$LIB" --standalone add \
+RESNET_ID="$("$ROOT/target/release/scholara" --db "$LIB" --standalone add \
   "Deep Residual Learning for Image Recognition" --kind journal_article --year 2016 \
   --doi 10.1109/CVPR.2016.90 --container "CVPR" --pages "770-778" \
   --author "He, Kaiming" --author "Zhang, Xiangyu" \
-  --author "Ren, Shaoqing" --author "Sun, Jian" >/dev/null
+  --author "Ren, Shaoqing" --author "Sun, Jian" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 "$ROOT/target/release/scholara" --db "$LIB" --standalone add \
   "The Structure of Scientific Revolutions" --kind book --year 1962 \
   --publisher "University of Chicago Press" --isbn 9780226458120 \
   --author "Kuhn, Thomas S." >/dev/null
 "$ROOT/target/release/scholara" --db "$LIB" --standalone collection \
   "Machine Learning" >/dev/null
+# Phase 3 surfaces: coloured tag, reading queue, related link, feed.
+"$ROOT/target/release/scholara" --db "$LIB" --standalone tag color ml "#38bdf8" >/dev/null
+"$ROOT/target/release/scholara" --db "$LIB" --standalone status "$ATTENTION_ID" reading --priority 3 >/dev/null
+"$ROOT/target/release/scholara" --db "$LIB" --standalone status "$RESNET_ID" unread --priority 2 >/dev/null
+"$ROOT/target/release/scholara" --db "$LIB" --standalone related "$ATTENTION_ID" --link "$RESNET_ID" >/dev/null
+"$ROOT/target/release/scholara" --db "$LIB" --standalone feed add "Example Feed" "https://example.org/feed.xml" >/dev/null
+# A tiny text PDF so full-text indexing has a real attachment to chew on.
+python3 - "$WORK/example.pdf" <<'PYEOF'
+import sys
+nl = chr(10).encode()
+text = "Attention mechanisms let a model focus on relevant tokens."
+stream = f"BT /F1 18 Tf 72 720 Td ({text}) Tj ET".encode()
+objects = [
+    b"<< /Type /Catalog /Pages 2 0 R >>",
+    b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+    b"<< /Length " + str(len(stream)).encode() + b" >>" + nl + b"stream" + nl + stream + nl + b"endstream",
+    b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+]
+out = bytearray(b"%PDF-1.4" + nl)
+offsets = []
+for i, obj in enumerate(objects, 1):
+    offsets.append(len(out))
+    out += f"{i} 0 obj".encode() + nl + obj + nl + b"endobj" + nl
+xref = len(out)
+out += f"xref".encode() + nl + f"0 {len(objects)+1}".encode() + nl + b"0000000000 65535 f " + nl
+for offset in offsets:
+    out += f"{offset:010d} 00000 n ".encode() + nl
+out += b"trailer" + nl + f"<< /Size {len(objects)+1} /Root 1 0 R >>".encode() + nl
+out += b"startxref" + nl + str(xref).encode() + nl + b"%%EOF" + nl
+open(sys.argv[1], "wb").write(out)
+PYEOF
+"$ROOT/target/release/scholara" --db "$LIB" --standalone attach "$ATTENTION_ID" "$WORK/example.pdf" >/dev/null || true
+"$ROOT/target/release/scholara" --db "$LIB" --standalone index >/dev/null || true
 # A saved search with a live count in the sidebar.
 "$ROOT/target/release/scholara" --db "$LIB" --standalone saved-search create \
   "Recent ML" --condition tag:is:ml --condition year:greater_than:2015 >/dev/null
@@ -159,6 +193,14 @@ echo "    the Trash row is at ${TRASH_X},${TRASH_Y}"
 xdotool mousemove "$TRASH_X" "$TRASH_Y" click 1 2>/dev/null || true
 sleep 2
 shot 03-trash
+
+# Reading Queue is two scope rows below Trash (Queue, then Retracted is
+# after it; Queue centre = Trash centre + one 32 px row step).
+QUEUE_Y=$((TRASH_Y + 32))
+echo "    the Reading Queue row is at ${TRASH_X},${QUEUE_Y}"
+xdotool mousemove "$TRASH_X" "$QUEUE_Y" click 1 2>/dev/null || true
+sleep 2
+shot 10-reading-queue
 
 # The gear is the last thing in the top bar, so it sits against the right
 # edge: 32 px wide, with 16 px of bar padding around it.

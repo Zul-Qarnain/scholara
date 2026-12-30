@@ -8,8 +8,10 @@ engineer the codebase first. If a row here disagrees with the code, the
 code wins and this file has a bug; please fix it in your PR.
 
 - Last audited: 2026-12-29, against Scholara `0.1.0-alpha.3`; updated
-  2026-12-30 for the rich-fields + add-by-identifier work released in
-  `0.1.0-alpha.4`, listed under
+  2026-12-30 for alpha.4 and the unreleased Phase 3 work (saved
+  searches, PDF passage search, tag management, empty trash, metadata
+  editing, reading queue, retraction checks, related items, RSS/Atom
+  feeds), listed under
   [Recently landed](#recently-landed-in-010-alpha3-and-alpha4).
 - Clean-room rule: feature ideas only, described in our own words. No
   Zotero or Rotero code, assets, or text is copied anywhere in this
@@ -30,10 +32,23 @@ code wins and this file has a bug; please fix it in your PR.
   effort means reaching a tested, wired first version, not full parity
   with Zotero.
 
-## Recently landed in 0.1.0-alpha.3 and alpha.4
+## Recently landed in 0.1.0-alpha.3, alpha.4 and Unreleased
 
-These were gaps in the audit and have since been implemented and
-released; see the [changelog](../CHANGELOG.md).
+These were gaps in the audit and have since been implemented; the
+Unreleased items are on `main` but not in a tagged release yet. See
+the [changelog](../CHANGELOG.md).
+
+### Unreleased (Phase 3)
+
+- **Saved searches, tag colours/management, bulk empty trash,
+  inspector metadata editing** — all wired desktop + CLI, with saved
+  searches and tag changes syncing through the op log.
+- **PDF full-text indexing + grounded passage search** — attach,
+  download or import indexes in the background; desktop, CLI and MCP
+  return page + snippet + bounding box.
+- **Reading queue** (unread/reading/read + priority, remembered PDF
+  page), **CrossRef retraction checks**, **related items** (synced),
+  and **RSS/Atom feeds** refreshed manually into a collection.
 
 ### In 0.1.0-alpha.4
 
@@ -65,8 +80,9 @@ released; see the [changelog](../CHANGELOG.md).
   and the daemon exposes `library.trash`, `library.restore`, and
   `library.delete_permanent` over IPC, with delete/restore/purge
   operations travelling through group sync. Trash view in the desktop sidebar with restore and confirmed
-  permanent delete, plus CLI `trash`, `restore`, `delete-permanent`. There is no
-  bulk "empty trash" and no automatic purge of old trashed items.
+  permanent delete, plus CLI `trash`, `restore`, `delete-permanent`.
+  Bulk empty-trash landed in Unreleased; there is still no automatic
+  purge of old trashed items.
 - **Bibliography interchange.** Export to BibTeX, RIS, CSL-JSON, and CSV
   joins the existing BibLaTeX export, and the CLI can import BibTeX and
   RIS files (`scholara export --format …`, `scholara import file.bib`).
@@ -90,29 +106,47 @@ released; see the [changelog](../CHANGELOG.md).
    restore, group sync over file/folder/Git/WebDAV, an MCP server
    (9 tools), a browser extension with DOI/arXiv enrichment, a small
    local web shell, a command palette, and themes.
-2. **Several subsystems are built but not wired up** — the biggest single
-   pattern in this audit:
-   - Site translators: `scholara-ingest` has a lazy JavaScript runtime
-     shell with smoke tests, but no translator format and no site
-     extractors. The extension reads two citation meta tags; that is all.
-   - The MCP `get_citation_graph` tool is a stub in effect: it checks
-     the item exists and returns a single node with no edges.
-3. **Sync only carries items and collections.** Notes, annotations,
-   favorites, and attachment files are stored locally but never enter
-   the operation log, so they silently do not travel through group sync.
-   The README discloses attachments; notes, annotations, and favorites
-   are the same story.
-4. **Item metadata is barely editable.** The desktop has an
-   add-by-identifier dialog and a manual add form, but no editor for
-   title, authors, year, rich fields, tags, or collection membership;
-   tags can be filtered by but not added, removed, or renamed in the
-   UI. Collections render as a flat list even though a parent
-   collection can be stored (the CLI accepts `--parent`), and the
-   Zotero importer flattens the collection tree on the way in.
+2. **The biggest remaining gaps are writing and capture**: no CSL
+   citation-style rendering or cite-while-you-write, no clean-room site
+   translators beyond citation meta tags, no PDF identification from a
+   dropped file, and only basic PDF annotation tools.
+3. **Sync is broader than before but still incomplete.** Items,
+   collections, saved searches, tag changes and related-item links
+   travel through the op log. Notes, annotations, favorites, reading
+   state, retraction cache, feed settings and attachment files are
+   local-only.
+4. **Metadata is now editable** in the inspector and CLI, tags can be
+   added/removed/renamed/merged/coloured, and related papers can be
+   linked. Collections still render flat in the sidebar even though a
+   parent can be stored, and the Zotero importer flattens the tree.
+
+## Better than Zotero (verified today)
+
+Only claims that work end to end today:
+
+- **MCP-native library for AI agents** — 9 stdio tools, including
+  `search_full_text` and real per-page `get_paper_chunks`.
+- **Coordinate-grounded PDF passages** — search returns the paper,
+  page, snippet and a line-union bounding box, not just a hit list.
+- **Git group sync** — the op log can live in a Git repository as
+  ordinary files (history/blame/review), alongside file, folder and
+  WebDAV transports. No account or hosted cloud is required.
+- **Local-first single-file library** with a single-writer daemon;
+  CLI, desktop, connector and MCP all share the same library.
+- **Hybrid passage ranking** — BM25 plus 384-dimension feature-hashed
+  embeddings. This matches shared words, not neural meaning; it is
+  not an LLM and makes no semantic-understanding claim.
+- **Reading queue + retraction warnings + feed inbox in one place** —
+  priority-ordered unread papers, CrossRef retraction flags before
+  citing, and RSS/Atom entries saved straight into the queue.
 
 ## Matrix
 
-| Zotero feature | Scholara status | Evidence (crate/file) | Impact | Effort |
+Read each row as: **Zotero feature | Scholara status | evidence |
+impact | effort**. For partial/missing rows, impact/effort is the
+next-step guidance; the contributor list below orders the work.
+
+| Zotero feature | Scholara status | Evidence | Impact | Effort |
 |---|---|---|---|---|
 | Collections (multi-membership, rename/delete, counts) | done | `item_collections` many-to-many; sidebar create/rename/delete with counts (`scholara-ui`, `scholara-db`) | — | — |
 | Subcollections (tree UI, create under parent, recursive view) | partial | `collections.parent_id` and CLI `collection --parent` exist; sidebar renders flat with no indent or create-child action; Zotero importer flattens the tree | M | S–M |
@@ -146,11 +180,11 @@ released; see the [changelog](../CHANGELOG.md).
 | Cite-while-you-write (Word/LibreOffice/Google Docs plugins, live citations) | missing | No word-processor add-in. Copy BibLaTeX, the export formats, and the MCP export tool are the current substitutes | H | L |
 | Quick Copy / drag citations, formatted bibliography copy | partial | Copy BibLaTeX button in the inspector only; no formatted (APA etc.) copy, which needs the CSL row above | M | M |
 | Sync: own account/cloud | missing (by design) | Local-first; there is no hosted service or account | M | L |
-| Sync: WebDAV | done (op-log) | WebDAV transport with https-only remotes and environment-variable credentials (`scholara-sync`) — but it carries items/collections only, no attachment bytes | — | — |
+| Sync: WebDAV | done (op-log) | WebDAV transport with https-only remotes and environment-variable credentials (`scholara-sync`) — carries the op log (items/collections/saved searches/tags/relations), no attachment bytes | — | — |
 | Sync: S3/R2 object storage | missing | The transport trait is ready for it; no implementation yet | M | M |
 | Sync: file/folder/Git group transports | done (beyond Zotero) | Folder and Git transports with `ops/` batches, `group init`/`group status` CLI, sync dialog in the UI | — | — |
 | Attachment file sync | missing | Attachment blobs never enter the op-log or any transport | H | M–L |
-| Notes/annotations/favorites sync | missing | No op-log entities for them (see point 3 above) | H | M |
+| Notes/annotations/favorites sync | missing | No op-log entities for notes/annotations/favorites/reading state/feed settings; saved searches, tags and relations do sync | H | M |
 | Groups/sharing (roles, permissions, public/private, member management) | partial | A "group" is a shared op-log location; there is no identity, roles, permissions, or revocation — anyone with access to the repo or folder can write | M | L |
 | RSS feeds (subscribe, read/unread, save to library) | done (manual refresh) | RSS 2.0/Atom parser, sidebar + CLI subscriptions, entries saved unread into a feed collection with entry/duplicate dedupe; no background polling or separate feed inbox | — | — |
 | Retraction alerts | done (manual check) | CrossRef `updated-by` check per paper or DOI sweep, retracted flag/note/checked-at cached locally, Retracted sidebar, card + inspector warnings, CLI; no background scheduler | — | — |
@@ -161,9 +195,9 @@ released; see the [changelog](../CHANGELOG.md).
 | Import BibTeX/BibLaTeX | done | `import_bibtex` in `scholara-bib`, CLI `scholara import file.bib`; rich fields kept | — | — |
 | Import RIS | done | `import_ris` in `scholara-bib`, CLI `scholara import file.ris`; rich fields kept (SN carries ISBN or ISSN, not both) | — | — |
 | Import other (Mendeley/EndNote/CSL-JSON/CSV) | missing | No importers for these yet; CSL-JSON and CSV are export-only today | L | M |
-| Rich item fields (journal, volume, pages, publisher, ISBN, ISSN, edition…) | done (display; no editor) | Model + migrated schema + inspector DETAILS + all importers/exporters + Zotero import. Editing rich fields in the UI is not wired yet | M | S–M |
+| Rich item fields (journal, volume, pages, publisher, ISBN, ISSN, edition…) | done | Model + migrated schema + inspector DETAILS + Edit form/`scholara edit` with validation + all importers/exporters + Zotero import | — | — |
 | API (web API / local HTTP API) | partial | Local connector HTTP API (save/search/get/delete/export/events) with bearer auth; no collections/tags/notes endpoints and no hosted API | M | M |
-| MCP server | done (beyond Zotero) | 8 tools over stdio on `rmcp` 2.1 (MCP `2025-11-25`); caveats: `get_citation_graph` is a stub, `get_paper_chunks` is empty until PDF indexing exists, `add_paper` is a title stub, no Streamable HTTP transport | — | — |
+| MCP server | done (beyond Zotero) | 9 tools over stdio on `rmcp` 2.1 (MCP `2025-11-25`), including real chunks + `search_full_text`; caveats: `get_citation_graph` returns no edges yet, `add_paper` is a title stub, no Streamable HTTP transport | — | — |
 | Plugins/extensions | missing | No plugin API or loader | M | L |
 | Mobile apps (iOS/Android) | missing | Desktop Linux AppImage; CLI/daemon/MCP on Windows/macOS; no mobile | H | L |
 | Web library | partial | The connector serves a small local web shell (list/search/tags/add); it is not a hosted library and has no PDF, notes, or collections UI | M | M |
@@ -189,10 +223,9 @@ retrieval plumbing:
   chunks;
 - a bounded LRU bitmap cache used by the PDF renderer.
 
-Real consumers today are PDF indexing/passage search, the CLI
-`--semantic` ranking (title+abstract, recomputed per query), and the
-PDF tile cache. Everything chunk- and
-vector-related stays test-only until a PDF indexing pipeline is wired.
+Real consumers today are PDF indexing/passage search (desktop, CLI
+and MCP), the CLI `--semantic` ranking (title+abstract, recomputed
+per query), and the PDF tile cache.
 
 ## Where contributors can help
 
@@ -237,9 +270,9 @@ places to differentiate rather than imitate:
 - **Git-backed group libraries** — the op-log lives in a repository as
   ordinary files, so groups get history, blame, and pull-request review.
   Attachment and notes sync would complete it.
-- **An MCP-native library** — agents can search and cite your library
-  today; real PDF chunks, annotations, and related items would make it
-  considerably more powerful.
+- **An MCP-native library** — agents can search, retrieve grounded
+  PDF passages and cite your library today; annotation export and a
+  real citation graph would make it considerably more powerful.
 - **Local-first with no account**, a command palette, and themes —
   shipped positioning, not roadmap.
 
