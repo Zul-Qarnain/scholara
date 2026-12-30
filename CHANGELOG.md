@@ -40,6 +40,22 @@ All notable changes to Scholara are documented here, following
   count, status/priority badges on paper cards, `scholara status` and
   `scholara queue`, and the PDF reader now reopens at the last-read
   page. Reading state is local-only, like favourites.
+- Retraction alerts: check one paper or sweep DOI papers against
+  CrossRef `updated-by` notices (retraction/withdrawal flag the paper;
+  corrections and expressions of concern are recorded in the note),
+  with a Retracted sidebar view, card/inspector warnings, an inspector
+  check button, and `scholara retractions <id>|--all`. Offline checks
+  preserve the previous state; results are a local cache, not synced.
+- Related items: bidirectional manual links between papers in the
+  inspector (link from the current list, click through, unlink), CLI
+  `scholara related <id> [--link <id>|--unlink <id>]`, synced through
+  the group op log with tombstones; trash hides links, restore revives
+  them, duplicate merge rewires them.
+- RSS/Atom feeds: subscribe in the sidebar or `scholara feed
+  list|add|delete|refresh`; manual refresh files new entries as unread
+  papers in a collection named after the feed, dedupes by entry key
+  and by DOI/arXiv/title, and records DOI/arXiv ids found in entries.
+  Feed settings are local-only; saved papers sync normally.
 
 ## [0.1.0-alpha.4] — 2026-12-30
 
