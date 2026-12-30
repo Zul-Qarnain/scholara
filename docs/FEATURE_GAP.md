@@ -8,8 +8,9 @@ engineer the codebase first. If a row here disagrees with the code, the
 code wins and this file has a bug; please fix it in your PR.
 
 - Last audited: 2026-12-29, against Scholara `0.1.0-alpha.3`; updated
-  2026-12-30 for the unreleased rich-fields + add-by-identifier work
-  listed under [Recently landed](#recently-landed-in-010-alpha3).
+  2026-12-30 for the rich-fields + add-by-identifier work released in
+  `0.1.0-alpha.4`, listed under
+  [Recently landed](#recently-landed-in-010-alpha3-and-alpha4).
 - Clean-room rule: feature ideas only, described in our own words. No
   Zotero or Rotero code, assets, or text is copied anywhere in this
   project. Zotero is AGPL-3.0; Scholara is Apache-2.0. Please keep it
@@ -29,12 +30,12 @@ code wins and this file has a bug; please fix it in your PR.
   effort means reaching a tested, wired first version, not full parity
   with Zotero.
 
-## Recently landed in 0.1.0-alpha.3
+## Recently landed in 0.1.0-alpha.3 and alpha.4
 
 These were gaps in the audit and have since been implemented and
-released in 0.1.0-alpha.3; see the [changelog](../CHANGELOG.md).
+released; see the [changelog](../CHANGELOG.md).
 
-### Unreleased (after alpha.3)
+### In 0.1.0-alpha.4
 
 - **Rich item fields.** Container (journal/proceedings/series), volume,
   issue, pages, publisher, ISBN, ISSN, edition, arXiv ID and PMID are

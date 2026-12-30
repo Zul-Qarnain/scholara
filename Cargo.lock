@@ -6340,7 +6340,7 @@ dependencies = [
 
 [[package]]
 name = "scholara-ai"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "rusqlite",
  "scholara-db",
@@ -6352,7 +6352,7 @@ dependencies = [
 
 [[package]]
 name = "scholara-bib"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "biblatex",
  "scholara-models",
@@ -6362,7 +6362,7 @@ dependencies = [
 
 [[package]]
 name = "scholara-cli"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "clap",
  "mimalloc",
@@ -6380,7 +6380,7 @@ dependencies = [
 
 [[package]]
 name = "scholara-connector"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "axum",
  "mimalloc",
@@ -6401,7 +6401,7 @@ dependencies = [
 
 [[package]]
 name = "scholara-core"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "blake3",
  "reqwest",
@@ -6416,7 +6416,7 @@ dependencies = [
 
 [[package]]
 name = "scholara-db"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "blake3",
  "rusqlite",
@@ -6429,7 +6429,7 @@ dependencies = [
 
 [[package]]
 name = "scholara-ingest"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "reqwest",
  "rquickjs",
@@ -6446,7 +6446,7 @@ dependencies = [
 
 [[package]]
 name = "scholara-ipc"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "interprocess",
  "rusqlite",
@@ -6463,7 +6463,7 @@ dependencies = [
 
 [[package]]
 name = "scholara-mcp"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "mimalloc",
  "rmcp",
@@ -6481,7 +6481,7 @@ dependencies = [
 
 [[package]]
 name = "scholara-models"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -6491,7 +6491,7 @@ dependencies = [
 
 [[package]]
 name = "scholara-pdf"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "pdfium-render",
  "scholara-ai",
@@ -6500,7 +6500,7 @@ dependencies = [
 
 [[package]]
 name = "scholara-sync"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "axum",
  "reqwest",
@@ -6513,7 +6513,7 @@ dependencies = [
 
 [[package]]
 name = "scholara-ui"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "anyhow",
  "gpui-component",

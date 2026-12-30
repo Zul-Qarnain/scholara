@@ -6,6 +6,8 @@ All notable changes to Scholara are documented here, following
 
 ## [Unreleased]
 
+## [0.1.0-alpha.4] — 2026-12-30
+
 ### Added
 - Add by identifier: paste a DOI, arXiv ID, ISBN or PMID into the
   desktop `+ Add` dialog (or `scholara add --identifier <id>`) and
