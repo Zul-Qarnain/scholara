@@ -53,6 +53,16 @@ the [changelog](../CHANGELOG.md).
   cycle/missing-parent creation refused, delete reparents children
   (papers stay), and the tree syncs through the op log
   (`collection create --parent`, `collection list|rename|delete`).
+- **MCP depth, S3/R2 sync, WebDAV in the app, Intel Mac asset.**
+  MCP is 12 tools: the citation graph returns real related-item and
+  duplicate-group edges to depth 3, `add_paper` takes full rich
+  metadata, and `get_item`/`get_paper` include related items,
+  attachments and an annotations summary. Group sync gains an
+  S3-compatible transport (AWS S3/Cloudflare R2/MinIO, hand-written
+  SigV4, environment-only keys, ops + blobs; CLI/daemon, mock-tested,
+  live buckets untested). The desktop Sync dialog gains WebDAV
+  (URL/username remembered, password session-only, Test connection).
+  The release workflow builds a macOS x86_64 asset from the next tag.
 - **Desktop polish (#13, #14, #16, #17)** — trash asks for
   confirmation like permanent delete does; the command palette
   searches the whole library, not the loaded page; capped tag lists
@@ -126,8 +136,8 @@ the [changelog](../CHANGELOG.md).
 1. **The library core is real**: collections, tags, favorites, unfiled,
    a duplicates view, notes, a PDF reader with highlights, Zotero import,
    BibLaTeX/BibTeX/RIS/CSL-JSON/CSV export, BibTeX/RIS/CSL-JSON/CSV import, trash with
-   restore, group sync over file/folder/Git/WebDAV, an MCP server
-   (10 tools), APA/MLA/Chicago/IEEE/Vancouver citation rendering, a
+   restore, group sync over file/folder/Git/WebDAV/S3, an MCP server
+   (12 tools), APA/MLA/Chicago/IEEE/Vancouver citation rendering, a
    browser extension with DOI/arXiv enrichment, a small
    local web shell, a command palette, and themes.
 2. **The biggest remaining gaps are writing and capture**: five
@@ -142,7 +152,7 @@ the [changelog](../CHANGELOG.md).
    collections, saved searches, tag changes, related-item links,
    favorites, reading status/priority, notes, annotations and
    attachment rows travel through the op log, and attachment files
-   travel as hash-verified blobs on folder/Git/WebDAV (100 MiB
+   travel as hash-verified blobs on folder/Git/WebDAV/S3 (100 MiB
    cap; the single-file exchange is rows-only). The retraction
    cache, feed settings and the last-read PDF page are local-only.
 4. **Metadata is now editable** in the inspector and CLI, tags can be
@@ -154,7 +164,7 @@ the [changelog](../CHANGELOG.md).
 
 Only claims that work end to end today:
 
-- **MCP-native library for AI agents** — 9 stdio tools, including
+- **MCP-native library for AI agents** — 12 stdio tools, including
   `search_full_text` and real per-page `get_paper_chunks`.
 - **Coordinate-grounded PDF passages** — search returns the paper,
   page, snippet and a line-union bounding box, not just a hit list.
@@ -210,10 +220,10 @@ next-step guidance; the contributor list below orders the work.
 | Cite-while-you-write (Word/LibreOffice/Google Docs plugins, live citations) | missing | No word-processor add-in and no live/refreshable citations. Substitutes: inspector Copy citation / Copy bibliography (five styles), `scholara cite` / `scholara bibliography`, MCP `format_citation`, Copy BibLaTeX and the export formats | H | L |
 | Quick Copy / drag citations, formatted bibliography copy | partial | Inspector style picker (APA/MLA/Chicago/IEEE/Vancouver) with Copy citation and Copy bibliography buttons, plus Copy BibLaTeX; no drag-out citations or multi-select quick copy yet | M | M |
 | Sync: own account/cloud | missing (by design) | Local-first; there is no hosted service or account | M | L |
-| Sync: WebDAV | done | WebDAV transport with https-only remotes and environment-variable credentials (`scholara-sync`) — carries the op log plus attachment blobs in a `blobs/` collection (hash-verified, 100 MiB cap) | — | — |
-| Sync: S3/R2 object storage | missing | The transport trait is ready for it; no implementation yet | M | M |
+| Sync: WebDAV | done | WebDAV transport with https-only remotes (`scholara-sync`) — carries the op log plus attachment blobs in a `blobs/` collection (hash-verified, 100 MiB cap); desktop Sync dialog picker with URL/username, session-only password (never in plain settings; no OS keyring yet) and Test connection | — | — |
+| Sync: S3/R2 object storage | done | Hand-written SigV4, path-style PUT/GET/HEAD/LIST (`scholara-sync::s3`), ops + hash-verified blobs under a bucket prefix, keys from the environment only, `scholara sync --transport s3`; no desktop form yet, live buckets untested (mock-server tests) | — | — |
 | Sync: file/folder/Git group transports | done (beyond Zotero) | Folder and Git transports with `ops/` batches and a content-addressed `blobs/` area for attachment files, `group init`/`group status` CLI, sync dialog in the UI; the single-file exchange carries attachment rows only (shown not-downloaded) | — | — |
-| Attachment file sync | done | Attachment rows sync as op-log entities (link/rename/unlink, size/MIME, tombstones, one-time backfill); bytes travel in `blobs/` on folder/Git/WebDAV, deduplicated and BLAKE3-verified on receipt, 100 MiB cap, not-downloaded state until fetched; single-file transport is rows-only by design | — | — |
+| Attachment file sync | done | Attachment rows sync as op-log entities (link/rename/unlink, size/MIME, tombstones, one-time backfill); bytes travel in `blobs/` on folder/Git/WebDAV/S3, deduplicated and BLAKE3-verified on receipt, 100 MiB cap, not-downloaded state until fetched; single-file transport is rows-only by design | — | — |
 | Notes/annotations/favorites sync | done | Favorites, reading status/priority, notes and annotations (create/edit/delete with tombstones, whole-value HLC last-writer-wins, one-time backfill of pre-sync libraries) sync through the op log (issue #33); feed settings still have no op-log entity | — | — |
 | Groups/sharing (roles, permissions, public/private, member management) | partial | A "group" is a shared op-log location; there is no identity, roles, permissions, or revocation — anyone with access to the repo or folder can write | M | L |
 | RSS feeds (subscribe, read/unread, save to library) | done (manual refresh) | RSS 2.0/Atom parser, sidebar + CLI subscriptions, entries saved unread into a feed collection with entry/duplicate dedupe; no background polling or separate feed inbox | — | — |
@@ -227,7 +237,7 @@ next-step guidance; the contributor list below orders the work.
 | Import CSL-JSON / CSV | done | `import_csl_json` / `import_csv` in `scholara-bib`, CLI `scholara import file.json\|file.csv`; round-trips own exports, header/field variants, malformed rows reported not fatal, duplicates skipped by DOI/ISBN/title. No Mendeley/EndNote-native importers | — | — |
 | Rich item fields (journal, volume, pages, publisher, ISBN, ISSN, edition…) | done | Model + migrated schema + inspector DETAILS + Edit form/`scholara edit` with validation + all importers/exporters + Zotero import | — | — |
 | API (web API / local HTTP API) | partial | Local connector HTTP API (save with embedded-metadata capture + PDF attach, collections/tags picker reads, search/get/delete/export/events) with bearer auth; no notes endpoints and no hosted API | M | M |
-| MCP server | done (beyond Zotero) | 10 tools over stdio on `rmcp` 2.1 (MCP `2025-11-25`), including real chunks + `search_full_text`; caveats: `get_citation_graph` returns no edges yet, `add_paper` is a title stub, no Streamable HTTP transport | — | — |
+| MCP server | done (beyond Zotero) | 12 tools over stdio on `rmcp` 2.1 (MCP `2025-11-25`), including real chunks + `search_full_text`, rich-metadata `add_paper`, `get_item`/`get_paper` with related/attachments/annotations summary, and `get_citation_graph`/`citation_graph` over related-item + duplicate-group edges (no extracted reference lists are stored, so no bibliographic citation edges); caveat: no Streamable HTTP transport | — | — |
 | Plugins/extensions | missing | No plugin API or loader | M | L |
 | Mobile apps (iOS/Android) | missing | Desktop Linux AppImage; CLI/daemon/MCP on Windows/macOS; no mobile | H | L |
 | Web library | partial | The connector serves a small local web shell (list/search/tags/add); it is not a hosted library and has no PDF, notes, or collections UI | M | M |
@@ -299,7 +309,8 @@ places to differentiate rather than imitate:
   Attachment and annotation sync would complete it.
 - **An MCP-native library** — agents can search, retrieve grounded
   PDF passages and cite your library today; annotation export and a
-  real citation graph would make it considerably more powerful.
+  extracted reference lists would make its graph bibliographic; today
+  the graph edges are related-item links and duplicate groups.
 - **Local-first with no account**, a command palette, and themes —
   shipped positioning, not roadmap.
 
@@ -347,7 +358,7 @@ Where to look in this repository to check a row above:
 - Sync transports: `crates/scholara-sync/src/transport.rs`.
 - Desktop UI (sidebar, duplicates, notes, PDF reader, palette,
   settings, updater): `crates/scholara-ui/src/`.
-- MCP tools, including the stub citation graph:
+- MCP tools, including the related/duplicate citation graph:
   `crates/scholara-mcp/src/lib.rs`.
 - Specs under `docs/specs/` describe goals, some of which are not in
   code yet; where a spec and this file disagree about what exists,

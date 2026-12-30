@@ -79,13 +79,20 @@ pub struct GroupSettings {
     /// The group's Git branch.
     #[serde(default)]
     pub branch: String,
+    /// The WebDAV username. The password is deliberately NOT here:
+    /// settings are plain JSON on disk, and there is no OS-keyring
+    /// integration yet, so the password lives only in the sync
+    /// dialog for the session (or in the
+    /// `SCHOLARA_WEBDAV_PASSWORD` environment variable).
+    #[serde(default)]
+    pub username: String,
 }
 
 /// Where the operation log travels when a group syncs.
 ///
 /// A group library is a shared place the members of a group meet: a file
 /// handed over by hand, a shared folder (a cloud drive, a sync folder, a
-/// network mount) or a Git repository — the group works on a repo together,
+/// network mount), a Git repository or a WebDAV collection — the group works on a repo together,
 /// so the op log lives in the repo as ordinary files.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,6 +104,10 @@ pub enum SyncTransport {
     Folder,
     /// A Git repository: a local clone and the group's remote.
     Git,
+    /// A WebDAV server: the group's collection URL plus a username;
+    /// the password is session-only (see `GroupSettings::username`).
+    #[serde(rename = "webdav")]
+    WebDav,
 }
 
 impl SyncTransport {
@@ -106,6 +117,7 @@ impl SyncTransport {
             SyncTransport::File => "file",
             SyncTransport::Folder => "folder",
             SyncTransport::Git => "git",
+            SyncTransport::WebDav => "webdav",
         }
     }
 
@@ -115,6 +127,7 @@ impl SyncTransport {
             SyncTransport::File => "Peer file",
             SyncTransport::Folder => "Shared folder",
             SyncTransport::Git => "Git repository",
+            SyncTransport::WebDav => "WebDAV",
         }
     }
 
@@ -129,6 +142,9 @@ impl SyncTransport {
             }
             SyncTransport::Git => {
                 "The group works on a repository together: the operation log lives in the repo as ordinary files, so the group gets the history and the review for free. Point the app at the clone and at the group's remote."
+            }
+            SyncTransport::WebDav => {
+                "Point every member at the same WebDAV collection (Nextcloud, mod_dav, a hosted DAV folder) over https. The username is remembered on this device; the password is kept only for this session, never written to settings."
             }
         }
     }
@@ -199,6 +215,7 @@ mod tests {
                 path: "/home/me/papers-group".into(),
                 remote: "git@github.com:our-lab/papers.git".into(),
                 branch: "main".into(),
+                username: String::new(),
             },
             updates: UpdateSettings {
                 check: true,
@@ -207,6 +224,25 @@ mod tests {
             },
         };
         let text = serde_json::to_string(&settings).expect("settings serialise");
+        let back: Settings = serde_json::from_str(&text).expect("settings parse");
+        assert_eq!(settings, back);
+    }
+
+    #[test]
+    fn webdav_settings_never_carry_a_password() {
+        let settings = Settings {
+            group: GroupSettings {
+                transport: SyncTransport::WebDav,
+                path: "https://dav.example.com/group".into(),
+                username: "reader".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&settings).expect("settings serialise");
+        assert!(text.contains("webdav"), "got: {text}");
+        assert!(text.contains("reader"), "got: {text}");
+        assert!(!text.contains("password"), "got: {text}");
         let back: Settings = serde_json::from_str(&text).expect("settings parse");
         assert_eq!(settings, back);
     }

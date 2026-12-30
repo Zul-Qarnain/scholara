@@ -40,8 +40,8 @@
 - **Migration:** Zotero import (items, creators, tags, collection tree, child notes, PDF annotations, attachment files); BibTeX, RIS, CSL-JSON and CSV import from the CLI (duplicates skipped by DOI/ISBN/title)
 - **Feeds:** RSS/Atom subscriptions refreshed manually into a collection as unread papers
 - **Capture:** add by identifier — paste a DOI, arXiv ID, ISBN or PMID in the desktop `+ Add` dialog or `scholara add --identifier <id>` and the metadata (plus the legal open-access PDF, when one exists) is fetched automatically; add by PDF — `scholara add --pdf <file.pdf>` (or "Add a PDF" in `+ Add`) identifies a dropped PDF from its first pages, resolves and attaches it, and keeps a stub with the file attached when identification fails; browser extension save with clean-room embedded-metadata capture (`citation_*`, Dublin Core, JSON-LD, OpenGraph, COinS, plus arXiv/PubMed/doi.org URL rules), the page's advertised PDF attached when it has one, a collection/tag picker in the popup, duplicate saves filed onto the existing record, and CrossRef/arXiv enrichment filling only missing fields — with an offline fallback that still saves the page. Generic embedded metadata, not thousands of site translators: pages embedding no standard metadata save as title + URL
-- **Group sync:** shared file, folder, Git repository or WebDAV — items, collections, saved searches, tags, related links, favorites, reading status/priority, notes, highlights and attachment rows travel through the op log (last writer wins), and the attachment files themselves travel as hash-verified blobs on the folder/Git/WebDAV transports (the single file carries rows only, shown not-downloaded)
-- **Automation:** CLI, single-writer daemon, MCP server (10 tools) and a browser extension
+- **Group sync:** shared file, folder, Git repository, WebDAV or S3/R2 object storage — items, collections, saved searches, tags, related links, favorites, reading status/priority, notes, highlights and attachment rows travel through the op log (last writer wins), and the attachment files themselves travel as hash-verified blobs on the folder/Git/WebDAV/S3 transports (the single file carries rows only, shown not-downloaded)
+- **Automation:** CLI, single-writer daemon, MCP server (12 tools) and a browser extension
 
 What is missing compared with Zotero — the thousands of other CSL
 styles, a Word/LibreOffice cite-while-you-write plugin, more — is
@@ -54,8 +54,9 @@ for contributors.
 | Linux x86-64 | AppImage | Yes |
 | Windows x86-64 | Not yet | Yes |
 | macOS (Apple Silicon) | Not yet | Yes |
+| macOS (Intel x86-64) | Not yet | Yes (from the next tagged release) |
 
-MCP tools: `search_library`, `search_full_text`, `get_item`, `add_paper`, `get_citation_graph` (in-process graph only), `export_bibliography`, `compare_papers`, `get_paper_chunks`, `create_annotation`, `format_citation`.
+MCP tools: `search_library`, `search_full_text`, `get_item`, `get_paper` (alias), `add_paper` (full rich metadata), `get_citation_graph`, `citation_graph` (alias; related-item and duplicate-group edges — Scholara stores no extracted reference lists, so it never invents citations), `export_bibliography`, `compare_papers`, `get_paper_chunks`, `create_annotation`, `format_citation`. `get_item`/`get_paper` also return related items, attachments and an annotations summary.
 
 ---
 
@@ -269,7 +270,7 @@ or `$SCHOLARA_DB`.
 | `scholara collection list` / `rename <id> "NAME" [--parent ID\|--top-level]` / `delete <id>` | Lists the tree as JSON, renames/moves, or deletes (papers stay; subcollections move up) |
 | `scholara serve [--socket PATH]` | Runs the IPC daemon in the foreground |
 | `scholara search "TEXT" [--semantic] [--limit N]` | Searches the library; `--semantic` ranks by embedding similarity |
-| `scholara sync <PATH> [--transport file\|folder\|git\|webdav] [--remote URL] [--branch B]` | Exchanges the op log (and, except on `file`, attachment files) with a peer or a group; the report counts `blobs_uploaded/downloaded/missing/rejected/skipped_too_large` |
+| `scholara sync <PATH> [--transport file\|folder\|git\|webdav\|s3] [--remote URL] [--branch B]` | Exchanges the op log (and, except on `file`, attachment files) with a peer or a group; the report counts `blobs_uploaded/downloaded/missing/rejected/skipped_too_large` |
 | `scholara group init <PATH> --remote <URL>` | Sets up a group: the local copy, the remote and a README for the next member |
 | `scholara group status <PATH> --remote <URL>` | What the group holds, and what this library has of it |
 
@@ -294,8 +295,8 @@ points their copy at the same place, and the operations are merged there:
 last writer wins, so the same paper edited in two places keeps the newer
 edit and the older one is skipped.
 
-Four places to meet, chosen in the app's **Sync** dialog or on the command
-line:
+Five places to meet — four in the app's **Sync** dialog, all five on the
+command line:
 
 | Transport | The group is | Good for |
 |---|---|---|
@@ -303,13 +304,14 @@ line:
 | `folder` | a shared folder — a cloud drive, a sync folder, a network mount | a small group on Dropbox, OneDrive or Syncthing |
 | `git` | a Git repository | a group working on a repository together |
 | `webdav` | a WebDAV collection (Nextcloud, mod_dav…) | a group with a DAV server |
+| `s3` | an S3-compatible bucket (AWS S3, Cloudflare R2, MinIO) | a group with object storage |
 
-Attachment files ride beside the log on the folder, Git and WebDAV
+Attachment files ride beside the log on the folder, Git, WebDAV and S3
 transports, in a content-addressed `blobs/` area: deduplicated by
 hash, verified on receipt, capped at 100 MiB per file. The single
 `file` exchange carries attachment rows only (embedding bytes would
 break older peers), so those attachments show as not-downloaded
-until a folder/Git/WebDAV sync fetches them; the sync report counts
+until a folder/Git/WebDAV/S3 sync fetches them; the sync report counts
 uploaded/downloaded/missing/rejected blobs either way.
 
 **The Git one is the interesting one.** The operation log lives in the
@@ -342,7 +344,22 @@ $ scholara group status ~/papers-group --remote git@github.com:our-lab/papers.gi
 
 The daemon is the single writer, so the exchange always happens there; the
 app and the CLI only name the place. In the app the connection is remembered
-on the device — the sidebar shows the group and syncs it with one click.
+on the device — the sidebar shows the group and syncs it with one click. The
+app's Sync dialog covers file/folder/Git/WebDAV (with a Test connection
+button); the WebDAV username is remembered, but the password is kept only
+for the session — settings are plain JSON and there is no OS-keyring
+integration yet, so it is never written to disk. S3/R2 is CLI/daemon today:
+
+```bash
+$ export SCHOLARA_S3_BUCKET=our-papers SCHOLARA_S3_PREFIX=group
+$ export SCHOLARA_S3_REGION=auto   # R2; AWS wants the bucket's region
+$ export SCHOLARA_S3_ACCESS_KEY_ID=… SCHOLARA_S3_SECRET_ACCESS_KEY=…
+$ scholara --db library.sqlite sync . --transport s3 \
+    --remote https://<account>.r2.cloudflarestorage.com
+```
+
+S3 keys come from the environment only (`SCHOLARA_S3_*` or the `AWS_*`
+spellings) and are never stored; requests are SigV4-signed, path-style.
 
 ### Daemon (single writer) and IPC
 
@@ -423,10 +440,11 @@ This is an **alpha**, not production software:
 - Feed settings, the retraction cache and the last-read PDF page do
   not travel through sync (the page is device-local by design).
   Favorites, reading status/priority, notes, highlights and
-  attachments (rows everywhere, files on folder/Git/WebDAV) do.
+  attachments (rows everywhere, files on folder/Git/WebDAV/S3) do.
   Attachment blobs over 100 MiB sync their row only.
-- Sync moves over the file, folder, Git and WebDAV transports; S3/R2 object
-  transports are still to come.
+- Sync moves over the file, folder, Git, WebDAV and S3/R2 transports.
+  The desktop Sync dialog has no S3 form yet (CLI/daemon only), and the
+  WebDAV password is session-only until OS-keyring storage lands.
 - MCP transport is stdio only; there is no Streamable HTTP transport yet.
   The server runs on `rmcp` 2.1 (MCP protocol `2025-11-25`).
 - No plugin support yet — the
@@ -434,7 +452,7 @@ This is an **alpha**, not production software:
   with impact and effort for contributors, is in
   [`docs/FEATURE_GAP.md`](docs/FEATURE_GAP.md).
 
-Roadmap order: neural embeddings → S3/R2 transports →
+Roadmap order: neural embeddings →
 plugin support. GitHub Releases publishing is done: a tagged build attaches
 the AppImage to the release automatically. Tracked in
 [`CHANGELOG.md`](CHANGELOG.md) and the specs.

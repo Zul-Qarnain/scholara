@@ -317,6 +317,11 @@ pub struct ScholaraApp {
     sync_remote: Entity<InputState>,
     /// The sync form: the group's Git branch.
     sync_branch: Entity<InputState>,
+    /// The sync form: the WebDAV username (remembered on device).
+    sync_username: Entity<InputState>,
+    /// The sync form: the WebDAV password. Session-only: it is
+    /// never written to settings (plain JSON, no OS keyring yet).
+    sync_password: Entity<InputState>,
     /// The group's connection waiting to be pushed into the sync form.
     ///
     /// `InputState::set_value` needs a `Window`, which only `render` has, so
@@ -545,6 +550,12 @@ impl ScholaraApp {
         let sync_remote = cx
             .new(|cx| InputState::new(window, cx).placeholder("git@github.com:you/your-group.git"));
         let sync_branch = cx.new(|cx| InputState::new(window, cx).placeholder("main"));
+        let sync_username = cx.new(|cx| InputState::new(window, cx).placeholder("WebDAV username"));
+        let sync_password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("WebDAV password (this session only)")
+                .masked(true)
+        });
         // The collection form keeps its own input state so the field can be
         // reset when the dialog opens again.
         let collection_name =
@@ -648,6 +659,8 @@ impl ScholaraApp {
             sync_transport: SyncTransport::File,
             sync_remote,
             sync_branch,
+            sync_username,
+            sync_password,
             attach_task: None,
             sync_task: None,
             note_task: None,
@@ -2160,12 +2173,18 @@ impl ScholaraApp {
         } else {
             branch.trim().to_string()
         };
+        let username = self
+            .sync_username
+            .read_with(cx, |state, _| state.value().to_string());
         let mut saved = settings::load();
+        // The WebDAV password is never saved: settings are plain
+        // JSON and there is no OS-keyring integration yet.
         saved.group = settings::GroupSettings {
             transport: self.sync_transport,
             path: path.trim().to_string(),
             remote: remote.trim().to_string(),
             branch,
+            username: username.trim().to_string(),
         };
         if let Err(e) = settings::save(&saved) {
             tracing::warn!(error = %e, "could not save the settings");
@@ -2184,6 +2203,9 @@ impl ScholaraApp {
                 SyncTransport::File => "Type the path of the peer op-log file".into(),
                 SyncTransport::Folder => "Type the path of the shared folder".into(),
                 SyncTransport::Git => "Type the path of the local clone of the group's repo".into(),
+                SyncTransport::WebDav => {
+                    "Type the https URL of the group's WebDAV collection".into()
+                }
             };
             cx.notify();
             return;
@@ -2205,10 +2227,28 @@ impl ScholaraApp {
             cx.notify();
             return;
         }
+        // For WebDAV the path field holds the collection URL, which
+        // is also the daemon's `remote`.
+        let remote = if transport == SyncTransport::WebDav {
+            path.clone()
+        } else {
+            remote
+        };
+        let username = self
+            .sync_username
+            .read_with(cx, |state, _| state.value().to_string())
+            .trim()
+            .to_string();
+        let password = self
+            .sync_password
+            .read_with(cx, |state, _| state.value().to_string());
         let socket = socket_path();
 
         let task = cx.spawn(async move |this, cx| {
-            let result = run_sync(&socket, &path, transport, &remote, &branch).await;
+            let result = run_sync(
+                &socket, &path, transport, &remote, &branch, &username, &password,
+            )
+            .await;
             let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
                 match result {
                     Ok((applied, skipped, exported)) => {
@@ -2223,6 +2263,42 @@ impl ScholaraApp {
                         this.status_message = format!("Sync failed: {e}");
                     }
                 }
+                cx.notify();
+            });
+        });
+        self.sync_task = Some(task);
+    }
+
+    /// Probe the WebDAV collection without syncing.
+    fn test_webdav_connection(&mut self, cx: &mut Context<Self>) {
+        let url = self
+            .sync_path
+            .read_with(cx, |state, _| state.value().to_string())
+            .trim()
+            .to_string();
+        if url.is_empty() {
+            self.status_message = "Type the https URL of the group's WebDAV collection".into();
+            cx.notify();
+            return;
+        }
+        let username = self
+            .sync_username
+            .read_with(cx, |state, _| state.value().to_string())
+            .trim()
+            .to_string();
+        let password = self
+            .sync_password
+            .read_with(cx, |state, _| state.value().to_string());
+        self.status_message = "Testing the WebDAV connection…".into();
+        cx.notify();
+        let socket = socket_path();
+        let task = cx.spawn(async move |this, cx| {
+            let result = test_sync_connection(&socket, &url, &username, &password).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
+                this.status_message = match result {
+                    Ok(()) => "WebDAV connection OK".into(),
+                    Err(e) => format!("WebDAV connection failed: {e}"),
+                };
                 cx.notify();
             });
         });
@@ -2300,6 +2376,10 @@ impl Render for ScholaraApp {
             let branch = group.branch.clone();
             self.sync_branch
                 .update(cx, |state, cx| state.set_value(branch, window, cx));
+            let username = group.username.clone();
+            self.sync_username
+                .update(cx, |state, cx| state.set_value(username, window, cx));
+            // The password is session-only and is never restored.
         }
 
         if let Some(body) = self.pending_note.take() {
@@ -4951,6 +5031,7 @@ impl ScholaraApp {
             SyncTransport::File,
             SyncTransport::Folder,
             SyncTransport::Git,
+            SyncTransport::WebDav,
         ] {
             let active = self.sync_transport == transport;
             let pick = entity.clone();
@@ -5043,6 +5124,9 @@ impl ScholaraApp {
                                     "The shared folder every member points at."
                                 }
                                 SyncTransport::Git => "The local clone of the group's repo.",
+                                SyncTransport::WebDav => {
+                                    "The https URL of the group's WebDAV collection."
+                                }
                             }),
                     )
                     .child(Input::new(&self.sync_path).h(px(32.)))
@@ -5056,6 +5140,18 @@ impl ScholaraApp {
                         )
                         .child(Input::new(&self.sync_remote).h(px(32.)))
                         .child(Input::new(&self.sync_branch).h(px(32.)))
+                    })
+                    .when(self.sync_transport == SyncTransport::WebDav, |this| {
+                        this.child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(palette::text_faint())
+                                .child(
+                                    "Username and password. The username is remembered on this device; the password stays in this session only and is never written to settings.",
+                                ),
+                        )
+                        .child(Input::new(&self.sync_username).h(px(32.)))
+                        .child(Input::new(&self.sync_password).h(px(32.)).mask_toggle())
                     })
                     .child(
                         div()
@@ -5071,6 +5167,14 @@ impl ScholaraApp {
                             .flex_row()
                             .gap(px(8.))
                             .justify_end()
+                            .when(self.sync_transport == SyncTransport::WebDav, |this| {
+                                this.child(self.action_button(
+                                    "btn-test-webdav",
+                                    "Test connection",
+                                    entity.clone(),
+                                    |this, cx| this.test_webdav_connection(cx),
+                                ))
+                            })
                             .child(self.action_button(
                                 "btn-cancel-sync",
                                 "Cancel",
@@ -8793,6 +8897,8 @@ async fn run_sync(
     transport: SyncTransport,
     remote: &str,
     branch: &str,
+    username: &str,
+    password: &str,
 ) -> Result<(u64, u64, u64), String> {
     let value = daemon_request(
         socket,
@@ -8802,6 +8908,8 @@ async fn run_sync(
             "transport": transport.id(),
             "remote": remote,
             "branch": branch,
+            "username": username,
+            "password": password,
         }),
     )
     .await?;
@@ -8809,6 +8917,27 @@ async fn run_sync(
     let skipped = value["skipped"].as_u64().unwrap_or(0);
     let exported = value["exported"].as_u64().unwrap_or(0);
     Ok((applied, skipped, exported))
+}
+
+/// Probe the WebDAV collection through the daemon (no sync).
+async fn test_sync_connection(
+    socket: &Path,
+    url: &str,
+    username: &str,
+    password: &str,
+) -> Result<(), String> {
+    daemon_request(
+        socket,
+        "library.sync.test",
+        serde_json::json!({
+            "transport": "webdav",
+            "remote": url,
+            "username": username,
+            "password": password,
+        }),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Import a Zotero library through the daemon.

@@ -24,6 +24,34 @@ All notable changes to Scholara are documented here, following
   sidebar and inspector cannot crush the centre pane.
 
 ### Added
+- **MCP depth, S3/R2 sync transport, WebDAV in the desktop app, and a
+  macOS Intel release asset.** MCP grows to 12 tools:
+  `get_citation_graph` (plus a `citation_graph` alias) now returns real
+  edges — related-item links and duplicate groups (matched on
+  DOI/ISBN/title), breadth-first to depth 3, capped at 200 nodes —
+  instead of a lone node; Scholara stores no extracted reference
+  lists, so the graph honestly never claims bibliographic citations.
+  `add_paper` accepts full rich metadata (creators with roles, date,
+  URL, abstract, tags, collections, on top of the existing identifier
+  and container fields), and `get_item` (plus a `get_paper` alias)
+  returns related items, attachments and an annotations summary
+  (count + most recent 10, clipped). Group sync gains an
+  S3-compatible transport (issue #11: AWS S3, Cloudflare R2, MinIO)
+  with hand-written SigV4 signing over the existing `sha2` dependency
+  (no AWS SDK), path-style PUT/GET/HEAD/LIST, the same `ops/` +
+  `blobs/` layout with dedupe and hash verification, and
+  `scholara sync --transport s3 --remote <endpoint>`; bucket, prefix
+  and region come from `SCHOLARA_S3_*` and the keys from the
+  environment only (`SCHOLARA_S3_*`/`AWS_*`), never stored or logged.
+  It is mock-server tested; live buckets are untested, and there is
+  no desktop form for S3 yet. The desktop Sync dialog gains WebDAV
+  (issue #12): collection URL and username fields (remembered on the
+  device), a masked password field that is session-only — settings
+  are plain JSON and there is no OS-keyring integration yet, so the
+  password is never written to disk — and a Test connection button
+  (daemon `library.sync.test`, which also probes S3). The release
+  workflow adds a `macos-x86_64` asset (issue #20), cross-compiled on
+  the Apple Silicon runner; it takes effect from the next tag.
 - **CSL-JSON and CSV import; Zotero import keeps the tree, notes and
   annotations.** `scholara import file.json` / `file.csv` (auto-detected,
   or `--format csl-json|csv`) round-trips Scholara's own CSL-JSON/CSV

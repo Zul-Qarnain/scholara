@@ -28,6 +28,13 @@ jobs:
             os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
+          # Intel Macs: cross-compiled on the Apple Silicon runner
+          # (GitHub's Intel runners are retired); the asset is
+          # scholara-<tag>-macos-x86_64.tar.gz like the others.
+          - name: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -91,6 +98,5 @@ jobs:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') || contains(github.ref, 'rc') }}
           body: |
-            > Alpha software: the headless core works; desktop UI, PDF/RAG,
-            > and three MCP tools are still stubs. See CHANGELOG.md
-            > "Known limitations" before adopting.
+            > Alpha software: back up your library before importing into
+            > it. See CHANGELOG.md "Known limitations" before adopting.
