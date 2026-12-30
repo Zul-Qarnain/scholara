@@ -42,7 +42,8 @@ released; see the [changelog](../CHANGELOG.md).
   now in the model and schema (existing libraries migrate in place),
   shown in the inspector DETAILS section, carried by BibLaTeX/BibTeX/
   RIS/CSL-JSON/CSV export and BibTeX/RIS import, and kept on Zotero
-  import. Inspector editing of these fields is not wired yet.
+  import, and editable in the inspector Edit form / `scholara edit`
+  with daemon-side identifier validation.
 - **Add by identifier (magic wand).** One input in the desktop `+ Add`
   dialog and `scholara add --identifier <id>` (or `--doi` with no
   title) accepts a DOI (bare, `doi:`, doi.org URL), arXiv ID/URL,
@@ -218,8 +219,6 @@ including the star requirement for merging.
 ### Bigger, high-impact work
 
 - **Multi-tag filter** (M, S): filter by more than one tag at once.
-- **Inspector metadata editing** (M, S–M): edit title/authors/year and
-  the rich fields in place instead of delete-and-re-add.
 - **Notes/annotations/favorites/attachment sync** (H, M–L): new op-log
   entities and, for attachments, blob transport. Needs a design
   discussion first, especially around privacy of annotations in groups.

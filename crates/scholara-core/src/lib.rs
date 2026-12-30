@@ -15,8 +15,8 @@ use scholara_ingest::ZoteroImporter;
 use scholara_ingest::resolvers::{self, Identifier, MetadataEnricher, ResolverBases};
 use scholara_models::{
     AddIdentifierOutcome, Annotation, Attachment, Collection, DomainEvent, FullTextHit,
-    IndexReport, Item, ItemFilter, ItemSort, ItemSummary, Note, OpLogEntry, Page, PdfStatus,
-    SavedSearch, SavedSearchSummary, TagCount, TagOutcome,
+    IndexReport, Item, ItemFilter, ItemMetadataPatch, ItemSort, ItemSummary, Note, OpLogEntry,
+    Page, PdfStatus, SavedSearch, SavedSearchSummary, TagCount, TagOutcome,
 };
 use scholara_sync::{SyncError, Transport};
 use std::path::{Path, PathBuf};
@@ -157,6 +157,104 @@ fn extract_pdf_chunks(path: &Path) -> Result<Vec<scholara_db::ChunkRow>, String>
         }
     }
     Ok(out)
+}
+
+/// Trim/clear/normalise a metadata patch in place; error writes nothing.
+fn validate_metadata_patch(patch: &mut ItemMetadataPatch, old: &Item) -> Result<(), CoreError> {
+    fn clean(value: &mut Option<String>) {
+        *value = value
+            .take()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+    }
+    patch.title = patch.title.trim().to_owned();
+    if patch.title.is_empty() {
+        return Err(CoreError::Identifier("title must not be empty".into()));
+    }
+    for creator in &patch.creators {
+        if creator.family_name.trim().is_empty() {
+            return Err(CoreError::Identifier(
+                "every creator needs a family name".into(),
+            ));
+        }
+    }
+    for field in [
+        &mut patch.date,
+        &mut patch.url,
+        &mut patch.container_title,
+        &mut patch.volume,
+        &mut patch.issue,
+        &mut patch.pages,
+        &mut patch.publisher,
+        &mut patch.edition,
+        &mut patch.abstract_text,
+    ] {
+        clean(field);
+    }
+    if let Some(year) = patch.year
+        && !(1000..=2100).contains(&year)
+    {
+        return Err(CoreError::Identifier(format!(
+            "year {year} is out of range"
+        )));
+    }
+    // Keep date/year coherent when only the year changed.
+    if patch.year != old.year
+        && patch.date == old.date
+        && (old.date.is_none() || old.date.as_deref() == old.year.map(|y| y.to_string()).as_deref())
+    {
+        patch.date = patch.year.map(|y| y.to_string());
+    }
+    clean(&mut patch.doi);
+    if let Some(doi) = &patch.doi {
+        patch.doi = Some(
+            resolvers::normalize_doi(doi)
+                .ok_or_else(|| CoreError::Identifier(format!("invalid DOI {doi:?}")))?,
+        );
+    }
+    clean(&mut patch.isbn);
+    if let Some(isbn) = &patch.isbn {
+        patch.isbn = Some(
+            resolvers::normalize_isbn(isbn)
+                .ok_or_else(|| CoreError::Identifier(format!("invalid ISBN {isbn:?}")))?,
+        );
+    }
+    clean(&mut patch.arxiv_id);
+    if let Some(arxiv) = &patch.arxiv_id {
+        patch.arxiv_id = Some(
+            resolvers::normalize_arxiv_id(arxiv)
+                .ok_or_else(|| CoreError::Identifier(format!("invalid arXiv id {arxiv:?}")))?,
+        );
+    }
+    clean(&mut patch.pmid);
+    if let Some(pmid) = &patch.pmid {
+        let digits = pmid.trim().trim_start_matches("pmid:").trim();
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            return Err(CoreError::Identifier(format!("invalid PMID {pmid:?}")));
+        }
+        patch.pmid = Some(digits.to_owned());
+    }
+    clean(&mut patch.issn);
+    if let Some(issn) = &patch.issn {
+        let compact: String = issn.chars().filter(|c| *c != '-').collect();
+        let valid = compact.len() == 8
+            && compact[..7].chars().all(|c| c.is_ascii_digit())
+            && compact[7..]
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == 'X' || c == 'x');
+        if !valid {
+            return Err(CoreError::Identifier(format!("invalid ISSN {issn:?}")));
+        }
+        patch.issn = Some(format!("{}-{}", &compact[..4], compact[4..].to_uppercase()));
+    }
+    if let Some(url) = &patch.url
+        && !(url.starts_with("http://") || url.starts_with("https://"))
+    {
+        return Err(CoreError::Identifier(format!(
+            "URL must start with http:// or https://, got {url:?}"
+        )));
+    }
+    Ok(())
 }
 
 /// Map a sync failure onto the core error type.
@@ -532,6 +630,55 @@ impl AppEngine {
             .lock()
             .expect("db mutex poisoned")
             .list_item_chunks(item_id)?)
+    }
+
+    /// Edit one paper's metadata (inspector form / CLI `edit`).
+    ///
+    /// The daemon loads the current record and applies only metadata
+    /// fields, so tags, collections, favourite, notes and attachments
+    /// can never be clobbered by a stale form. Identifiers are
+    /// normalised and validated; an invalid one writes nothing.
+    pub fn update_item_metadata(
+        &self,
+        id: &str,
+        mut patch: ItemMetadataPatch,
+        now_millis: i64,
+    ) -> Result<Item, CoreError> {
+        let mut db = self.db.lock().expect("db mutex poisoned");
+        let mut item = db
+            .get_item(id)?
+            .ok_or_else(|| DbError::ItemNotFound(id.to_owned()))?;
+        if item.deleted {
+            return Err(CoreError::Identifier("item is in the trash".into()));
+        }
+        validate_metadata_patch(&mut patch, &item)?;
+        item.item_type = patch.item_type;
+        item.title = patch.title;
+        item.creators = patch.creators;
+        item.date = patch.date;
+        item.year = patch.year;
+        item.doi = patch.doi;
+        item.url = patch.url;
+        item.container_title = patch.container_title;
+        item.volume = patch.volume;
+        item.issue = patch.issue;
+        item.pages = patch.pages;
+        item.publisher = patch.publisher;
+        item.isbn = patch.isbn;
+        item.issn = patch.issn;
+        item.edition = patch.edition;
+        item.arxiv_id = patch.arxiv_id;
+        item.pmid = patch.pmid;
+        item.abstract_text = patch.abstract_text;
+        item.updated_at = now_millis;
+        let entry = db.insert_item(&item)?;
+        drop(db);
+        let _ = self.events.send(DomainEvent {
+            kind: "item.upserted".into(),
+            entity_id: entry.entity_id,
+            hlc: entry.hlc,
+        });
+        Ok(item)
     }
 
     /// Exact trash count.
@@ -1261,6 +1408,58 @@ mod tests {
         assert_eq!(notes[0].body, note.body);
 
         drop(ro);
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metadata_edit_validates_and_preserves_the_rest() {
+        let dir = tmp_dir();
+        let eng = AppEngine::open(dir.join("library.sqlite")).unwrap();
+        let mut item = Item::new(
+            ItemType::JournalArticle,
+            "Neural Widgets",
+            1_700_000_000_000,
+        )
+        .unwrap();
+        item.tags = vec!["ml".into()];
+        item.year = Some(2020);
+        item.date = Some("2020".into());
+        eng.upsert_item(&item).unwrap();
+        eng.set_favorite(&item.id, true).unwrap();
+
+        let mut patch = ItemMetadataPatch::from_item(&item);
+        patch.title = "Neural Widgets, Revised".into();
+        patch.year = Some(2024);
+        patch.doi = Some("https://doi.org/10.1000/XYZ".into());
+        patch.container_title = Some("Journal of Examples".into());
+        patch.volume = Some("12".into());
+        patch.pages = Some("123-145".into());
+        let updated = eng
+            .update_item_metadata(&item.id, patch, 1_700_000_000_100)
+            .unwrap();
+        assert_eq!(updated.title, "Neural Widgets, Revised");
+        assert_eq!(updated.doi.as_deref(), Some("10.1000/xyz"));
+        assert_eq!(updated.date.as_deref(), Some("2024"));
+        assert_eq!(updated.tags, vec!["ml".to_string()]);
+        assert_eq!(updated.created_at, item.created_at);
+        let summaries = eng
+            .list_items(None, 10, &ItemFilter::default())
+            .unwrap()
+            .items;
+        assert!(summaries[0].is_favorite);
+
+        // Invalid identifier writes nothing.
+        let mut bad = ItemMetadataPatch::from_item(&updated);
+        bad.isbn = Some("9780306406158".into());
+        assert!(
+            eng.update_item_metadata(&item.id, bad, 1_700_000_000_200)
+                .is_err()
+        );
+        assert_eq!(
+            eng.get_item(&item.id).unwrap().unwrap().title,
+            "Neural Widgets, Revised"
+        );
         drop(eng);
         let _ = std::fs::remove_dir_all(&dir);
     }

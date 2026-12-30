@@ -301,6 +301,7 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         | "library.saved_searches.upsert"
         | "library.saved_searches.delete"
         | "library.saved_searches.items" => saved_search_frame(req, engine).await,
+        "library.item.update" => item_update_frame(req, engine).await,
         "library.tags.update" | "library.tags.delete" | "library.item.tags.set" => {
             tag_frame(req, engine).await
         }
@@ -754,6 +755,31 @@ async fn saved_search_frame(
     Ok(match res {
         Ok(Ok(v)) => ok(&req.id, v),
         Ok(Err(e)) => err(&req.id, -32000, e),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for `library.item.update` (inspector metadata edit).
+async fn item_update_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
+    let Some(id) = req.params.get("id").and_then(Value::as_str) else {
+        return Ok(bad_params(&req.id, "need id"));
+    };
+    let Some(patch_v) = req.params.get("patch") else {
+        return Ok(bad_params(&req.id, "need patch"));
+    };
+    let patch: scholara_models::ItemMetadataPatch =
+        serde_json::from_value(patch_v.clone()).map_err(|e| IpcError::Protocol(e.to_string()))?;
+    let id = id.to_owned();
+    let now = req
+        .params
+        .get("now_millis")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(now_millis);
+    let eng = Arc::clone(engine);
+    let res = tokio::task::spawn_blocking(move || eng.update_item_metadata(&id, patch, now)).await;
+    Ok(match res {
+        Ok(Ok(item)) => ok(&req.id, serde_json::json!({"item": item})),
+        Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
         Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
     })
 }

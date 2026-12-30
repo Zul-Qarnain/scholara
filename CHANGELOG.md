@@ -29,6 +29,12 @@ All notable changes to Scholara are documented here, following
   sidebar, trash view, `scholara trash --count` and
   `scholara empty-trash --yes`; one purge op per paper keeps group
   sync convergent.
+- Inspector metadata editing: Edit button opens a full bibliographic
+  form (type, title, creators, date/year, DOI/URL, journal, volume,
+  issue, pages, publisher, ISBN/ISSN, edition, arXiv, PMID, abstract)
+  with identifier normalisation/validation in the daemon; tags,
+  collections, favourite, notes and attachments are never clobbered.
+  CLI parity via `scholara edit`.
 
 ## [0.1.0-alpha.4] — 2026-12-30
 

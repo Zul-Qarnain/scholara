@@ -103,6 +103,52 @@ enum Cmd {
         #[arg(long = "tag")]
         tags: Vec<String>,
     },
+    /// Edit a paper's metadata. Only given fields change;
+    /// `--clear <field>` empties one (doi, url, container, volume,
+    /// issue, pages, publisher, isbn, issn, edition, arxiv, pmid,
+    /// abstract, date, year).
+    Edit {
+        id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        year: Option<i32>,
+        #[arg(long)]
+        date: Option<String>,
+        /// Replace creators: "Family, Given" (repeatable).
+        #[arg(long = "author")]
+        authors: Vec<String>,
+        #[arg(long)]
+        doi: Option<String>,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        container: Option<String>,
+        #[arg(long)]
+        volume: Option<String>,
+        #[arg(long)]
+        issue: Option<String>,
+        #[arg(long)]
+        pages: Option<String>,
+        #[arg(long)]
+        publisher: Option<String>,
+        #[arg(long)]
+        isbn: Option<String>,
+        #[arg(long)]
+        issn: Option<String>,
+        #[arg(long)]
+        edition: Option<String>,
+        #[arg(long)]
+        arxiv: Option<String>,
+        #[arg(long)]
+        pmid: Option<String>,
+        #[arg(long = "abstract")]
+        abstract_text: Option<String>,
+        #[arg(long = "clear")]
+        clear: Vec<String>,
+    },
     /// Soft-delete an item: move it to the trash (tombstone + op_log).
     Delete { id: String },
     /// Merge a duplicate record into the one to keep: missing fields,
@@ -491,6 +537,26 @@ impl Writer {
             }
             Writer::Local(e) => e
                 .delete_saved_search(id, now_millis)
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn update_item_metadata(
+        &mut self,
+        id: &str,
+        patch: &scholara_models::ItemMetadataPatch,
+    ) -> Result<serde_json::Value, String> {
+        match self {
+            Writer::Daemon(c) => c
+                .request(
+                    "library.item.update",
+                    serde_json::json!({ "id": id, "patch": patch, "now_millis": now_ms() }),
+                )
+                .await
+                .map_err(|e| e.to_string()),
+            Writer::Local(e) => e
+                .update_item_metadata(id, patch.clone(), now_ms())
+                .map(|item| serde_json::json!({ "item": item }))
                 .map_err(|e| e.to_string()),
         }
     }
@@ -896,6 +962,117 @@ async fn main() {
                 ),
                 Err(e) => {
                     eprintln!("merge: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Edit {
+            id,
+            title,
+            kind,
+            year,
+            date,
+            authors,
+            doi,
+            url,
+            container,
+            volume,
+            issue,
+            pages,
+            publisher,
+            isbn,
+            issn,
+            edition,
+            arxiv,
+            pmid,
+            abstract_text,
+            clear,
+        } => {
+            let engine = open_ro_or_exit(&ctx);
+            let item = match engine.get_item(&id) {
+                Ok(Some(item)) => item,
+                Ok(None) => {
+                    eprintln!("edit: no paper {id}");
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("edit: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let mut patch = scholara_models::ItemMetadataPatch::from_item(&item);
+            if let Some(title) = title {
+                patch.title = title;
+            }
+            if let Some(kind) = kind {
+                match kind.parse() {
+                    Ok(k) => patch.item_type = k,
+                    Err(_) => {
+                        eprintln!("edit: unknown kind {kind:?}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            if year.is_some() {
+                patch.year = year;
+            }
+            if date.is_some() {
+                patch.date = date;
+            }
+            if !authors.is_empty() {
+                patch.creators = authors.iter().map(|a| parse_author(a)).collect();
+            }
+            macro_rules! set_field {
+                ($field:ident, $value:expr) => {
+                    if $value.is_some() {
+                        patch.$field = $value;
+                    }
+                };
+            }
+            set_field!(doi, doi);
+            set_field!(url, url);
+            set_field!(container_title, container);
+            set_field!(volume, volume);
+            set_field!(issue, issue);
+            set_field!(pages, pages);
+            set_field!(publisher, publisher);
+            set_field!(isbn, isbn);
+            set_field!(issn, issn);
+            set_field!(edition, edition);
+            set_field!(arxiv_id, arxiv);
+            set_field!(pmid, pmid);
+            set_field!(abstract_text, abstract_text);
+            for field in &clear {
+                match field.as_str() {
+                    "doi" => patch.doi = None,
+                    "url" => patch.url = None,
+                    "container" => patch.container_title = None,
+                    "volume" => patch.volume = None,
+                    "issue" => patch.issue = None,
+                    "pages" => patch.pages = None,
+                    "publisher" => patch.publisher = None,
+                    "isbn" => patch.isbn = None,
+                    "issn" => patch.issn = None,
+                    "edition" => patch.edition = None,
+                    "arxiv" => patch.arxiv_id = None,
+                    "pmid" => patch.pmid = None,
+                    "abstract" => patch.abstract_text = None,
+                    "date" => patch.date = None,
+                    "year" => patch.year = None,
+                    other => {
+                        eprintln!("edit: cannot clear {other:?}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            let mut writer = open_writer(&ctx).await;
+            match writer.update_item_metadata(&id, &patch).await {
+                Ok(v) => println!(
+                    "{}",
+                    serde_json::json!({"id": id, "title": v["item"]["title"]})
+                ),
+                Err(e) => {
+                    eprintln!("edit: {e}");
                     std::process::exit(1);
                 }
             }

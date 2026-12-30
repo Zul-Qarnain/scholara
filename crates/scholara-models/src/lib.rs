@@ -150,6 +150,72 @@ pub struct Item {
     pub deleted: bool,
 }
 
+/// Full-form metadata edit: every editable field present, empty means
+/// clear. Tags/collections/favourite/notes/attachments are untouched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemMetadataPatch {
+    pub item_type: ItemType,
+    pub title: String,
+    pub creators: Vec<Creator>,
+    #[serde(default)]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub year: Option<i32>,
+    #[serde(default)]
+    pub doi: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub container_title: Option<String>,
+    #[serde(default)]
+    pub volume: Option<String>,
+    #[serde(default)]
+    pub issue: Option<String>,
+    #[serde(default)]
+    pub pages: Option<String>,
+    #[serde(default)]
+    pub publisher: Option<String>,
+    #[serde(default)]
+    pub isbn: Option<String>,
+    #[serde(default)]
+    pub issn: Option<String>,
+    #[serde(default)]
+    pub edition: Option<String>,
+    #[serde(default)]
+    pub arxiv_id: Option<String>,
+    #[serde(default)]
+    pub pmid: Option<String>,
+    #[serde(default)]
+    pub abstract_text: Option<String>,
+}
+
+impl ItemMetadataPatch {
+    /// The patch that changes nothing (CLI partial edits start here).
+    #[must_use]
+    pub fn from_item(item: &Item) -> Self {
+        Self {
+            item_type: item.item_type.clone(),
+            title: item.title.clone(),
+            creators: item.creators.clone(),
+            date: item.date.clone(),
+            year: item.year,
+            doi: item.doi.clone(),
+            url: item.url.clone(),
+            container_title: item.container_title.clone(),
+            volume: item.volume.clone(),
+            issue: item.issue.clone(),
+            pages: item.pages.clone(),
+            publisher: item.publisher.clone(),
+            isbn: item.isbn.clone(),
+            issn: item.issn.clone(),
+            edition: item.edition.clone(),
+            arxiv_id: item.arxiv_id.clone(),
+            pmid: item.pmid.clone(),
+            abstract_text: item.abstract_text.clone(),
+        }
+    }
+}
+
 impl Item {
     /// Minimal constructor; validates title non-empty.
     pub fn new(

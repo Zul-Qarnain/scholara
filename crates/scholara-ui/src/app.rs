@@ -33,10 +33,10 @@ use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
 
 use scholara_models::{
-    AddIdentifierOutcome, Annotation, Attachment, Collection, DuplicateGroup, FullTextHit,
-    ImportReport, Item, ItemFilter, ItemSort, ItemSummary, ItemType, Note, PdfStatus, SavedSearch,
-    SavedSearchSummary, SearchCondition, SearchField, SearchMatchMode, SearchOperator,
-    SidebarCounts, TagOutcome,
+    AddIdentifierOutcome, Annotation, Attachment, Collection, Creator, DuplicateGroup, FullTextHit,
+    ImportReport, Item, ItemFilter, ItemMetadataPatch, ItemSort, ItemSummary, ItemType, Note,
+    PdfStatus, SavedSearch, SavedSearchSummary, SearchCondition, SearchField, SearchMatchMode,
+    SearchOperator, SidebarCounts, TagOutcome,
 };
 
 use crate::library::LibraryStore;
@@ -127,6 +127,8 @@ enum Modal {
     SavedSearch,
     /// Edit or delete a tag.
     Tag,
+    /// Edit the selected paper's metadata.
+    EditItem,
 }
 
 /// What a row of the command palette does.
@@ -326,6 +328,27 @@ pub struct ScholaraApp {
     tag_color_choice: Option<String>,
     tag_error: Option<String>,
     tag_task: Option<Task<()>>,
+    edit_title: Entity<InputState>,
+    edit_date: Entity<InputState>,
+    edit_year: Entity<InputState>,
+    edit_doi: Entity<InputState>,
+    edit_url: Entity<InputState>,
+    edit_container: Entity<InputState>,
+    edit_volume: Entity<InputState>,
+    edit_issue: Entity<InputState>,
+    edit_pages: Entity<InputState>,
+    edit_publisher: Entity<InputState>,
+    edit_isbn: Entity<InputState>,
+    edit_issn: Entity<InputState>,
+    edit_edition: Entity<InputState>,
+    edit_arxiv: Entity<InputState>,
+    edit_pmid: Entity<InputState>,
+    edit_creators: Entity<TextareaState>,
+    edit_abstract: Entity<TextareaState>,
+    edit_kind: ItemType,
+    edit_item_id: Option<String>,
+    edit_error: Option<String>,
+    edit_task: Option<Task<()>>,
     /// The last failure of the collection form.
     collection_error: Option<String>,
     /// The in-flight collection request.
@@ -441,6 +464,24 @@ impl ScholaraApp {
         let saved_search_value = cx.new(|cx| InputState::new(window, cx).placeholder("Value"));
         let tag_name = cx.new(|cx| InputState::new(window, cx).placeholder("Tag name"));
         let tag_input = cx.new(|cx| InputState::new(window, cx).placeholder("Add a tag"));
+        let edit_title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
+        let edit_date = cx.new(|cx| InputState::new(window, cx).placeholder("2024-03-15"));
+        let edit_year = cx.new(|cx| InputState::new(window, cx).placeholder("2024"));
+        let edit_doi = cx.new(|cx| InputState::new(window, cx).placeholder("10.1000/xyz"));
+        let edit_url = cx.new(|cx| InputState::new(window, cx).placeholder("https://…"));
+        let edit_container =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Journal / proceedings"));
+        let edit_volume = cx.new(|cx| InputState::new(window, cx).placeholder("12"));
+        let edit_issue = cx.new(|cx| InputState::new(window, cx).placeholder("3"));
+        let edit_pages = cx.new(|cx| InputState::new(window, cx).placeholder("123-145"));
+        let edit_publisher = cx.new(|cx| InputState::new(window, cx).placeholder("Publisher"));
+        let edit_isbn = cx.new(|cx| InputState::new(window, cx).placeholder("978…"));
+        let edit_issn = cx.new(|cx| InputState::new(window, cx).placeholder("2049-3630"));
+        let edit_edition = cx.new(|cx| InputState::new(window, cx).placeholder("2nd"));
+        let edit_arxiv = cx.new(|cx| InputState::new(window, cx).placeholder("1706.03762"));
+        let edit_pmid = cx.new(|cx| InputState::new(window, cx).placeholder("12345678"));
+        let edit_creators = cx.new(|cx| TextareaState::new(window, cx));
+        let edit_abstract = cx.new(|cx| TextareaState::new(window, cx));
         // The command palette keeps its own query, highlight and scroll
         // state; the shell only tells it what the rows are.
         let command_state = cx.new(|cx| CommandState::new(window, cx));
@@ -532,6 +573,27 @@ impl ScholaraApp {
             tag_color_choice: None,
             tag_error: None,
             tag_task: None,
+            edit_title,
+            edit_date,
+            edit_year,
+            edit_doi,
+            edit_url,
+            edit_container,
+            edit_volume,
+            edit_issue,
+            edit_pages,
+            edit_publisher,
+            edit_isbn,
+            edit_issn,
+            edit_edition,
+            edit_arxiv,
+            edit_pmid,
+            edit_creators,
+            edit_abstract,
+            edit_kind: ItemType::Preprint,
+            edit_item_id: None,
+            edit_error: None,
+            edit_task: None,
             collection_error: None,
             collection_task: None,
             saved_search_name,
@@ -1934,6 +1996,7 @@ impl Render for ScholaraApp {
             Some(Modal::PurgePaper) => self.purge_modal(entity.clone(), cx),
             Some(Modal::SavedSearch) => self.saved_search_modal(entity.clone(), cx),
             Some(Modal::Tag) => self.tag_modal(entity.clone(), cx),
+            Some(Modal::EditItem) => self.edit_item_modal(entity.clone(), cx),
             None => div()
                 .flex_1()
                 .flex()
@@ -3518,6 +3581,313 @@ impl ScholaraApp {
                                 confirm_label,
                                 entity.clone(),
                                 |this, cx| this.submit_tag(cx),
+                            )),
+                    ),
+            )
+    }
+
+    /// Open the metadata editor for the selected paper.
+    fn open_edit_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.selected.clone() else {
+            return;
+        };
+        self.edit_item_id = Some(item.id.clone());
+        self.edit_kind = item.item_type.clone();
+        self.edit_error = None;
+        let mut set = |state: &Entity<InputState>, value: &str, cx: &mut Context<Self>| {
+            state.update(cx, |s, cx| s.set_value(value.to_owned(), window, cx));
+        };
+        set(&self.edit_title, &item.title, cx);
+        set(&self.edit_date, item.date.as_deref().unwrap_or(""), cx);
+        set(
+            &self.edit_year,
+            &item.year.map(|y| y.to_string()).unwrap_or_default(),
+            cx,
+        );
+        set(&self.edit_doi, item.doi.as_deref().unwrap_or(""), cx);
+        set(&self.edit_url, item.url.as_deref().unwrap_or(""), cx);
+        set(
+            &self.edit_container,
+            item.container_title.as_deref().unwrap_or(""),
+            cx,
+        );
+        set(&self.edit_volume, item.volume.as_deref().unwrap_or(""), cx);
+        set(&self.edit_issue, item.issue.as_deref().unwrap_or(""), cx);
+        set(&self.edit_pages, item.pages.as_deref().unwrap_or(""), cx);
+        set(
+            &self.edit_publisher,
+            item.publisher.as_deref().unwrap_or(""),
+            cx,
+        );
+        set(&self.edit_isbn, item.isbn.as_deref().unwrap_or(""), cx);
+        set(&self.edit_issn, item.issn.as_deref().unwrap_or(""), cx);
+        set(
+            &self.edit_edition,
+            item.edition.as_deref().unwrap_or(""),
+            cx,
+        );
+        set(&self.edit_arxiv, item.arxiv_id.as_deref().unwrap_or(""), cx);
+        set(&self.edit_pmid, item.pmid.as_deref().unwrap_or(""), cx);
+        let creators = item
+            .creators
+            .iter()
+            .map(|c| c.display())
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.edit_creators
+            .update(cx, |s, cx| s.set_value(creators, window, cx));
+        self.edit_abstract.update(cx, |s, cx| {
+            s.set_value(item.abstract_text.clone().unwrap_or_default(), window, cx)
+        });
+        self.modal = Some(Modal::EditItem);
+        cx.notify();
+    }
+
+    /// Save the metadata editor through the daemon.
+    fn submit_edit_item(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.edit_item_id.clone() else {
+            return;
+        };
+        let read = |state: &Entity<InputState>, cx: &mut Context<Self>| {
+            state.read_with(cx, |s, _| s.value().to_string())
+        };
+        let optional = |state: &Entity<InputState>, cx: &mut Context<Self>| {
+            let v = read(state, cx);
+            let v = v.trim().to_owned();
+            (!v.is_empty()).then_some(v)
+        };
+        let year_raw = read(&self.edit_year, cx);
+        let year = if year_raw.trim().is_empty() {
+            None
+        } else {
+            match year_raw.trim().parse::<i32>() {
+                Ok(y) => Some(y),
+                Err(_) => {
+                    self.edit_error = Some(format!("Year must be a number, got {year_raw:?}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        let existing = self
+            .selected
+            .as_ref()
+            .map(|i| i.creators.clone())
+            .unwrap_or_default();
+        let creators_text = self
+            .edit_creators
+            .read_with(cx, |s, _| s.value().to_string());
+        let creators = match parse_creators_text(&creators_text, &existing) {
+            Ok(c) => c,
+            Err(e) => {
+                self.edit_error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let abstract_raw = self
+            .edit_abstract
+            .read_with(cx, |s, _| s.value().to_string());
+        let patch = ItemMetadataPatch {
+            item_type: self.edit_kind.clone(),
+            title: read(&self.edit_title, cx),
+            creators,
+            date: optional(&self.edit_date, cx),
+            year,
+            doi: optional(&self.edit_doi, cx),
+            url: optional(&self.edit_url, cx),
+            container_title: optional(&self.edit_container, cx),
+            volume: optional(&self.edit_volume, cx),
+            issue: optional(&self.edit_issue, cx),
+            pages: optional(&self.edit_pages, cx),
+            publisher: optional(&self.edit_publisher, cx),
+            isbn: optional(&self.edit_isbn, cx),
+            issn: optional(&self.edit_issn, cx),
+            edition: optional(&self.edit_edition, cx),
+            arxiv_id: optional(&self.edit_arxiv, cx),
+            pmid: optional(&self.edit_pmid, cx),
+            abstract_text: (!abstract_raw.trim().is_empty())
+                .then(|| abstract_raw.trim().to_owned()),
+        };
+        let socket = socket_path();
+        let now = now_millis();
+        let task = cx.spawn(async move |this, cx| {
+            let result = update_item_metadata(&socket, &id, &patch, now).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                Ok(item) => {
+                    this.status_message = format!("Saved “{}”", item.title);
+                    this.selected = Some(item);
+                    this.modal = None;
+                    this.reload(cx);
+                }
+                Err(e) => {
+                    this.edit_error = Some(e);
+                    cx.notify();
+                }
+            });
+        });
+        self.edit_task = Some(task);
+    }
+
+    /// The metadata editor: every bibliographic field, labelled.
+    fn edit_item_modal(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> Div {
+        let field = |label: &'static str, state: &Entity<InputState>| {
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.))
+                .items_center()
+                .child(
+                    div()
+                        .w(px(76.))
+                        .flex_shrink_0()
+                        .text_size(px(10.))
+                        .text_color(palette::text_faint())
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(Input::new(state).h(px(30.))),
+                )
+        };
+        let kinds: [(ItemType, &'static str); 7] = [
+            (ItemType::Preprint, "Preprint"),
+            (ItemType::JournalArticle, "Journal"),
+            (ItemType::Book, "Book"),
+            (ItemType::ConferencePaper, "Conference"),
+            (ItemType::Thesis, "Thesis"),
+            (ItemType::Report, "Report"),
+            (ItemType::WebPage, "Web page"),
+        ];
+        let mut kind_row = div().flex().flex_row().flex_wrap().gap(px(6.));
+        for (kind, label) in kinds {
+            let entity = entity.clone();
+            let active = self.edit_kind == kind;
+            kind_row = kind_row.child(
+                div()
+                    .id(format!("edit-kind-{label}"))
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded_md()
+                    .bg(if active {
+                        palette::accent()
+                    } else {
+                        palette::button_bg()
+                    })
+                    .text_size(px(11.))
+                    .text_color(if active {
+                        palette::on_accent()
+                    } else {
+                        palette::text()
+                    })
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .child(label)
+                    .on_click(move |_, _window, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.edit_kind = kind.clone();
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(palette::app_bg())
+            .p(px(24.))
+            .child(
+                div()
+                    .id("modal-edit-item")
+                    .w_full()
+                    .max_w(px(640.))
+                    .max_h(px(760.))
+                    .overflow_y_scroll()
+                    .p(px(20.))
+                    .rounded_lg()
+                    .bg(palette::panel_bg())
+                    .border_1()
+                    .border_color(palette::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Edit metadata"),
+                    )
+                    .child(kind_row)
+                    .child(field("Title", &self.edit_title))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(palette::text_faint())
+                            .child("Creators — one per line: Family, Given"),
+                    )
+                    .child(Textarea::new(&self.edit_creators).h(px(72.)))
+                    .child(field("Date", &self.edit_date))
+                    .child(field("Year", &self.edit_year))
+                    .child(field("DOI", &self.edit_doi))
+                    .child(field("URL", &self.edit_url))
+                    .child(field("Journal", &self.edit_container))
+                    .child(field("Volume", &self.edit_volume))
+                    .child(field("Issue", &self.edit_issue))
+                    .child(field("Pages", &self.edit_pages))
+                    .child(field("Publisher", &self.edit_publisher))
+                    .child(field("ISBN", &self.edit_isbn))
+                    .child(field("ISSN", &self.edit_issn))
+                    .child(field("Edition", &self.edit_edition))
+                    .child(field("arXiv", &self.edit_arxiv))
+                    .child(field("PMID", &self.edit_pmid))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(palette::text_faint())
+                            .child("Abstract"),
+                    )
+                    .child(Textarea::new(&self.edit_abstract).h(px(96.)))
+                    .when(self.edit_error.is_some(), |this| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .p(px(8.))
+                                .rounded_md()
+                                .bg(palette::code_bg())
+                                .border_1()
+                                .border_color(palette::border())
+                                .text_size(px(11.))
+                                .text_color(palette::text_muted())
+                                .child(self.edit_error.clone().unwrap_or_default()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .justify_end()
+                            .child(self.action_button(
+                                "btn-cancel-edit",
+                                "Cancel",
+                                entity.clone(),
+                                |this, cx| {
+                                    this.modal = None;
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.action_button(
+                                "btn-confirm-edit",
+                                "Save",
+                                entity.clone(),
+                                |this, cx| this.submit_edit_item(cx),
                             )),
                     ),
             )
@@ -5906,10 +6276,42 @@ impl ScholaraApp {
             .p(px(16.))
             .child(
                 div()
-                    .text_size(px(16.))
-                    .font_weight(FontWeight::BOLD)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
                     .mb(px(10.))
-                    .child("Details"),
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Details"),
+                    )
+                    .when(self.selected.is_some(), |this| {
+                        let entity = entity.clone();
+                        this.child(
+                            div()
+                                .id("btn-edit-item")
+                                .h(px(26.))
+                                .px(px(10.))
+                                .rounded_md()
+                                .bg(palette::button_bg())
+                                .hover(|style| style.bg(palette::button_hover_bg()))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_size(px(11.))
+                                .text_color(palette::text())
+                                .cursor_pointer()
+                                .child(crate::icons::pencil(12.))
+                                .child("Edit")
+                                .on_click(move |_, window, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.open_edit_item(window, cx);
+                                    });
+                                }),
+                        )
+                    }),
             )
             .child(content)
     }
@@ -6735,6 +7137,55 @@ async fn empty_trash(socket: &Path, now: i64) -> Result<usize, String> {
     )
     .await?;
     Ok(value["emptied"].as_u64().unwrap_or(0) as usize)
+}
+
+/// Parse the creators textarea (`Family, Given` per line), reusing the
+/// existing creator identity/role when a name is unchanged.
+fn parse_creators_text(text: &str, existing: &[Creator]) -> Result<Vec<Creator>, String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (family, given) = match line.split_once(',') {
+            Some((f, g)) => (f.trim().to_owned(), g.trim().to_owned()),
+            None => (line.to_owned(), String::new()),
+        };
+        if family.is_empty() {
+            return Err(format!("creator line {line:?} needs a family name"));
+        }
+        if let Some(found) = existing
+            .iter()
+            .find(|c| c.family_name == family && c.given_name == given)
+        {
+            out.push(found.clone());
+        } else {
+            out.push(Creator {
+                id: ulid(),
+                given_name: given,
+                family_name: family,
+                role: "author".into(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Save metadata through the daemon; returns the updated item.
+async fn update_item_metadata(
+    socket: &Path,
+    id: &str,
+    patch: &ItemMetadataPatch,
+    now: i64,
+) -> Result<Item, String> {
+    let value = daemon_request(
+        socket,
+        "library.item.update",
+        serde_json::json!({ "id": id, "patch": patch, "now_millis": now }),
+    )
+    .await?;
+    serde_json::from_value(value["item"].clone()).map_err(|e| e.to_string())
 }
 
 /// Delete a collection. The papers in it stay in the library.
