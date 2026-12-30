@@ -204,6 +204,11 @@ pub struct ScholaraApp {
     error: Option<String>,
     counts: SidebarCounts,
     collections: Vec<Collection>,
+    /// Collections whose subcollections are hidden in the sidebar tree.
+    collapsed_collections: Vec<String>,
+    /// Sidebar collection counts include subcollections (rollup, the
+    /// default — it matches the recursive list) or show own papers only.
+    rollup_counts: bool,
     saved_searches: Vec<SavedSearchSummary>,
     feeds: Vec<Feed>,
     /// Passage hits for the current global search query.
@@ -432,8 +437,8 @@ enum TagMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CollectionMode {
-    /// A new collection.
-    Create,
+    /// A new collection, optionally inside a parent (id + name).
+    Create { parent: Option<(String, String)> },
     /// An existing collection, with its current name.
     Rename {
         /// The id of the collection.
@@ -541,6 +546,8 @@ impl ScholaraApp {
             error,
             counts: SidebarCounts::default(),
             collections: Vec::new(),
+            collapsed_collections: Vec::new(),
+            rollup_counts: true,
             saved_searches: Vec::new(),
             feeds: Vec::new(),
             full_text_hits: Vec::new(),
@@ -745,9 +752,15 @@ impl ScholaraApp {
         cx.notify();
     }
 
-    /// Open the collection dialog for a new collection.
-    fn open_new_collection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.collection_mode = Some(CollectionMode::Create);
+    /// Open the collection dialog for a new collection, optionally as a
+    /// subcollection of `parent` (id + name).
+    fn open_new_collection(
+        &mut self,
+        parent: Option<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.collection_mode = Some(CollectionMode::Create { parent });
         self.collection_error = None;
         self.collection_name
             .update(cx, |state, cx| state.set_value("", window, cx));
@@ -805,13 +818,13 @@ impl ScholaraApp {
         let mode = self
             .collection_mode
             .clone()
-            .unwrap_or(CollectionMode::Create);
+            .unwrap_or(CollectionMode::Create { parent: None });
 
         let collection = match &mode {
-            CollectionMode::Create => Collection {
+            CollectionMode::Create { parent } => Collection {
                 id: ulid(),
                 name,
-                parent_id: None,
+                parent_id: parent.as_ref().map(|(id, _)| id.clone()),
             },
             CollectionMode::Rename { id, .. } => {
                 // Keep the parent it already has: an upsert writes the whole
@@ -1523,7 +1536,7 @@ impl ScholaraApp {
         self.scope = scope.clone();
         self.workspace = Workspace::Library;
         self.filter.collection_id = None;
-        self.filter.tag = None;
+        self.filter.clear_tags();
         self.filter.favorites = match scope {
             Scope::Favorites => Some(true),
             _ => None,
@@ -1651,13 +1664,37 @@ impl ScholaraApp {
         self.reload(cx);
     }
 
-    /// Filter by tag.
-    fn set_tag(&mut self, tag: Option<String>, cx: &mut Context<Self>) {
+    /// Toggle one tag in the multi-tag filter. Clicking a selected tag
+    /// removes it; the rest of the selection stays.
+    fn toggle_tag(&mut self, tag: String, cx: &mut Context<Self>) {
         self.scope = Scope::All;
         self.filter.favorites = None;
         self.filter.unfiled = None;
-        self.filter.tag = tag;
+        self.filter.toggle_tag(&tag);
         self.reload(cx);
+    }
+
+    /// Clear the whole multi-tag selection.
+    fn clear_tag_filter(&mut self, cx: &mut Context<Self>) {
+        self.filter.clear_tags();
+        self.reload(cx);
+    }
+
+    /// Switch the multi-tag filter between match-all and match-any
+    /// (the saved-search semantics).
+    fn set_tag_mode(&mut self, mode: SearchMatchMode, cx: &mut Context<Self>) {
+        self.filter.tag_mode = mode;
+        self.reload(cx);
+    }
+
+    /// Expand/collapse one collection's subcollections in the tree.
+    fn toggle_collection_collapsed(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(pos) = self.collapsed_collections.iter().position(|c| c == &id) {
+            self.collapsed_collections.remove(pos);
+        } else {
+            self.collapsed_collections.push(id);
+        }
+        cx.notify();
     }
 
     /// Select an item and load its detail record.
@@ -3563,9 +3600,13 @@ impl ScholaraApp {
                             } else {
                                 format!("Tag “{}” saved", outcome.tag)
                             };
-                            if this.filter.tag.as_deref() == Some(old.as_str()) {
-                                this.filter.tag = Some(outcome.tag.clone());
+                            for tag in &mut this.filter.tags {
+                                if *tag == old {
+                                    *tag = outcome.tag.clone();
+                                }
                             }
+                            this.filter.tags.sort();
+                            this.filter.tags.dedup();
                             if let Some(selected) = &mut this.selected {
                                 for tag in &mut selected.tags {
                                     if *tag == old {
@@ -3595,9 +3636,7 @@ impl ScholaraApp {
                                 "Deleted tag “{}” ({} papers keep their records)",
                                 outcome.tag, outcome.affected
                             );
-                            if this.filter.tag.as_deref() == Some(name.as_str()) {
-                                this.filter.tag = None;
-                            }
+                            this.filter.tags.retain(|t| t != &name);
                             if let Some(selected) = &mut this.selected {
                                 selected.tags.retain(|t| t != &name);
                             }
@@ -4208,12 +4247,21 @@ impl ScholaraApp {
         let mode = self
             .collection_mode
             .clone()
-            .unwrap_or(CollectionMode::Create);
+            .unwrap_or(CollectionMode::Create { parent: None });
         let (title, body, confirm_label) = match &mode {
-            CollectionMode::Create => (
+            CollectionMode::Create { parent: None } => (
                 "New collection",
                 "A collection files your papers. The papers themselves stay where they are."
                     .to_string(),
+                "Create",
+            ),
+            CollectionMode::Create {
+                parent: Some((_, parent_name)),
+            } => (
+                "New subcollection",
+                format!(
+                    "Inside “{parent_name}”. Selecting “{parent_name}” shows this subcollection's papers too."
+                ),
                 "Create",
             ),
             CollectionMode::Rename { name, .. } => (
@@ -4224,7 +4272,7 @@ impl ScholaraApp {
             CollectionMode::Delete { name, .. } => (
                 "Delete collection",
                 format!(
-                    "Delete “{name}”? The papers in it stay in the library — only the collection goes."
+                    "Delete “{name}”? The papers in it stay in the library, and its subcollections move up to its parent — only the collection goes."
                 ),
                 "Delete",
             ),
@@ -5380,7 +5428,6 @@ impl ScholaraApp {
     fn sidebar(&self, entity: Entity<ScholaraApp>, cx: &mut Context<Self>) -> impl IntoElement {
         let counts = &self.counts;
         let active_collection = self.filter.collection_id.clone();
-        let active_tag = self.filter.tag.clone();
 
         let scope_row = |id: &str, label: &str, icon: Icon, count: String, scope: Scope| {
             let entity = entity.clone();
@@ -5434,20 +5481,39 @@ impl ScholaraApp {
                 })
         };
 
-        let collection_rows = self.collections.iter().map(|collection| {
+        // The collection tree: indent by depth, chevron expands or
+        // collapses a branch, "+" creates a subcollection under the row.
+        // Counts are rollup (subtree) by default, own-only when toggled.
+        let tree_rows =
+            scholara_models::collection_tree_rows(&self.collections, &self.collapsed_collections);
+        let collection_rows = tree_rows.iter().map(|row| {
+            let collection = &row.collection;
             let count = counts
                 .collections
                 .iter()
                 .find(|c| c.collection_id == collection.id)
-                .map(|c| c.count)
+                .map(|c| {
+                    if self.rollup_counts {
+                        c.rollup_count
+                    } else {
+                        c.count
+                    }
+                })
                 .unwrap_or(0);
             let entity = entity.clone();
             let id = collection.id.clone();
             let name = collection.name.clone();
             let active = active_collection.as_deref() == Some(collection.id.as_str());
-            // The two small actions on the row. They stop the click from
-            // bubbling up, so pressing "delete" does not also select the
+            let collapsed = self.collapsed_collections.contains(&collection.id);
+            let indent = 8. + (row.depth.min(6) as f32) * 14.;
+            // The small actions on the row. They stop the click from
+            // bubbling up, so pressing one does not also select the
             // collection.
+            let toggle_entity = entity.clone();
+            let toggle_id = id.clone();
+            let add_entity = entity.clone();
+            let add_id = id.clone();
+            let add_name = name.clone();
             let rename_entity = entity.clone();
             let rename_id = id.clone();
             let rename_name = name.clone();
@@ -5456,14 +5522,14 @@ impl ScholaraApp {
             let delete_name = name.clone();
             div()
                 .id(format!("collection-{id}"))
-                .id(format!("collection-{}", collection.id))
                 .h(px(28.))
-                .px(px(8.))
+                .pl(px(indent))
+                .pr(px(8.))
                 .rounded_md()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(4.))
                 .overflow_hidden()
                 .bg(if active {
                     palette::card_active_bg()
@@ -5474,9 +5540,23 @@ impl ScholaraApp {
                 .hover(|style| style.bg(palette::card_bg()))
                 .child(
                     div()
-                        .w(px(16.))
-                        .text_color(palette::text_muted())
-                        .child(crate::icons::chevron_right(14.)),
+                        .id(format!("collection-toggle-{id}"))
+                        .w(px(14.))
+                        .flex_shrink_0()
+                        .text_size(px(10.))
+                        .text_color(palette::text_faint())
+                        .cursor_pointer()
+                        .child(if row.has_children {
+                            if collapsed { "▸" } else { "▾" }
+                        } else {
+                            "·"
+                        })
+                        .on_click(move |_, _window, cx| {
+                            cx.stop_propagation();
+                            toggle_entity.update(cx, |this, cx| {
+                                this.toggle_collection_collapsed(toggle_id.clone(), cx);
+                            });
+                        }),
                 )
                 .child(
                     div()
@@ -5499,8 +5579,30 @@ impl ScholaraApp {
                 )
                 .child(
                     div()
+                        .id(format!("collection-add-child-{id}"))
+                        .w(px(14.))
+                        .flex_shrink_0()
+                        .text_size(px(12.))
+                        .text_color(palette::text_faint())
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(palette::accent()))
+                        .child("+")
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            add_entity.update(cx, |this, cx| {
+                                this.open_new_collection(
+                                    Some((add_id.clone(), add_name.clone())),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .child(
+                    div()
                         .id(format!("collection-rename-{id}"))
-                        .w(px(16.))
+                        .w(px(14.))
+                        .flex_shrink_0()
                         .text_size(px(10.))
                         .text_color(palette::text_faint())
                         .cursor_pointer()
@@ -5521,7 +5623,8 @@ impl ScholaraApp {
                 .child(
                     div()
                         .id(format!("collection-delete-{id}"))
-                        .w(px(16.))
+                        .w(px(14.))
+                        .flex_shrink_0()
                         .text_size(px(10.))
                         .text_color(palette::text_faint())
                         .cursor_pointer()
@@ -5550,6 +5653,7 @@ impl ScholaraApp {
                 })
         });
 
+        let selected_tags = self.filter.effective_tags();
         let tag_rows = self.counts.tags.iter().take(24).map(|tag| {
             let entity = entity.clone();
             let name = tag.tag.clone();
@@ -5563,10 +5667,9 @@ impl ScholaraApp {
             let edit_name = name.clone();
             let delete_entity = entity.clone();
             let delete_name = name.clone();
-            let active = active_tag.as_deref() == Some(tag.tag.as_str());
+            let active = selected_tags.iter().any(|t| t == &tag.tag);
             div()
                 .id(format!("tag-{name}"))
-                .id(format!("tag-{}", tag.tag))
                 .h(px(26.))
                 .px(px(8.))
                 .rounded_md()
@@ -5601,6 +5704,14 @@ impl ScholaraApp {
                         .truncate()
                         .child(name.clone()),
                 )
+                .when(active, |this| {
+                    this.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette::accent())
+                            .child("✓"),
+                    )
+                })
                 .child(
                     div()
                         .text_size(px(11.))
@@ -5639,12 +5750,7 @@ impl ScholaraApp {
                 )
                 .on_click(move |_, _window, cx| {
                     entity.update(cx, |this, cx| {
-                        let tag = if this.filter.tag.as_deref() == Some(name.as_str()) {
-                            None
-                        } else {
-                            Some(name.clone())
-                        };
-                        this.set_tag(tag, cx);
+                        this.toggle_tag(name.clone(), cx);
                     });
                 })
         });
@@ -5777,28 +5883,57 @@ impl ScholaraApp {
                             .font_weight(FontWeight::BOLD)
                             .child("COLLECTIONS"),
                     )
-                    // Create a collection.
-                    .child({
-                        let add_entity = entity.clone();
+                    .child(
                         div()
-                            .id("btn-new-collection")
-                            .w(px(18.))
-                            .h(px(18.))
-                            .rounded_sm()
                             .flex()
+                            .flex_row()
                             .items_center()
-                            .justify_center()
-                            .text_size(px(12.))
-                            .text_color(palette::text_faint())
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(palette::accent()))
-                            .child("+")
-                            .on_click(move |_, window, cx| {
-                                add_entity.update(cx, |this, cx| {
-                                    this.open_new_collection(window, cx);
-                                });
+                            .gap(px(6.))
+                            // Rollup counts (subtree) vs own-only.
+                            .child({
+                                let toggle_entity = entity.clone();
+                                div()
+                                    .id("btn-collection-count-mode")
+                                    .px(px(6.))
+                                    .h(px(18.))
+                                    .rounded_sm()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.))
+                                    .text_color(palette::text_faint())
+                                    .cursor_pointer()
+                                    .hover(|style| style.text_color(palette::accent()))
+                                    .child(if self.rollup_counts { "rollup" } else { "own" })
+                                    .on_click(move |_, _window, cx| {
+                                        toggle_entity.update(cx, |this, cx| {
+                                            this.rollup_counts = !this.rollup_counts;
+                                            cx.notify();
+                                        });
+                                    })
                             })
-                    }),
+                            // Create a top-level collection.
+                            .child({
+                                let add_entity = entity.clone();
+                                div()
+                                    .id("btn-new-collection")
+                                    .w(px(18.))
+                                    .h(px(18.))
+                                    .rounded_sm()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.))
+                                    .text_color(palette::text_faint())
+                                    .cursor_pointer()
+                                    .hover(|style| style.text_color(palette::accent()))
+                                    .child("+")
+                                    .on_click(move |_, window, cx| {
+                                        add_entity.update(cx, |this, cx| {
+                                            this.open_new_collection(None, window, cx);
+                                        });
+                                    })
+                            }),
+                    ),
             )
             .children(collection_rows)
             .child(
@@ -6021,13 +6156,94 @@ impl ScholaraApp {
             }))
             .child(
                 div()
-                    .text_size(px(10.))
-                    .text_color(palette::text_faint())
-                    .font_weight(FontWeight::BOLD)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
                     .mt(px(14.))
                     .mb(px(4.))
-                    .child("TAGS"),
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(palette::text_faint())
+                            .font_weight(FontWeight::BOLD)
+                            .child("TAGS"),
+                    )
+                    // Multi-tag mode: papers must carry all selected
+                    // tags, or any one of them.
+                    .child(
+                        div().flex().flex_row().gap(px(2.)).children(
+                            [(SearchMatchMode::All, "All"), (SearchMatchMode::Any, "Any")]
+                                .into_iter()
+                                .map(|(mode, label)| {
+                                    let mode_entity = entity.clone();
+                                    let active = self.filter.tag_mode == mode;
+                                    div()
+                                        .id(format!("btn-tag-mode-{label}"))
+                                        .px(px(7.))
+                                        .h(px(18.))
+                                        .rounded_sm()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(10.))
+                                        .bg(if active {
+                                            palette::card_active_bg()
+                                        } else {
+                                            gpui::rgba(0x00000000)
+                                        })
+                                        .text_color(if active {
+                                            palette::text()
+                                        } else {
+                                            palette::text_faint()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|style| style.text_color(palette::accent()))
+                                        .child(label)
+                                        .on_click(move |_, _window, cx| {
+                                            mode_entity.update(cx, |this, cx| {
+                                                this.set_tag_mode(mode, cx);
+                                            });
+                                        })
+                                }),
+                        ),
+                    ),
             )
+            .when(!selected_tags.is_empty(), |this| {
+                let clear_entity = entity.clone();
+                this.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(px(8.))
+                        .mb(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(palette::text_muted())
+                                .child(format!(
+                                    "{} tag{} selected ({})",
+                                    selected_tags.len(),
+                                    if selected_tags.len() == 1 { "" } else { "s" },
+                                    self.filter.tag_mode.as_str(),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("btn-clear-tags")
+                                .text_size(px(11.))
+                                .text_color(palette::accent())
+                                .cursor_pointer()
+                                .child("Clear")
+                                .on_click(move |_, _window, cx| {
+                                    clear_entity.update(cx, |this, cx| {
+                                        this.clear_tag_filter(cx);
+                                    });
+                                }),
+                        ),
+                )
+            })
             .children(tag_rows)
             // The group: where this library meets the others. The
             // connection is remembered on the device, so the everyday work

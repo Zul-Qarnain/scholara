@@ -447,8 +447,19 @@ pub struct ItemFilter {
     pub query: Option<String>,
     /// Only items in this collection ULID.
     pub collection_id: Option<String>,
-    /// Only items carrying this tag.
+    /// Legacy single-tag filter, kept so older IPC/CLI clients that send
+    /// `{"tag": "ml"}` keep working. Merged into [`Self::tags`] by
+    /// [`Self::effective_tags`]; new code sets `tags` instead.
+    #[serde(default)]
     pub tag: Option<String>,
+    /// Only items carrying these tags, combined per [`Self::tag_mode`]
+    /// (the same all/any semantics as saved-search conditions).
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// `All` (default): an item must carry every selected tag.
+    /// `Any`: carrying at least one selected tag is enough.
+    #[serde(default)]
+    pub tag_mode: SearchMatchMode,
     /// Only this type.
     pub item_type: Option<ItemType>,
     /// Only starred (`true`) or only unstarred (`false`) items.
@@ -467,6 +478,44 @@ pub struct ItemFilter {
     /// Only retracted (`true`) or only non-retracted (`false`) items.
     #[serde(default)]
     pub retracted: Option<bool>,
+}
+
+impl ItemFilter {
+    /// The tags this filter actually tests: the legacy single `tag`
+    /// merged with `tags`, trimmed, empties dropped, duplicates removed
+    /// (first spelling wins, order preserved).
+    pub fn effective_tags(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for raw in self.tag.iter().chain(self.tags.iter()) {
+            let tag = raw.trim();
+            if !tag.is_empty() && !out.iter().any(|t| t == tag) {
+                out.push(tag.to_owned());
+            }
+        }
+        out
+    }
+
+    /// Toggle one tag in the multi-tag selection (sidebar click).
+    /// Returns true when the tag is selected after the toggle.
+    pub fn toggle_tag(&mut self, name: &str) -> bool {
+        let mut tags = self.effective_tags();
+        let selected = if let Some(pos) = tags.iter().position(|t| t == name) {
+            tags.remove(pos);
+            false
+        } else {
+            tags.push(name.to_owned());
+            true
+        };
+        self.tag = None;
+        self.tags = tags;
+        selected
+    }
+
+    /// Drop the whole tag selection (mode is kept for the next pick).
+    pub fn clear_tags(&mut self) {
+        self.tag = None;
+        self.tags.clear();
+    }
 }
 
 /// Whether every condition in a saved search must match, or any one.
@@ -774,6 +823,100 @@ pub struct Collection {
     pub parent_id: Option<String>,
 }
 
+/// One visible row of the collection tree: a collection, its indent
+/// depth, and whether it has children (so the UI can draw a
+/// expand/collapse chevron).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionTreeRow {
+    pub collection: Collection,
+    pub depth: usize,
+    pub has_children: bool,
+}
+
+/// Flatten collections into tree order for the sidebar.
+///
+/// Siblings keep the input order (the database returns name order).
+/// A collection whose parent is missing (deleted on a peer, not yet
+/// synced) renders as a root rather than vanishing, and a parent cycle
+/// left by concurrent moves is broken by rendering the unreachable
+/// remainder as roots — every collection appears exactly once.
+/// Children of a collection in `collapsed` are hidden.
+pub fn collection_tree_rows(
+    collections: &[Collection],
+    collapsed: &[String],
+) -> Vec<CollectionTreeRow> {
+    use std::collections::{HashMap, HashSet};
+    let known: HashSet<&str> = collections.iter().map(|c| c.id.as_str()).collect();
+    let mut children: HashMap<&str, Vec<&Collection>> = HashMap::new();
+    let mut roots: Vec<&Collection> = Vec::new();
+    for col in collections {
+        match col.parent_id.as_deref() {
+            Some(parent) if parent != col.id && known.contains(parent) => {
+                children.entry(parent).or_default().push(col);
+            }
+            _ => roots.push(col),
+        }
+    }
+    fn walk(
+        col: &Collection,
+        depth: usize,
+        children: &std::collections::HashMap<&str, Vec<&Collection>>,
+        collapsed: &[String],
+        visited: &mut std::collections::HashSet<String>,
+        out: &mut Vec<CollectionTreeRow>,
+    ) {
+        if !visited.insert(col.id.clone()) {
+            return;
+        }
+        let kids = children.get(col.id.as_str());
+        out.push(CollectionTreeRow {
+            collection: col.clone(),
+            depth,
+            has_children: kids.is_some_and(|k| !k.is_empty()),
+        });
+        if let Some(kids) = kids {
+            if collapsed.iter().any(|id| id == &col.id) {
+                // Hidden, but still accounted for: without marking the
+                // subtree visited it would resurface below as "cycle"
+                // roots.
+                fn hide(
+                    col: &Collection,
+                    children: &std::collections::HashMap<&str, Vec<&Collection>>,
+                    visited: &mut std::collections::HashSet<String>,
+                ) {
+                    if visited.insert(col.id.clone())
+                        && let Some(kids) = children.get(col.id.as_str())
+                    {
+                        for kid in kids {
+                            hide(kid, children, visited);
+                        }
+                    }
+                }
+                for kid in kids {
+                    hide(kid, children, visited);
+                }
+            } else {
+                for kid in kids {
+                    walk(kid, depth + 1, children, collapsed, visited, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(collections.len());
+    let mut visited = HashSet::new();
+    for root in &roots {
+        walk(root, 0, &children, collapsed, &mut visited, &mut out);
+    }
+    // Whatever is left sits on (or under) a parent cycle: surface it as
+    // roots instead of hiding collections the user owns.
+    for col in collections {
+        if !visited.contains(&col.id) {
+            walk(col, 0, &children, collapsed, &mut visited, &mut out);
+        }
+    }
+    out
+}
+
 /// Append-only Hybrid Logical Clock log entry (spec 01 §sync).
 /// Same-transaction write with the row mutation; replayed LWW by
 /// `scholara-sync` for deterministic convergence. `ts` is the physical-ms
@@ -957,7 +1100,12 @@ pub struct SidebarCounts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectionCount {
     pub collection_id: String,
+    /// Papers filed directly in this collection.
     pub count: i64,
+    /// Papers in this collection or any descendant (distinct papers),
+    /// matching what selecting the collection in the sidebar shows.
+    #[serde(default)]
+    pub rollup_count: i64,
 }
 
 /// Item count for one tag.
@@ -1049,5 +1197,68 @@ mod tests {
         };
         let s = serde_json::to_string(&p).unwrap();
         assert_eq!(serde_json::from_str::<Page<ItemSummary>>(&s).unwrap(), p);
+    }
+
+    #[test]
+    fn multi_tag_filter_merges_legacy_tag_and_toggles() {
+        let mut f = ItemFilter {
+            tag: Some("ml".into()),
+            tags: vec!["vision".into(), "ml".into(), "  ".into()],
+            ..Default::default()
+        };
+        assert_eq!(f.effective_tags(), vec!["ml", "vision"]);
+        assert_eq!(f.tag_mode, SearchMatchMode::All);
+        assert!(!f.toggle_tag("ml"));
+        assert_eq!(f.effective_tags(), vec!["vision"]);
+        assert!(f.toggle_tag("nlp"));
+        assert_eq!(f.effective_tags(), vec!["vision", "nlp"]);
+        f.clear_tags();
+        assert!(f.effective_tags().is_empty());
+        // An old client sending only {"tag": ...} still parses.
+        let old: ItemFilter = serde_json::from_str(
+            r#"{"query":null,"collection_id":null,"tag":"ml","item_type":null,
+                "favorites":null,"unfiled":null,"include_deleted":false}"#,
+        )
+        .unwrap();
+        assert_eq!(old.effective_tags(), vec!["ml"]);
+    }
+
+    #[test]
+    fn collection_tree_rows_indent_collapse_and_survive_cycles() {
+        let col = |id: &str, parent: Option<&str>| Collection {
+            id: id.into(),
+            name: id.into(),
+            parent_id: parent.map(str::to_owned),
+        };
+        let cols = vec![
+            col("b-child", Some("a-root")),
+            col("a-root", None),
+            col("c-grandchild", Some("b-child")),
+            col("d-orphan", Some("missing")),
+            col("e-cycle", Some("f-cycle")),
+            col("f-cycle", Some("e-cycle")),
+        ];
+        let rows = collection_tree_rows(&cols, &[]);
+        let shape: Vec<(&str, usize)> = rows
+            .iter()
+            .map(|r| (r.collection.id.as_str(), r.depth))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("a-root", 0),
+                ("b-child", 1),
+                ("c-grandchild", 2),
+                ("d-orphan", 0),
+                ("e-cycle", 0),
+                ("f-cycle", 1),
+            ]
+        );
+        assert!(rows[0].has_children && !rows[2].has_children);
+        let collapsed = collection_tree_rows(&cols, &["a-root".to_owned()]);
+        assert!(
+            !collapsed.iter().any(|r| r.collection.id == "b-child"),
+            "collapsed children are hidden"
+        );
     }
 }

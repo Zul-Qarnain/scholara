@@ -46,6 +46,13 @@ the [changelog](../CHANGELOG.md).
 - **PDF full-text indexing + grounded passage search** — attach,
   download or import indexes in the background; desktop, CLI and MCP
   return page + snippet + bounding box.
+- **Multi-tag filter + subcollections** — sidebar tags multi-select
+  with match-all/any and clear (`list --tag a --tag b [--tag-mode any]`
+  on the CLI); collections render as an indented expand/collapse tree
+  with create-subcollection, rollup/own counts and a recursive view,
+  cycle/missing-parent creation refused, delete reparents children
+  (papers stay), and the tree syncs through the op log
+  (`collection create --parent`, `collection list|rename|delete`).
 - **Reading queue** (unread/reading/read + priority, remembered PDF
   page), **CrossRef retraction checks**, **related items** (synced),
   and **RSS/Atom feeds** refreshed manually into a collection.
@@ -133,8 +140,8 @@ the [changelog](../CHANGELOG.md).
    local-only.
 4. **Metadata is now editable** in the inspector and CLI, tags can be
    added/removed/renamed/merged/coloured, and related papers can be
-   linked. Collections still render flat in the sidebar even though a
-   parent can be stored, and the Zotero importer flattens the tree.
+   linked. Collections render as a subcollection tree with rollup
+   counts; only the Zotero importer still flattens the tree.
 
 ## Better than Zotero (verified today)
 
@@ -165,11 +172,11 @@ next-step guidance; the contributor list below orders the work.
 | Zotero feature | Scholara status | Evidence | Impact | Effort |
 |---|---|---|---|---|
 | Collections (multi-membership, rename/delete, counts) | done | `item_collections` many-to-many; sidebar create/rename/delete with counts (`scholara-ui`, `scholara-db`) | — | — |
-| Subcollections (tree UI, create under parent, recursive view) | partial | `collections.parent_id` and CLI `collection --parent` exist; sidebar renders flat with no indent or create-child action; Zotero importer flattens the tree | M | S–M |
-| Tags (add/remove/rename/delete, multi-tag filter, auto-tags) | partial | Add/remove in inspector + `scholara tag add|remove`, rename/merge/delete with op-log sync, saved-search conditions follow renames; still single-tag filter, no auto-tags | M | M |
+| Subcollections (tree UI, create under parent, recursive view) | done (importer flattens) | Indented expand/collapse sidebar tree with create-child, rollup/own counts, recursive list + saved-search collection conditions, cycle/missing-parent refusal, delete reparents children, op-log sync; CLI `collection create --parent`, `list|rename|delete`. Zotero importer still flattens the tree | — | — |
+| Tags (add/remove/rename/delete, multi-tag filter, auto-tags) | partial | Add/remove in inspector + `scholara tag add|remove`, rename/merge/delete with op-log sync, saved-search conditions follow renames; multi-tag filter in sidebar (all/any + clear) and CLI (`list --tag a --tag b [--tag-mode any]`); no auto-tags | M | M |
 | Coloured tags (assign colour, number-key toggle, dots in list) | done (no number keys) | Colour swatches in tag dialog + `scholara tag color`; coloured dots in sidebar, coloured chips in list/inspector | — | — |
 | Saved searches (smart collections) | done | `saved_searches` table + op-log sync, sidebar section with live counts/results, create/edit/delete dialog, `scholara saved-search` CLI (`scholara-db`, `scholara-ui`) | — | — |
-| Advanced search (field conditions, any/all, date ranges) | partial | Saved-search conditions cover title/creator/tag/collection/type/year/DOI/container/publisher/abstract/favorite/unfiled/has-PDF/reading-status/priority/retracted with contains/is/is-not/starts-with/greater/less/empty operators and match-all/any; no date-added ranges or nested groups, and the global search box is still substring + single filters | M | M |
+| Advanced search (field conditions, any/all, date ranges) | partial | Saved-search conditions cover title/creator/tag/collection/type/year/DOI/container/publisher/abstract/favorite/unfiled/has-PDF/reading-status/priority/retracted with contains/is/is-not/starts-with/greater/less/empty operators and match-all/any; no date-added ranges or nested groups, and the global search box is still substring + sidebar filters | M | M |
 | Related items (manual bidirectional links) | done | Synced `item_relations` with tombstones, inspector link/click/unlink, CLI; trash hides, merge rewires | — | — |
 | Duplicate detection | done (basic) | Grouping by DOI, then ISBN, then normalised title; Duplicates dialog in the UI; identifier add also checks arXiv/PMID before inserting. No author/year comparison | — | — |
 | Duplicate merge (keep fields/tags/collections/notes/attachments) | done | Duplicates dialog "Merge all into the first record" + `scholara merge <keep> <drop>` + `library.duplicates.merge` IPC: missing fields filled, tags/collections unioned, notes/annotations/attachments moved, duplicate trashed (restorable). Child moves are local-only until notes/attachments sync | — | — |
@@ -252,9 +259,8 @@ including the star requirement for merging.
 
 ### Good first areas (small, self-contained)
 
-- **Subcollection tree in the sidebar** (M, S–M): parent IDs are stored
-  and the CLI can set them; the sidebar just renders flat. Indentation
-  plus a "new subcollection" action closes most of the gap.
+- **Zotero import keeps the collection tree** (M, S): subcollections
+  exist everywhere else; the importer still flattens them.
 - **Notes from annotations** (M, S–M): turn a paper's highlights into a
   note. The annotation list already exists in the PDF pane.
 - **Standalone notes** (L, S–M): allow notes that are not attached to
@@ -265,7 +271,6 @@ including the star requirement for merging.
 
 ### Bigger, high-impact work
 
-- **Multi-tag filter** (M, S): filter by more than one tag at once.
 - **Notes/annotations/favorites/attachment sync** (H, M–L): new op-log
   entities and, for attachments, blob transport. Needs a design
   discussion first, especially around privacy of annotations in groups.

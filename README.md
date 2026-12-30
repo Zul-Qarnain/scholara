@@ -32,7 +32,7 @@
 
 ## Features
 
-- **Library:** collections, saved searches (smart collections with live results), coloured tags with rename/merge/delete, favorites, notes, attachments, duplicate detection and merge, related-item links, and a trash with restore and permanent delete
+- **Library:** collections with subcollections (tree sidebar, rollup counts, recursive view), multi-tag filtering (match all/any), saved searches (smart collections with live results), coloured tags with rename/merge/delete, favorites, notes, attachments, duplicate detection and merge, related-item links, and a trash with restore and permanent delete
 - **Search:** title, authors, DOI, abstract and tags, plus full-text passage search inside indexed PDFs (page + snippet) in the app, `search --full-text`, and MCP; local similarity ranking with `search --semantic`
 - **Safety:** CrossRef retraction/update checks with a Retracted view and warnings before citing
 - **Reading:** priority reading queue (unread/reading/read + priority 0-3), built-in PDFium reader with zoom, page jump, highlights and remembered last-read page
@@ -221,13 +221,13 @@ Codespaces → Create codespace*), but it is not needed for the build.
 |---|---|
 | Search | Type in the top bar — covers title, DOI, abstract, authors and tags |
 | Command palette | `Cmd+K` (macOS) / `Ctrl+K` (Linux, Windows) |
-| Filter | Click `All Papers`, `Favorites`, `Unfiled`, a collection, or a tag |
+| Filter | Click `All Papers`, `Favorites`, `Unfiled`, or a collection (subcollections included); click several tags to filter by all of them, or switch `All`/`Any` next to `TAGS` |
 | Sort | `Newest` / `Oldest` / `Year ↓` / `A–Z` in the list header |
 | Star a paper | ★ in the inspector |
 | Edit a note | The NOTES box in the inspector → **Save note** |
 | Open a PDF | Click an attachment → it opens in the centre workspace |
 | Add a PDF | **+ Add** → **Add a PDF** (identified from its first pages), or **+ Attach PDF** in the inspector to attach to the selected paper |
-| New collection | **+** next to `COLLECTIONS` in the sidebar |
+| New collection | **+** next to `COLLECTIONS` in the sidebar; **+** on a collection row makes a subcollection under it, **▾/▸** expands/collapses, and `rollup`/`own` switches the counts |
 | Rename / delete a collection | **✎** / **✕** on the collection row |
 | Review duplicates | **Duplicates** in the sidebar → remove the copies you do not want |
 | Import from Zotero | **Import** in the top bar → point at `zotero.sqlite` and the storage folder |
@@ -259,13 +259,14 @@ or `$SCHOLARA_DB`.
 | `scholara add "TITLE" [--kind preprint\|journal_article\|book] [--year Y]` | Adds a paper |
 | `scholara add --identifier <DOI\|arXiv ID\|ISBN\|PMID>` | Resolves metadata and attaches the legal open-access PDF |
 | `scholara add --pdf <file.pdf>` | Identifies a PDF from its first pages, resolves, dedupes and attaches it (stub + file kept when identification fails) |
-| `scholara list [--query Q] [--limit N]` | Lists papers as JSON (keyset pages) |
+| `scholara list [--query Q] [--tag T]... [--tag-mode all\|any] [--collection ID] [--limit N]` | Lists papers as JSON (keyset pages); repeated `--tag` filters by several tags, `--collection` includes subcollections |
 | `scholara delete <id>` | Moves a paper to the trash (tombstone + op-log; restorable) |
 | `scholara export [--format biblatex\|bibtex\|ris\|csl-json\|csv] [--output FILE]` | Exports the library in an interchange format |
 | `scholara cite --style apa\|mla\|chicago-author-date\|ieee\|vancouver [--html] [--bibliography] <ids...>` | Prints in-text citations (or bibliography entries) for papers |
 | `scholara bibliography --style ieee [--html] [ids...]` | Prints a formatted bibliography (whole library when no ids) |
 | `scholara import <file.bib\|file.ris> [--format bibtex\|ris]` | Imports items from a BibTeX or RIS file |
-| `scholara collection "NAME" [--parent ID]` | Creates or updates a collection |
+| `scholara collection create "NAME" [--parent ID]` | Creates a collection or subcollection (the flat `collection "NAME"` form still works) |
+| `scholara collection list` / `rename <id> "NAME" [--parent ID\|--top-level]` / `delete <id>` | Lists the tree as JSON, renames/moves, or deletes (papers stay; subcollections move up) |
 | `scholara serve [--socket PATH]` | Runs the IPC daemon in the foreground |
 | `scholara search "TEXT" [--semantic] [--limit N]` | Searches the library; `--semantic` ranks by embedding similarity |
 | `scholara sync <PATH> [--transport file\|folder\|git] [--remote URL] [--branch B]` | Exchanges the op log with a peer or a group |

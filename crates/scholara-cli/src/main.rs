@@ -52,9 +52,22 @@ enum Cmd {
         socket: Option<PathBuf>,
     },
     /// List items (keyset pages as JSON). Read-only.
+    ///
+    /// `--tag` is repeatable: `list --tag ml --tag vision` keeps papers
+    /// carrying both tags; add `--tag-mode any` for papers carrying at
+    /// least one. `--collection <id>` includes subcollections.
     List {
         #[arg(long)]
         query: Option<String>,
+        /// Only papers with this tag (repeatable).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// How repeated `--tag` flags combine: `all` (default) or `any`.
+        #[arg(long = "tag-mode", default_value = "all")]
+        tag_mode: String,
+        /// Only papers in this collection or its subcollections.
+        #[arg(long)]
+        collection: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
@@ -260,9 +273,18 @@ enum Cmd {
         #[arg(long)]
         format: Option<String>,
     },
-    /// Upsert a collection.
+    /// Collections: `collection create "NAME" [--parent ID]` makes a
+    /// (sub)collection, `collection list` prints the tree as JSON,
+    /// `collection rename <id> "NAME" [--parent ID|--top-level]` renames
+    /// or moves one, `collection delete <id>` deletes one (papers stay;
+    /// subcollections move up to its parent). The older flat form
+    /// `collection "NAME" [--parent ID]` still creates.
     Collection {
-        name: String,
+        #[command(subcommand)]
+        action: Option<CollectionAction>,
+        /// Collection name (flat create form).
+        name: Option<String>,
+        /// Parent collection id (flat create form).
         #[arg(long)]
         parent: Option<String>,
     },
@@ -906,6 +928,52 @@ impl Writer {
                 .map_err(|e| e.to_string()),
         }
     }
+
+    async fn delete_collection(&mut self, id: &str, now_millis: i64) -> Result<OpLogEntry, String> {
+        match self {
+            Writer::Daemon(c) => {
+                let v = c
+                    .request(
+                        "library.collections.delete",
+                        serde_json::json!({ "id": id, "now_millis": now_millis }),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_value(v).map_err(|e| e.to_string())
+            }
+            Writer::Local(e) => e
+                .delete_collection(id, now_millis)
+                .map_err(|e| e.to_string()),
+        }
+    }
+}
+
+/// What `scholara collection` can do.
+#[derive(Subcommand)]
+enum CollectionAction {
+    /// Create a collection, optionally under a parent.
+    Create {
+        name: String,
+        /// Parent collection id (makes this a subcollection).
+        #[arg(long)]
+        parent: Option<String>,
+    },
+    /// List collections as JSON, in tree order with `depth`.
+    List,
+    /// Rename a collection, and optionally move it.
+    Rename {
+        id: String,
+        name: String,
+        /// Move under this parent collection id.
+        #[arg(long, conflicts_with = "top_level")]
+        parent: Option<String>,
+        /// Move to the top level.
+        #[arg(long)]
+        top_level: bool,
+    },
+    /// Delete a collection. Papers stay; subcollections move up to
+    /// the deleted collection's parent.
+    Delete { id: String },
 }
 
 /// What `scholara feed` can do.
@@ -1080,9 +1148,25 @@ async fn main() {
             }
         }
         // Reads are read-only: never conflicts with the daemon's writer.
-        Cmd::List { query, limit } => {
+        Cmd::List {
+            query,
+            tags,
+            tag_mode,
+            collection,
+            limit,
+        } => {
+            let tag_mode: SearchMatchMode = match tag_mode.parse() {
+                Ok(mode) => mode,
+                Err(e) => {
+                    eprintln!("list: {e} (use --tag-mode all or any)");
+                    std::process::exit(2);
+                }
+            };
             let filter = ItemFilter {
                 query,
+                tags,
+                tag_mode,
+                collection_id: collection,
                 ..Default::default()
             };
             // With an explicit socket the daemon serves the read too: it owns
@@ -1670,18 +1754,130 @@ async fn main() {
                 serde_json::json!({"format": format, "imported": ids.len(), "ids": ids})
             );
         }
-        Cmd::Collection { name, parent } => {
-            let col = Collection {
-                id: ulid_id(),
-                name,
-                parent_id: parent,
+        Cmd::Collection {
+            action,
+            name,
+            parent,
+        } => {
+            // Flat form `collection "NAME" [--parent ID]` == create.
+            let action = match (action, name) {
+                (Some(action), _) => action,
+                (None, Some(name)) => CollectionAction::Create { name, parent },
+                (None, None) => {
+                    eprintln!(
+                        "collection: give a name, or a subcommand (create|list|rename|delete)"
+                    );
+                    std::process::exit(2);
+                }
             };
-            let mut writer = open_writer(&ctx).await;
-            match writer.upsert_collection(&col, now_ms()).await {
-                Ok(entry) => println!("{}", serde_json::json!({"id": col.id, "hlc": entry.hlc})),
-                Err(e) => {
-                    eprintln!("collection: {e}");
-                    std::process::exit(1);
+            match action {
+                CollectionAction::Create { name, parent } => {
+                    let col = Collection {
+                        id: ulid_id(),
+                        name,
+                        parent_id: parent,
+                    };
+                    let mut writer = open_writer(&ctx).await;
+                    match writer.upsert_collection(&col, now_ms()).await {
+                        Ok(entry) => println!(
+                            "{}",
+                            serde_json::json!({
+                                "id": col.id,
+                                "name": col.name,
+                                "parent_id": col.parent_id,
+                                "hlc": entry.hlc,
+                            })
+                        ),
+                        Err(e) => {
+                            eprintln!("collection: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                CollectionAction::List => {
+                    let engine = open_ro_or_exit(&ctx);
+                    match engine.list_collections() {
+                        Ok(cols) => {
+                            let rows = scholara_models::collection_tree_rows(&cols, &[]);
+                            let out: Vec<_> = rows
+                                .iter()
+                                .map(|row| {
+                                    serde_json::json!({
+                                        "id": row.collection.id,
+                                        "name": row.collection.name,
+                                        "parent_id": row.collection.parent_id,
+                                        "depth": row.depth,
+                                    })
+                                })
+                                .collect();
+                            println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                        }
+                        Err(e) => {
+                            eprintln!("collection: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                CollectionAction::Rename {
+                    id,
+                    name,
+                    parent,
+                    top_level,
+                } => {
+                    // Read the current row first so a plain rename keeps
+                    // the parent it already has.
+                    let engine = open_ro_or_exit(&ctx);
+                    let current = match engine.list_collections() {
+                        Ok(cols) => cols.into_iter().find(|c| c.id == id),
+                        Err(e) => {
+                            eprintln!("collection: {e}");
+                            std::process::exit(1);
+                        }
+                    };
+                    let Some(current) = current else {
+                        eprintln!("collection: no collection {id}");
+                        std::process::exit(1);
+                    };
+                    let col = Collection {
+                        id,
+                        name,
+                        parent_id: if top_level {
+                            None
+                        } else if parent.is_some() {
+                            parent
+                        } else {
+                            current.parent_id
+                        },
+                    };
+                    let mut writer = open_writer(&ctx).await;
+                    match writer.upsert_collection(&col, now_ms()).await {
+                        Ok(entry) => println!(
+                            "{}",
+                            serde_json::json!({
+                                "id": col.id,
+                                "name": col.name,
+                                "parent_id": col.parent_id,
+                                "hlc": entry.hlc,
+                            })
+                        ),
+                        Err(e) => {
+                            eprintln!("collection: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                CollectionAction::Delete { id } => {
+                    let mut writer = open_writer(&ctx).await;
+                    match writer.delete_collection(&id, now_ms()).await {
+                        Ok(entry) => println!(
+                            "{}",
+                            serde_json::json!({"id": id, "deleted": true, "hlc": entry.hlc})
+                        ),
+                        Err(e) => {
+                            eprintln!("collection: {e}");
+                            std::process::exit(1);
+                        }
+                    }
                 }
             }
         }

@@ -7,6 +7,26 @@ All notable changes to Scholara are documented here, following
 ## [Unreleased]
 
 ### Added
+- Multi-tag filter and subcollections. The sidebar tag list is now a
+  multi-select: click several tags to keep only papers carrying all of
+  them, switch the `All`/`Any` toggle next to `TAGS` for papers
+  carrying at least one, and clear the selection in one click (the
+  same all/any semantics as saved-search conditions). The CLI matches:
+  `scholara list --tag ml --tag vision [--tag-mode any]`, and
+  `list --collection <id>` includes subcollections. Collections form a
+  real tree in the sidebar — indented rows, expand/collapse chevrons,
+  a `+` on each row to create a subcollection under it, and rollup
+  counts (papers in the collection or any descendant, matching the
+  recursive list; toggle to own-only counts). Creating a collection
+  under a missing parent, under itself, or in a cycle is refused.
+  Deleting a collection keeps its papers and moves its
+  subcollections up to its parent instead of deleting the branch; the
+  tree and the reparenting sync through the group op log. CLI parity:
+  `scholara collection create "NAME" [--parent ID]` (the flat
+  `collection "NAME"` form still works), `collection list` (tree order
+  with depths), `collection rename <id> "NAME" [--parent ID|--top-level]`
+  and `collection delete <id>`. Libraries from before `parent_id`
+  existed upgrade in place.
 - Dropped-PDF identification: `scholara add --pdf <file.pdf>` and
   the desktop `+ Add` dialog's "Add a PDF" mode read the
   PDF's first pages in the daemon, extract a DOI (including

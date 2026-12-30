@@ -36,6 +36,10 @@ pub enum DbError {
     /// No tag with this name.
     #[error("tag not found: {0}")]
     TagNotFound(String),
+    /// A collection that cannot be stored: blank name, a parent that
+    /// does not exist, itself as parent, or a parent cycle.
+    #[error("invalid collection: {0}")]
+    InvalidCollection(String),
     /// A tag name or colour that cannot be stored.
     #[error("invalid tag: {0}")]
     InvalidTag(String),
@@ -517,6 +521,47 @@ fn condition_sql(
             }
         };
     }
+    // Collection conditions are recursive: naming a parent collection
+    // matches papers filed in it or in any subcollection, the same view
+    // selecting it in the sidebar gives. `IsEmpty`/`IsNotEmpty` stay
+    // about membership at all.
+    if cond.field == SearchField::Collection {
+        let member = "EXISTS (SELECT 1 FROM item_collections x WHERE x.item_id = i.id)";
+        return match cond.operator {
+            SearchOperator::IsEmpty => format!("NOT {member}"),
+            SearchOperator::IsNotEmpty => member.to_owned(),
+            op => {
+                // `is_not` compares exactly, like the generic relation
+                // path; only contains/starts-with use a LIKE pattern.
+                let (pattern, exact) = if op == SearchOperator::IsNot {
+                    (value.to_owned(), true)
+                } else {
+                    text_pattern(op, value)
+                };
+                args.push(Box::new(pattern));
+                let n = start;
+                let root_match = if exact {
+                    format!("col.name = ?{n} COLLATE NOCASE OR col.id = ?{n}")
+                } else {
+                    format!("col.name LIKE ?{n} ESCAPE '\\' COLLATE NOCASE")
+                };
+                let exists = format!(
+                    "EXISTS (WITH RECURSIVE roots(id) AS \
+                        (SELECT col.id FROM collections col WHERE {root_match}), \
+                     subtree(id) AS (SELECT id FROM roots \
+                        UNION SELECT c.id FROM collections c \
+                        JOIN subtree s ON c.parent_id = s.id) \
+                     SELECT 1 FROM item_collections x WHERE x.item_id = i.id \
+                       AND x.collection_id IN (SELECT id FROM subtree))"
+                );
+                if op == SearchOperator::IsNot {
+                    format!("NOT {exists}")
+                } else {
+                    exists
+                }
+            }
+        };
+    }
     // Relation fields: a condition matches when ANY related row matches
     // (for IsNot: when NO related row equals the value).
     let relation: Option<(&str, &str)> = match cond.field {
@@ -930,6 +975,14 @@ impl LibraryDb {
         ] {
             add_column(&conn, ddl)?;
         }
+        // Subcollections: `parent_id` has been in the fresh schema since
+        // the first alpha, but a library created before it (or by a tool
+        // that only wrote id/name/timestamps) upgrades in place here.
+        // Existing rows read back as top-level (NULL parent).
+        add_column(
+            &conn,
+            "ALTER TABLE collections ADD COLUMN parent_id TEXT REFERENCES collections(id) ON DELETE SET NULL",
+        )?;
         // v7 migration: tags carry an HLC for synced rename/merge/delete.
         add_column(
             &conn,
@@ -948,7 +1001,8 @@ impl LibraryDb {
              CREATE INDEX IF NOT EXISTS idx_items_doi ON items(doi);
              CREATE INDEX IF NOT EXISTS idx_items_isbn ON items(isbn);
              CREATE INDEX IF NOT EXISTS idx_items_arxiv ON items(arxiv_id);
-             CREATE INDEX IF NOT EXISTS idx_items_pmid ON items(pmid);",
+             CREATE INDEX IF NOT EXISTS idx_items_pmid ON items(pmid);
+             CREATE INDEX IF NOT EXISTS idx_collections_parent ON collections(parent_id);",
         )?;
         // v3 migration: the trash. Before it, soft-delete removed the FTS
         // entry with a value-less 'delete' command, which FTS5 ignores —
@@ -1567,15 +1621,64 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// Check a collection can be stored: non-blank name, and a parent
+    /// that exists, is not the collection itself, and does not make a
+    /// cycle (walking the parent's ancestors must never reach this
+    /// collection, and must terminate).
+    fn validate_collection(conn: &Connection, col: &Collection) -> Result<(), DbError> {
+        if col.name.trim().is_empty() {
+            return Err(DbError::InvalidCollection(
+                "a collection needs a name".into(),
+            ));
+        }
+        let Some(parent) = col.parent_id.as_deref() else {
+            return Ok(());
+        };
+        if parent == col.id {
+            return Err(DbError::InvalidCollection(
+                "a collection cannot be its own parent".into(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut cur = Some(parent.to_owned());
+        while let Some(id) = cur {
+            if id == col.id {
+                return Err(DbError::InvalidCollection(
+                    "that parent would make a cycle".into(),
+                ));
+            }
+            if !seen.insert(id.clone()) {
+                return Err(DbError::InvalidCollection(
+                    "the parent chain already contains a cycle".into(),
+                ));
+            }
+            cur = conn
+                .query_row(
+                    "SELECT parent_id FROM collections WHERE id = ?1",
+                    params![id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .ok_or_else(|| DbError::InvalidCollection(format!("no parent collection {id}")))?;
+        }
+        Ok(())
+    }
+
     /// Insert or replace a collection, appending the `op_log` row in the same
     /// transaction (collections converge over sync like everything else).
+    /// The snapshot carries `parent_id`, so the tree syncs with the row.
     pub fn upsert_collection(
         &mut self,
         col: &Collection,
         now_millis: i64,
     ) -> Result<OpLogEntry, DbError> {
+        let col = Collection {
+            name: col.name.trim().to_owned(),
+            ..col.clone()
+        };
+        Self::validate_collection(&self.conn, &col)?;
         let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
-        let op_json = serde_json::to_string(col)?;
+        let op_json = serde_json::to_string(&col)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1602,18 +1705,78 @@ impl LibraryDb {
     /// Delete a collection and the item links that point at it.
     ///
     /// The papers themselves are NOT touched — a collection is a filing
-    /// decision, not the paper. The links are removed explicitly (rather
-    /// than leaning on `ON DELETE CASCADE`) so the delete is the same
-    /// whether or not foreign keys happen to be enforced on this connection.
+    /// decision, not the paper. Papers filed directly in it become
+    /// unfiled (unless filed elsewhere too). Subcollections are NOT
+    /// deleted with it: they move up to the deleted collection's own
+    /// parent (top level when it had none), so a delete can never take
+    /// a whole branch of the tree with it.
     ///
-    /// The `op_log` row makes the delete travel to the other devices, so
-    /// they drop the collection too.
+    /// The `op_log` row makes the delete travel to the other devices,
+    /// and one upsert op per reparented child (newer HLCs, same
+    /// transaction) makes the children's new parents converge too —
+    /// replaying the delete alone also reparents, so a peer that only
+    /// receives the delete still lands in the same tree.
     pub fn delete_collection(&mut self, id: &str, now_millis: i64) -> Result<OpLogEntry, DbError> {
+        // Read the tree shape before opening the write transaction, and
+        // pre-generate every HLC this delete will stamp.
+        let grandparent: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT parent_id FROM collections WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten()
+            .filter(|parent| {
+                self.conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM collections WHERE id = ?1)",
+                        params![parent],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .unwrap_or(false)
+            });
+        let children: Vec<Collection> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, name FROM collections WHERE parent_id = ?1 ORDER BY name COLLATE NOCASE, id",
+            )?;
+            let rows = stmt.query_map(params![id], |r| {
+                Ok(Collection {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    parent_id: grandparent.clone(),
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
         let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
-        let op_json = serde_json::json!({"op": "delete", "id": id, "at": now_millis}).to_string();
+        let child_ops: Vec<(String, i64, String)> = children
+            .iter()
+            .map(|child| {
+                let (child_hlc, child_ms) = Self::next_hlc(&self.hlc, &self.node_id);
+                let json = serde_json::to_string(child)?;
+                Ok((child_hlc, child_ms, json))
+            })
+            .collect::<Result<_, DbError>>()?;
+        let op_json = serde_json::json!({
+            "op": "delete", "id": id, "at": now_millis,
+            "reparent_to": grandparent,
+        })
+        .to_string();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (child, (child_hlc, child_ms, child_json)) in children.iter().zip(&child_ops) {
+            tx.execute(
+                "UPDATE collections SET parent_id = ?2, updated_at = ?3, hlc = ?4 WHERE id = ?1",
+                params![child.id, child.parent_id, now_millis, child_hlc],
+            )?;
+            tx.execute(
+                "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts) VALUES (?1,?2,'collections',?3,?4,?5)",
+                params![child_hlc, self.node_id, child.id, child_json, child_ms],
+            )?;
+        }
         tx.execute(
             "DELETE FROM item_collections WHERE collection_id = ?1",
             params![id],
@@ -1779,18 +1942,53 @@ impl LibraryDb {
             conds.push_str(&format!(" AND ({})", branches.join(" OR ")));
         }
         if let Some(col) = &filter.collection_id {
+            // Recursive, like the sidebar count: selecting a parent
+            // shows its subcollections' papers too. UNION (not UNION
+            // ALL) keeps a parent cycle from recursing forever.
             conds.push_str(&format!(
-                " AND EXISTS (SELECT 1 FROM item_collections x WHERE x.item_id = i.id AND x.collection_id = ?{next_idx})"
+                " AND EXISTS (WITH RECURSIVE subtree(id) AS \
+                    (SELECT ?{next_idx} \
+                     UNION SELECT c.id FROM collections c \
+                     JOIN subtree s ON c.parent_id = s.id) \
+                 SELECT 1 FROM item_collections x WHERE x.item_id = i.id \
+                   AND x.collection_id IN (SELECT id FROM subtree))"
             ));
             args.push(Box::new(col.clone()));
             next_idx += 1;
         }
-        if let Some(tag) = &filter.tag {
-            conds.push_str(&format!(
-                " AND EXISTS (SELECT 1 FROM item_tags x WHERE x.item_id = i.id AND x.tag = ?{next_idx})"
-            ));
-            args.push(Box::new(tag.clone()));
-            next_idx += 1;
+        // Multi-tag: `all` = one EXISTS per tag (the item carries every
+        // selected tag), `any` = one EXISTS over the set. Same all/any
+        // semantics as saved-search tag conditions.
+        let tags = filter.effective_tags();
+        if !tags.is_empty() {
+            match filter.tag_mode {
+                SearchMatchMode::All => {
+                    for tag in &tags {
+                        conds.push_str(&format!(
+                            " AND EXISTS (SELECT 1 FROM item_tags x WHERE x.item_id = i.id AND x.tag = ?{next_idx})"
+                        ));
+                        args.push(Box::new(tag.clone()));
+                        next_idx += 1;
+                    }
+                }
+                SearchMatchMode::Any => {
+                    let marks = tags
+                        .iter()
+                        .map(|_| {
+                            let mark = format!("?{next_idx}");
+                            next_idx += 1;
+                            mark
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    conds.push_str(&format!(
+                        " AND EXISTS (SELECT 1 FROM item_tags x WHERE x.item_id = i.id AND x.tag IN ({marks}))"
+                    ));
+                    for tag in &tags {
+                        args.push(Box::new(tag.clone()));
+                    }
+                }
+            }
         }
         if let Some(t) = &filter.item_type {
             conds.push_str(&format!(" AND i.item_type = ?{next_idx}"));
@@ -2110,9 +2308,47 @@ impl LibraryDb {
                     if cur.as_deref().is_some_and(|h| entry.hlc.as_str() <= h) {
                         return Ok(false);
                     }
+                    // Children move up to the deleted collection's
+                    // parent, exactly as a local delete does — from
+                    // the op's `reparent_to` when present (the row may
+                    // already be gone here), else from the row itself.
+                    // A parent this library does not have means top
+                    // level rather than a dangling reference.
+                    let reparent_to: Option<String> = entry
+                        .op
+                        .get("reparent_to")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            self.conn
+                                .query_row(
+                                    "SELECT parent_id FROM collections WHERE id = ?1",
+                                    params![entry.entity_id],
+                                    |r| r.get::<_, Option<String>>(0),
+                                )
+                                .optional()
+                                .ok()
+                                .flatten()
+                                .flatten()
+                        })
+                        .filter(|parent| {
+                            parent != &entry.entity_id
+                                && self
+                                    .conn
+                                    .query_row(
+                                        "SELECT EXISTS(SELECT 1 FROM collections WHERE id = ?1)",
+                                        params![parent],
+                                        |r| r.get::<_, bool>(0),
+                                    )
+                                    .unwrap_or(false)
+                        });
                     let tx = self
                         .conn
                         .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    tx.execute(
+                        "UPDATE collections SET parent_id = ?2 WHERE parent_id = ?1",
+                        params![entry.entity_id, reparent_to],
+                    )?;
                     tx.execute(
                         "DELETE FROM item_collections WHERE collection_id = ?1",
                         params![entry.entity_id],
@@ -2148,7 +2384,7 @@ impl LibraryDb {
                 if deleted_after {
                     return Ok(false);
                 }
-                let col: Collection =
+                let mut col: Collection =
                     serde_json::from_value(entry.op.clone()).map_err(DbError::OpEncode)?;
                 let cur: Option<String> = self
                     .conn
@@ -2160,6 +2396,15 @@ impl LibraryDb {
                     .optional()?;
                 if cur.as_deref().is_some_and(|h| entry.hlc.as_str() <= h) {
                     return Ok(false);
+                }
+                // A parent this library cannot honour — itself, a
+                // collection it does not have yet, or one that would
+                // close a cycle from concurrent moves — lands at top
+                // level instead of failing the whole sync batch or
+                // storing a cycle. Local upserts reject these outright;
+                // replay must converge, not error.
+                if Self::validate_collection(&self.conn, &col).is_err() {
+                    col.parent_id = None;
                 }
                 let op_json = serde_json::to_string(&entry.op)?;
                 let tx = self
@@ -3887,8 +4132,22 @@ impl LibraryDb {
             |r| r.get(0),
         )?;
 
+        // Own count plus rollup (distinct papers in the collection or
+        // any descendant — what selecting it shows). The recursive CTE
+        // uses UNION so a parent cycle terminates.
         let mut stmt = self.conn.prepare(
-            "SELECT c.id, COUNT(i.id)
+            "WITH RECURSIVE tree(root, id) AS (
+                 SELECT id, id FROM collections
+                 UNION
+                 SELECT t.root, c.id FROM tree t
+                 JOIN collections c ON c.parent_id = t.id
+             )
+             SELECT c.id, COUNT(i.id),
+                    (SELECT COUNT(DISTINCT x2.item_id)
+                     FROM tree t
+                     JOIN item_collections x2 ON x2.collection_id = t.id
+                     JOIN items i2 ON i2.id = x2.item_id AND i2.deleted = 0
+                     WHERE t.root = c.id)
              FROM collections c
              LEFT JOIN item_collections x ON x.collection_id = c.id
              LEFT JOIN items i ON i.id = x.item_id AND i.deleted = 0
@@ -3900,6 +4159,7 @@ impl LibraryDb {
                 Ok(CollectionCount {
                     collection_id: r.get(0)?,
                     count: r.get(1)?,
+                    rollup_count: r.get(2)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -5521,5 +5781,267 @@ mod tests {
             vec![c.id.as_str()]
         );
         assert!(peer.db.list_related(&b.id).unwrap().is_empty());
+    }
+
+    fn col(name: &str, parent_id: Option<&str>) -> Collection {
+        Collection {
+            id: ulid::Ulid::new().to_string(),
+            name: name.into(),
+            parent_id: parent_id.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn multi_tag_filter_all_any_and_keyset_pagination() {
+        let mut t = TempDb::new();
+        // (title, tags): both, ml-only, vision-only, both again, neither.
+        let specs: Vec<(&str, Vec<&str>)> = vec![
+            ("Both One", vec!["ml", "vision"]),
+            ("Ml Only", vec!["ml"]),
+            ("Vision Only", vec!["vision"]),
+            ("Both Two", vec!["ml", "vision", "nlp"]),
+            ("Neither", vec!["food"]),
+        ];
+        for (title, tags) in &specs {
+            let mut item = sample(title, None);
+            item.tags = tags.iter().map(|t| t.to_string()).collect();
+            t.db.insert_item(&item).unwrap();
+        }
+        let titles = |db: &LibraryDb, filter: &ItemFilter| {
+            db.list_items_keyset(None, 10, filter)
+                .unwrap()
+                .items
+                .iter()
+                .map(|i| i.title.clone())
+                .collect::<Vec<_>>()
+        };
+        let all = ItemFilter {
+            tags: vec!["ml".into(), "vision".into()],
+            tag_mode: SearchMatchMode::All,
+            ..Default::default()
+        };
+        assert_eq!(titles(&t.db, &all), vec!["Both One", "Both Two"]);
+        let any = ItemFilter {
+            tag_mode: SearchMatchMode::Any,
+            ..all.clone()
+        };
+        assert_eq!(
+            titles(&t.db, &any),
+            vec!["Both One", "Ml Only", "Vision Only", "Both Two"]
+        );
+        // Legacy single tag merges with the list.
+        let legacy = ItemFilter {
+            tag: Some("ml".into()),
+            tags: vec!["vision".into()],
+            ..Default::default()
+        };
+        assert_eq!(titles(&t.db, &legacy), vec!["Both One", "Both Two"]);
+        // Keyset pagination walks the any-filter without repeats/gaps.
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = t.db.list_items_keyset(cursor.as_deref(), 2, &any).unwrap();
+            seen.extend(page.items.iter().map(|i| i.title.clone()));
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(seen, vec!["Both One", "Ml Only", "Vision Only", "Both Two"]);
+    }
+
+    #[test]
+    fn subcollections_tree_counts_recursive_list_and_safe_delete() {
+        let mut t = TempDb::new();
+        let root = col("Root", None);
+        let child = col("Child", Some(&root.id));
+        let grandchild = col("Grandchild", Some(&child.id));
+        for c in [&root, &child, &grandchild] {
+            t.db.upsert_collection(c, 1_700_000_000_000).unwrap();
+        }
+        // Cycle / self-parent / missing parent / blank name all refuse.
+        let mut cyclic = root.clone();
+        cyclic.parent_id = Some(grandchild.id.clone());
+        assert!(matches!(
+            t.db.upsert_collection(&cyclic, 1),
+            Err(DbError::InvalidCollection(_))
+        ));
+        let selfish = Collection {
+            parent_id: Some(child.id.clone()),
+            ..child.clone()
+        };
+        assert!(t.db.upsert_collection(&selfish, 1).is_err());
+        assert!(
+            t.db.upsert_collection(&col("Orphan", Some("nope")), 1)
+                .is_err()
+        );
+        assert!(t.db.upsert_collection(&col("  ", None), 1).is_err());
+
+        // One paper per level, plus one filed in both root and grandchild.
+        let mut ids = Vec::new();
+        for (title, cols) in [
+            ("Root Paper", vec![root.id.clone()]),
+            ("Child Paper", vec![child.id.clone()]),
+            ("Grandchild Paper", vec![grandchild.id.clone()]),
+            ("Shared Paper", vec![root.id.clone(), grandchild.id.clone()]),
+        ] {
+            let mut item = sample(title, None);
+            item.collections = cols;
+            t.db.insert_item(&item).unwrap();
+            ids.push(item.id);
+        }
+        // Selecting the root shows the whole subtree, each paper once.
+        let page =
+            t.db.list_items_keyset(
+                None,
+                10,
+                &ItemFilter {
+                    collection_id: Some(root.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(page.items.len(), 4);
+        // Own vs rollup counts (shared paper counted once in rollup).
+        let counts = t.db.sidebar_counts().unwrap();
+        let by_id = |id: &str| {
+            counts
+                .collections
+                .iter()
+                .find(|c| c.collection_id == id)
+                .unwrap()
+        };
+        assert_eq!(
+            (by_id(&root.id).count, by_id(&root.id).rollup_count),
+            (2, 4)
+        );
+        assert_eq!(
+            (by_id(&child.id).count, by_id(&child.id).rollup_count),
+            (1, 3)
+        );
+        assert_eq!(by_id(&grandchild.id).rollup_count, 2);
+        // A saved search naming the root is recursive too.
+        let search = SavedSearch::new(
+            "In Root",
+            SearchMatchMode::All,
+            vec![SearchCondition::parse("collection:is:Root").unwrap()],
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(t.db.saved_search_count(&search).unwrap(), 4);
+
+        // Deleting the middle: grandchild moves up to root, papers stay,
+        // the child paper is unfiled but alive.
+        t.db.delete_collection(&child.id, 1_700_000_000_001)
+            .unwrap();
+        let cols = t.db.list_collections().unwrap();
+        let moved = cols.iter().find(|c| c.id == grandchild.id).unwrap();
+        assert_eq!(moved.parent_id.as_deref(), Some(root.id.as_str()));
+        assert!(!cols.iter().any(|c| c.id == child.id));
+        for id in &ids {
+            assert!(t.db.get_item(id).unwrap().is_some());
+        }
+        assert_eq!(
+            t.db.get_item(&ids[1]).unwrap().unwrap().collections,
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn subcollection_tree_and_delete_sync_to_a_peer() {
+        let mut t = TempDb::new();
+        let root = col("Root", None);
+        let child = col("Child", Some(&root.id));
+        let grandchild = col("Grandchild", Some(&child.id));
+        for c in [&root, &child, &grandchild] {
+            t.db.upsert_collection(c, 1_700_000_000_000).unwrap();
+        }
+        let mut item = sample("Filed Deep", None);
+        item.collections = vec![grandchild.id.clone()];
+        t.db.insert_item(&item).unwrap();
+
+        // Whole tree converges on a fresh library.
+        let ops = t.db.read_ops(None, 5000).unwrap();
+        let mut peer = TempDb::new();
+        for op in &ops {
+            peer.db.replay_op(op).unwrap();
+        }
+        assert_eq!(
+            peer.db.list_collections().unwrap(),
+            t.db.list_collections().unwrap()
+        );
+        assert_eq!(
+            peer.db
+                .list_items_keyset(
+                    None,
+                    10,
+                    &ItemFilter {
+                        collection_id: Some(root.id.clone()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+
+        // Deleting the middle collection syncs: grandchild reparents to
+        // root on the peer too, and the paper survives there.
+        t.db.delete_collection(&child.id, 1_700_000_000_001)
+            .unwrap();
+        let new_ops = t.db.read_ops(None, 5000).unwrap();
+        for op in new_ops.iter().skip(ops.len()) {
+            peer.db.replay_op(op).unwrap();
+        }
+        assert_eq!(
+            peer.db.list_collections().unwrap(),
+            t.db.list_collections().unwrap()
+        );
+        let moved = peer
+            .db
+            .list_collections()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == grandchild.id)
+            .unwrap();
+        assert_eq!(moved.parent_id.as_deref(), Some(root.id.as_str()));
+        assert!(peer.db.get_item(&item.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn alpha_library_without_parent_id_upgrades_in_place() {
+        // A collections table from before parent_id existed: opening the
+        // library adds the column, keeps the row as top-level, and then
+        // accepts subcollections under it.
+        let n = N.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "scholara-alpha-collections-{}-{n}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE collections (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 INSERT INTO collections VALUES
+                    ('01ARZ3NDEKTSV4RRFFQ69G5FAV','Old Collection',1,1);",
+            )
+            .unwrap();
+        }
+        let mut db = LibraryDb::open_rw(&path).unwrap();
+        let cols = db.list_collections().unwrap();
+        assert_eq!(cols.len(), 1);
+        assert_eq!(cols[0].name, "Old Collection");
+        assert_eq!(cols[0].parent_id, None);
+        let child = col("New Child", Some(&cols[0].id));
+        db.upsert_collection(&child, 1_700_000_000_000).unwrap();
+        assert_eq!(db.list_collections().unwrap().len(), 2);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 }

@@ -39,7 +39,7 @@ ATTENTION_ID="$("$ROOT/target/release/scholara" --db "$LIB" --standalone add \
   "Attention Is All You Need" --kind preprint --year 2017 \
   --doi 10.48550/arXiv.1706.03762 \
   --author "Vaswani, Ashish" --author "Shazeer, Noam" \
-  --author "Parmar, Niki" --author "Uszkoreit, Jakob" --tag ml | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+  --author "Parmar, Niki" --author "Uszkoreit, Jakob" --tag ml --tag vision | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 "$ROOT/target/release/scholara" --db "$LIB" --standalone add \
   "Attention Is All You Need" --kind preprint --year 2017 \
   --doi 10.48550/arXiv.1706.03762 \
@@ -54,8 +54,12 @@ RESNET_ID="$("$ROOT/target/release/scholara" --db "$LIB" --standalone add \
   "The Structure of Scientific Revolutions" --kind book --year 1962 \
   --publisher "University of Chicago Press" --isbn 9780226458120 \
   --author "Kuhn, Thomas S." >/dev/null
+ML_COLLECTION_ID="$("$ROOT/target/release/scholara" --db "$LIB" --standalone collection \
+  create "Machine Learning" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+# A subcollection, so the sidebar tree (indent + chevron + rollup count)
+# and the multi-tag All/Any toggle are visible in the captures.
 "$ROOT/target/release/scholara" --db "$LIB" --standalone collection \
-  "Machine Learning" >/dev/null
+  create "Transformers" --parent "$ML_COLLECTION_ID" >/dev/null
 # Phase 3 surfaces: coloured tag, reading queue, related link, feed.
 "$ROOT/target/release/scholara" --db "$LIB" --standalone tag color ml "#38bdf8" >/dev/null
 "$ROOT/target/release/scholara" --db "$LIB" --standalone status "$ATTENTION_ID" reading --priority 3 >/dev/null

@@ -1204,6 +1204,15 @@ impl AppEngine {
         Ok(entries.len())
     }
 
+    /// Every collection (flat, name order; `parent_id` builds the tree).
+    pub fn list_collections(&self) -> Result<Vec<Collection>, CoreError> {
+        Ok(self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .list_collections()?)
+    }
+
     /// Every tag with colour + live count.
     pub fn list_tags(&self) -> Result<Vec<TagCount>, CoreError> {
         Ok(self.db.lock().expect("db mutex poisoned").list_tags()?)
