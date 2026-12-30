@@ -32,10 +32,49 @@ impl Render for ScholaraApp {
 ```
 
 ## Pattern 2: Headless GPUI Test (`#[gpui::test]`)
+
+Verified against the pinned `gpui-pre 0.3.14` registry source
+(`src/test.rs`, `src/app/test_context.rs`) and used by the
+`window_tests` module in `crates/scholara-ui/src/app.rs` (issue #15):
+
+- `#[gpui::test]` + `TestAppContext` are behind gpui-pre's
+  **`test-support` feature** — downstream crates get neither without
+  it. Enable it as a **dev-dependency only**
+  (`gpui = { workspace = true, features = ["test-support"] }` under
+  `[dev-dependencies]` in `crates/scholara-ui/Cargo.toml`) so the
+  release binary links neither the harness nor its proptest stack.
+- The test window is a `TestPlatform` window: no display server,
+  GPU or PDFium. It runs in the desktop CI job's plain
+  `cargo test -p scholara-ui` step, no Xvfb needed.
+- `cx.update(gpui_component::init)` before opening the window, then
+  `let (view, cx) = cx.add_window_view(|window, cx| …)` gives the
+  root entity plus a `VisualTestContext`.
+- Background work (the library reload, the palette's debounced
+  search) runs on the test dispatcher: `cx.run_until_parked()` to
+  drain it, `cx.executor().advance_clock(Duration)` to fire timers.
+- Input: `cx.simulate_keystrokes("ctrl-k")` and
+  `cx.simulate_input("beta")` dispatch through the real focus/key
+  context path — focus an input first if the binding lives in a
+  parent key context, as a user would.
+- Force a render pass with
+  `cx.update(|window, cx| { window.refresh(); window.draw(cx).clear(cx); })`
+  (the same two calls gpui-component's own tests use).
+- Constructing `ScholaraApp` reads/writes settings and can spawn the
+  update-check loop: isolate `XDG_CONFIG_HOME` to a temp dir with
+  update checks off before opening the window (see
+  `isolate_settings` in the tests), and seed a throwaway
+  `library.sqlite` with fake papers.
+
 ```rust
 #[gpui::test]
-async fn test_command_palette_opens(cx: &mut TestAppContext) {
-    // Verify keyboard actions and entity state transitions without a real GPU display
+fn ctrl_k_opens_the_palette(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        ScholaraApp::new(db_path, fonts, None, window, cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-k");
+    // assert on entity state: app.update(cx, |app, _| app.modal)
 }
 ```
 

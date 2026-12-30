@@ -9065,3 +9065,195 @@ mod citation_tests {
         assert!(out.contains("@misc{vaswani2017attention"), "got:\n{out}");
     }
 }
+
+/// Headless window-behaviour tests (issue #15).
+///
+/// These run the real root entity in gpui-pre's `TestAppContext` — a
+/// `TestPlatform` window with no display server, GPU or PDFium — seeded
+/// with a throwaway library of fake papers. They cover the wiring the
+/// pure-helper tests cannot: the window opens and renders the library,
+/// the `ctrl-k` binding reaches the palette action through the key
+/// context, typing in the palette searches the whole library, and a
+/// confirmation dialog opens over the workspace.
+///
+/// `#[gpui::test]` and `TestAppContext` exist only behind gpui-pre
+/// 0.3.14's `test-support` feature, enabled as a dev-dependency of this
+/// crate; the release binary does not link it.
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Point settings at a throwaway config dir (once per test process)
+    /// with update checks off, so constructing the app neither touches
+    /// the developer's real `settings.json` nor spawns the network
+    /// update-check loop.
+    fn isolate_settings() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let dir = std::env::temp_dir()
+                .join(format!("scholara-ui-test-config-{}", std::process::id()));
+            // SAFETY: set once, before any app reads settings, to the
+            // same value for every test in this process.
+            unsafe { std::env::set_var("XDG_CONFIG_HOME", &dir) };
+            let settings = settings::Settings {
+                updates: settings::UpdateSettings {
+                    check: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            settings::save(&settings).expect("write isolated test settings");
+        });
+    }
+
+    /// A seeded library file with fake papers, in its own temp dir.
+    /// Returns the database path and the seeded item ids, in title order.
+    fn seeded_library(titles: &[&str]) -> (PathBuf, Vec<String>) {
+        isolate_settings();
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "scholara-ui-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).expect("create test library dir");
+        let db_path = dir.join("library.sqlite");
+        let mut db = scholara_db::LibraryDb::open_rw(&db_path).expect("create test library");
+        let mut ids = Vec::new();
+        for (i, title) in titles.iter().enumerate() {
+            let mut item = Item::new(
+                ItemType::Preprint,
+                (*title).to_owned(),
+                1_700_000_000_000 + i as i64,
+            )
+            .expect("fake item");
+            item.year = Some(2024);
+            item.tags = vec!["fake".to_owned()];
+            db.insert_item(&item).expect("seed fake paper");
+            ids.push(item.id);
+        }
+        drop(db);
+        (db_path, ids)
+    }
+
+    fn test_fonts() -> AppFonts {
+        AppFonts {
+            ui: "DejaVu Sans".into(),
+            mono: "DejaVu Sans Mono".into(),
+        }
+    }
+
+    /// Force one full render pass of the test window.
+    fn redraw(cx: &mut gpui::VisualTestContext) {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn window_opens_and_renders_the_seeded_library(cx: &mut TestAppContext) {
+        let (db_path, _ids) = seeded_library(&["Fake Alpha Paper", "Fake Beta Paper"]);
+        cx.update(gpui_component::init);
+        let (app, cx) = cx.add_window_view(|window, cx| {
+            ScholaraApp::new(db_path, test_fonts(), None, window, cx)
+        });
+        cx.run_until_parked();
+        redraw(cx);
+
+        let (titles, all_count, modal, error) = app.update(cx, |app, _cx| {
+            (
+                app.items
+                    .iter()
+                    .map(|item| item.title.clone())
+                    .collect::<Vec<_>>(),
+                app.counts.all,
+                app.modal,
+                app.error.clone(),
+            )
+        });
+        assert_eq!(error, None);
+        assert_eq!(modal, None);
+        assert_eq!(all_count, 2, "sidebar count comes from the seeded store");
+        assert_eq!(titles.len(), 2);
+        assert!(titles.iter().any(|t| t == "Fake Alpha Paper"), "{titles:?}");
+        assert!(titles.iter().any(|t| t == "Fake Beta Paper"), "{titles:?}");
+    }
+
+    #[gpui::test]
+    fn ctrl_k_opens_the_palette_and_typing_searches_the_library(cx: &mut TestAppContext) {
+        let (db_path, _ids) = seeded_library(&["Fake Alpha Paper", "Fake Beta Paper"]);
+        cx.update(gpui_component::init);
+        let (app, cx) = cx.add_window_view(|window, cx| {
+            ScholaraApp::new(db_path, test_fonts(), None, window, cx)
+        });
+        cx.run_until_parked();
+        redraw(cx);
+
+        // Focus the global search first, as a user who clicked it would:
+        // the palette binding lives in the root "Scholara" key context and
+        // must still fire while an input holds focus.
+        let app_for_focus = app.clone();
+        cx.update(|window, cx| {
+            app_for_focus.update(cx, |app, cx| {
+                let focus = app.search.read_with(cx, |state, cx| state.focus_handle(cx));
+                focus.focus(window, cx);
+            });
+        });
+        cx.simulate_keystrokes("ctrl-k");
+        cx.run_until_parked();
+        redraw(cx);
+
+        let modal = app.update(cx, |app, _cx| app.modal);
+        assert_eq!(modal, Some(Modal::CommandPalette));
+
+        // Typing goes to the palette's own query field; after the 120 ms
+        // debounce the whole-library search answers with the Beta paper
+        // only (issue #14's behaviour, through the real window).
+        cx.simulate_input("beta");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        cx.run_until_parked();
+        redraw(cx);
+
+        let (query, papers) = app.update(cx, |app, _cx| {
+            (
+                app.palette_query.clone(),
+                app.palette_papers
+                    .iter()
+                    .map(|item| item.title.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(query, "beta");
+        assert_eq!(papers, vec!["Fake Beta Paper".to_owned()]);
+    }
+
+    #[gpui::test]
+    fn delete_confirmation_dialog_opens_over_the_workspace(cx: &mut TestAppContext) {
+        let (db_path, ids) = seeded_library(&["Fake Alpha Paper"]);
+        cx.update(gpui_component::init);
+        let (app, cx) = cx.add_window_view(|window, cx| {
+            ScholaraApp::new(db_path, test_fonts(), None, window, cx)
+        });
+        cx.run_until_parked();
+        redraw(cx);
+
+        // The same call the inspector's trash button makes (issue #13):
+        // trashing asks first, naming the paper.
+        app.update(cx, |app, cx| {
+            app.confirm_delete_paper(ids[0].clone(), "Fake Alpha Paper".into(), None, cx);
+        });
+        redraw(cx);
+
+        let (modal, target) = app.update(cx, |app, _cx| (app.modal, app.delete_target.clone()));
+        assert_eq!(modal, Some(Modal::DeletePaper));
+        assert_eq!(
+            target,
+            Some((ids[0].clone(), "Fake Alpha Paper".to_owned()))
+        );
+    }
+}

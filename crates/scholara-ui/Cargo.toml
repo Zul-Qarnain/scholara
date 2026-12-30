@@ -50,3 +50,9 @@ scholara-db = { path = "../scholara-db" }
 scholara-ipc = { path = "../scholara-ipc" }
 # The PDFium native backend needs the pdfium shared library at RUN time only.
 scholara-pdf = { path = "../scholara-pdf", features = ["pdfium"] }
+
+[dev-dependencies]
+# Headless window tests (issue #15): `#[gpui::test]` + `TestAppContext`
+# live behind gpui-pre's `test-support` feature. Dev-only, so the release
+# binary neither links it nor its proptest stack.
+gpui = { workspace = true, features = ["test-support"] }
