@@ -312,12 +312,18 @@ enum Cmd {
         /// The op-log file, the shared folder, or the local clone of the
         /// group's repo.
         path: PathBuf,
-        /// Where the operations travel: `file`, `folder`, `git` or `webdav`.
+        /// Where the operations travel: `file`, `folder`, `git`, `webdav`
+        /// or `s3`.
         #[arg(long, default_value = "file")]
         transport: String,
-        /// The group's remote: the git URL, or the webdav collection URL.
-        /// WebDAV credentials come from SCHOLARA_WEBDAV_USERNAME /
-        /// SCHOLARA_WEBDAV_PASSWORD.
+        /// The group's remote: the git URL, the webdav collection URL, or
+        /// the S3/R2 endpoint. WebDAV credentials come from
+        /// SCHOLARA_WEBDAV_USERNAME / SCHOLARA_WEBDAV_PASSWORD; S3 bucket,
+        /// prefix, region and keys from SCHOLARA_S3_BUCKET /
+        /// SCHOLARA_S3_PREFIX / SCHOLARA_S3_REGION (R2: `auto`) and
+        /// SCHOLARA_S3_ACCESS_KEY_ID / SCHOLARA_S3_SECRET_ACCESS_KEY
+        /// (or the AWS_* spellings). Keys are read from the environment
+        /// only and are never stored.
         #[arg(long, default_value = "")]
         remote: String,
         /// The group's branch — the git transport.
@@ -616,6 +622,9 @@ impl Writer {
         // WebDAV credentials ride the environment, never the op log.
         let dav_user = std::env::var("SCHOLARA_WEBDAV_USERNAME").unwrap_or_default();
         let dav_pass = std::env::var("SCHOLARA_WEBDAV_PASSWORD").unwrap_or_default();
+        // S3/R2 likewise: bucket/prefix/region and keys from the
+        // environment only, never stored.
+        let s3 = scholara_sync::S3Config::from_env();
         match self {
             Writer::Daemon(c) => {
                 let v = c
@@ -628,6 +637,12 @@ impl Writer {
                             "branch": branch,
                             "username": dav_user,
                             "password": dav_pass,
+                            "s3_bucket": s3.bucket,
+                            "s3_prefix": s3.prefix,
+                            "s3_region": s3.region,
+                            "s3_access_key_id": s3.access_key_id,
+                            "s3_secret_access_key": s3.secret_access_key,
+                            "s3_session_token": s3.session_token.unwrap_or_default(),
                         }),
                     )
                     .await
@@ -651,6 +666,12 @@ impl Writer {
                         // The blocking reqwest client cannot run on an
                         // async worker; block_in_place parks this one
                         // properly (multi-thread runtime, see main).
+                        tokio::task::block_in_place(|| e.sync_transport(&t))
+                            .map_err(|e| e.to_string())?
+                    }
+                    "s3" => {
+                        let config = s3.with_overrides(remote, "", "", "");
+                        let t = scholara_sync::S3Transport::new(config);
                         tokio::task::block_in_place(|| e.sync_transport(&t))
                             .map_err(|e| e.to_string())?
                     }
@@ -2034,8 +2055,11 @@ async fn main() {
             remote,
             branch,
         } => {
-            if !matches!(transport.as_str(), "file" | "folder" | "git" | "webdav") {
-                eprintln!("unknown transport {transport}: use file, folder, git or webdav");
+            if !matches!(
+                transport.as_str(),
+                "file" | "folder" | "git" | "webdav" | "s3"
+            ) {
+                eprintln!("unknown transport {transport}: use file, folder, git, webdav or s3");
                 std::process::exit(1);
             }
             if transport == "git" && remote.trim().is_empty() {
@@ -2044,6 +2068,17 @@ async fn main() {
             }
             if transport == "webdav" && remote.trim().is_empty() {
                 eprintln!("the webdav transport needs --remote <collection-url>");
+                std::process::exit(1);
+            }
+            if transport == "s3"
+                && remote.trim().is_empty()
+                && std::env::var("SCHOLARA_S3_ENDPOINT")
+                    .map(|v| v.trim().is_empty())
+                    .unwrap_or(true)
+            {
+                eprintln!(
+                    "the s3 transport needs --remote <endpoint> or SCHOLARA_S3_ENDPOINT, plus SCHOLARA_S3_BUCKET and keys in the environment"
+                );
                 std::process::exit(1);
             }
             let mut writer = open_writer(&ctx).await;
@@ -2055,7 +2090,7 @@ async fn main() {
                     // only in the docs.
                     if transport == "file" && report["blobs_missing"].as_u64().unwrap_or(0) > 0 {
                         report["note"] = serde_json::json!(
-                            "the file transport syncs attachment rows only;                              sync via folder, git or webdav to fetch the files"
+                            "the file transport syncs attachment rows only;                              sync via folder, git, webdav or s3 to fetch the files"
                         );
                     }
                     println!("{report}");

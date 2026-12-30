@@ -11,6 +11,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 blake3 = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 blake3 = { workspace = true }

@@ -9,7 +9,7 @@
 //! (`attachments`) — each last-writer-wins by HLC against its own
 //! row HLC, deletes tombstoned. Attachment BYTES travel beside the
 //! op log in the transport's content-addressed `blobs/` area (folder,
-//! Git and WebDAV; the single-file exchange carries rows only, shown
+//! Git, WebDAV and S3; the single-file exchange carries rows only, shown
 //! not-downloaded). Feed settings, the retraction cache and the
 //! last-read PDF page stay local. Unknown entities are skipped on
 //! replay, so older and newer peers can share a group.
@@ -43,8 +43,10 @@ pub enum SyncError {
 
 /// Where a group of libraries meet: a shared folder, a Git repository, or a
 /// file handed over by hand.
+pub mod s3;
 pub mod transport;
 
+pub use s3::{S3Config, S3Transport};
 pub use transport::{
     BlobSyncReport, FolderTransport, GitTransport, MAX_SYNC_BLOB_BYTES, Transport, WebDavTransport,
 };
@@ -110,7 +112,7 @@ pub fn push_ops(db: &mut LibraryDb, ops: &[OpLogEntry]) -> Result<SyncReport, Sy
 /// Returns the number of ops written. This single-file exchange
 /// carries ops only, never attachment bytes: embedding them would
 /// break older peers' import, so attachments arrive as rows shown
-/// not-downloaded until a folder/Git/WebDAV sync fetches the blobs.
+/// not-downloaded until a folder/Git/WebDAV/S3 sync fetches the blobs.
 pub fn export_ops(
     db: &LibraryDb,
     path: &Path,

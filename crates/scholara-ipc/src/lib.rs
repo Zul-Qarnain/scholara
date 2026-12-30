@@ -14,7 +14,7 @@
 //! `library.duplicates.check`, `library.attachments.list`,
 //! `library.annotation.delete`,
 //! `library.add_by_identifier`, `library.add_pdf`,
-//! `library.sync.run`, `library.subscribe` (after the ack, the
+//! `library.sync.run`, `library.sync.test`, `library.subscribe` (after the ack, the
 //! server streams `{"jsonrpc":"2.0","method":"event","params":{...}}`
 //! until disconnect). `Client` is reused by `scholara-cli` and tests.
 //!
@@ -331,6 +331,7 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         }
         "library.search.full_text" | "library.index.run" => full_text_frame(req, engine).await,
         "library.sync.run" => sync_run_frame(req, engine).await,
+        "library.sync.test" => sync_test_frame(req).await,
         _ => Ok(err(
             &req.id,
             -32601,
@@ -1212,6 +1213,12 @@ async fn full_text_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Ve
 ///   an `ops/` collection on the server named by `remote` (the collection
 ///   URL). Credentials come from `username`/`password` params, falling back
 ///   to `SCHOLARA_WEBDAV_USERNAME`/`SCHOLARA_WEBDAV_PASSWORD`.
+/// * `s3` — an S3-compatible bucket (AWS S3, Cloudflare R2, MinIO):
+///   `remote` is the endpoint, `s3_bucket`/`s3_prefix`/`s3_region`
+///   name the bucket area, and the keys come from
+///   `s3_access_key_id`/`s3_secret_access_key` params (the CLI fills
+///   them from its environment) falling back to the daemon's
+///   `SCHOLARA_S3_*`/`AWS_*` environment. Keys are never stored.
 ///
 /// The params are `transport`, `path` (the file, the folder, or the local
 /// clone), `remote` (the Git URL or the WebDAV collection URL) and `branch`
@@ -1267,6 +1274,7 @@ async fn sync_run_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| std::env::var("SCHOLARA_WEBDAV_PASSWORD").unwrap_or_default());
+    let s3_config = s3_config_from_params(req, &remote);
     let eng = Arc::clone(engine);
     let kind = transport.clone();
     // The op log is read and written on the blocking pool.
@@ -1276,12 +1284,13 @@ async fn sync_run_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         "webdav" => eng.sync_transport(&scholara_sync::WebDavTransport::new(
             remote, username, password,
         )),
+        "s3" => eng.sync_transport(&scholara_sync::S3Transport::new(s3_config)),
         "file" => eng.sync_ops(&path),
         // An unknown transport must fail loudly: silently writing a local
         // file (version skew between CLI and daemon) reports success while
         // nothing reaches the group.
         _ => Err(scholara_core::CoreError::Io(std::io::Error::other(
-            format!("unknown transport {kind} (want file, folder, git or webdav)"),
+            format!("unknown transport {kind} (want file, folder, git, webdav or s3)"),
         ))),
     })
     .await;
@@ -1299,6 +1308,92 @@ async fn sync_run_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
                 "blobs_skipped_too_large": outcome.blobs_skipped_too_large,
                 "transport": transport
             }),
+        ),
+        Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// S3 configuration from sync params over the daemon environment.
+/// Non-secret fields: `remote` (endpoint), `s3_bucket`, `s3_prefix`,
+/// `s3_region`. Keys: `s3_access_key_id`/`s3_secret_access_key`/
+/// `s3_session_token` params (filled by the CLI from ITS environment,
+/// like the WebDAV password), else the daemon's environment. An
+/// empty param counts as unset.
+fn s3_config_from_params(req: &RpcRequest, remote: &str) -> scholara_sync::S3Config {
+    let param = |name: &str| {
+        req.params
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_owned()
+    };
+    let mut config = scholara_sync::S3Config::from_env().with_overrides(
+        remote,
+        &param("s3_bucket"),
+        &param("s3_prefix"),
+        &param("s3_region"),
+    );
+    let access = param("s3_access_key_id");
+    if !access.is_empty() {
+        config.access_key_id = access;
+    }
+    let secret = param("s3_secret_access_key");
+    if !secret.is_empty() {
+        config.secret_access_key = secret;
+    }
+    let token = param("s3_session_token");
+    if !token.is_empty() {
+        config.session_token = Some(token);
+    }
+    config
+}
+
+/// Response frame for `library.sync.test`: probe a remote transport
+/// (`webdav` or `s3`) without syncing — the desktop "Test
+/// connection" button. Same params as `library.sync.run`.
+async fn sync_test_frame(req: &RpcRequest) -> Result<Vec<u8>, IpcError> {
+    let transport = req
+        .params
+        .get("transport")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let remote = req
+        .params
+        .get("remote")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let username = req
+        .params
+        .get("username")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| std::env::var("SCHOLARA_WEBDAV_USERNAME").unwrap_or_default());
+    let password = req
+        .params
+        .get("password")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| std::env::var("SCHOLARA_WEBDAV_PASSWORD").unwrap_or_default());
+    let s3_config = s3_config_from_params(req, &remote);
+    let kind = transport.clone();
+    let res = tokio::task::spawn_blocking(move || match kind.as_str() {
+        "webdav" => scholara_sync::WebDavTransport::new(remote, username, password).probe(),
+        "s3" => scholara_sync::S3Transport::new(s3_config).probe(),
+        _ => Err(scholara_sync::SyncError::Http(format!(
+            "cannot test transport {kind} (want webdav or s3)"
+        ))),
+    })
+    .await;
+    Ok(match res {
+        Ok(Ok(())) => ok(
+            &req.id,
+            serde_json::json!({"ok": true, "transport": transport}),
         ),
         Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
         Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),

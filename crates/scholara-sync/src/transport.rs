@@ -31,7 +31,7 @@
 //! and capped at [`MAX_SYNC_BLOB_BYTES`]. The single-file peer
 //! exchange carries ops only — embedding bytes in the JSONL would
 //! break older peers' import — so its attachments arrive as rows
-//! shown not-downloaded until a folder/Git/WebDAV sync fetches them.
+//! shown not-downloaded until a folder/Git/WebDAV/S3 sync fetches them.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -125,7 +125,7 @@ pub struct BlobSyncReport {
 }
 
 /// BLAKE3 hex digest of a file, streamed.
-fn hash_file(path: &Path) -> Result<String, SyncError> {
+pub(crate) fn hash_file(path: &Path) -> Result<String, SyncError> {
     let mut f = std::fs::File::open(path)?;
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(&mut f)?;
@@ -135,7 +135,7 @@ fn hash_file(path: &Path) -> Result<String, SyncError> {
 /// Store verified bytes at `dest` atomically (temp file + rename in
 /// the same directory), so a crash never leaves a truncated blob
 /// under its hash name.
-fn store_blob_bytes(dest: &Path, bytes: &[u8]) -> Result<(), SyncError> {
+pub(crate) fn store_blob_bytes(dest: &Path, bytes: &[u8]) -> Result<(), SyncError> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -550,6 +550,28 @@ impl WebDavTransport {
         }
     }
 
+    /// Test the connection: PROPFIND (Depth 0) on the group
+    /// collection. `Ok` means the server answered and accepted the
+    /// credentials; the error names the HTTP status otherwise.
+    /// Creates nothing.
+    pub fn probe(&self) -> Result<(), SyncError> {
+        let client = self.client()?;
+        let url = format!("{}/", self.base_url);
+        let resp = self
+            .authed(
+                client
+                    .request(dav_method(b"PROPFIND"), &url)
+                    .header("Depth", "0"),
+            )
+            .send()
+            .map_err(|e| SyncError::Http(format!("PROPFIND {url}: {e}")))?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(status_error(&format!("PROPFIND {url}"), resp))
+        }
+    }
+
     /// The ops collection inside the group's collection.
     fn ops_url(&self) -> String {
         format!("{}/ops/", self.base_url)
@@ -664,7 +686,7 @@ impl WebDavTransport {
 /// reports 0 for HEAD (the body is empty by definition) even when
 /// the server sent the real `Content-Length`, so the header is
 /// parsed directly.
-fn head_content_length(resp: &reqwest::blocking::Response) -> Option<u64> {
+pub(crate) fn head_content_length(resp: &reqwest::blocking::Response) -> Option<u64> {
     resp.headers()
         .get(reqwest::header::CONTENT_LENGTH)?
         .to_str()
@@ -713,7 +735,7 @@ fn path_of_url(url: &str) -> &str {
 }
 
 /// True when the URL's host is a loopback name or address.
-fn is_loopback_url(url: &str) -> bool {
+pub(crate) fn is_loopback_url(url: &str) -> bool {
     let authority = url.split("://").nth(1).unwrap_or("");
     let hostport = authority.split('/').next().unwrap_or("");
     let hostport = hostport.rsplit('@').next().unwrap_or("");
@@ -728,7 +750,7 @@ fn is_loopback_url(url: &str) -> bool {
 /// A failed HTTP status as an error, keeping the server's reason: DAV
 /// servers (SabreDAV/Nextcloud) put the actual problem — quota,
 /// permission, "file exists" — in an XML body the status alone hides.
-fn status_error(what: &str, resp: reqwest::blocking::Response) -> SyncError {
+pub(crate) fn status_error(what: &str, resp: reqwest::blocking::Response) -> SyncError {
     let status = resp.status();
     let body = resp.text().unwrap_or_default();
     let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1037,7 +1059,7 @@ fn decode_xml_entities(s: &str) -> String {
 
 /// Parse one batch file's worth of JSONL ops. `label` names the file in
 /// errors, the way a path would.
-fn parse_ops_jsonl(text: &str, label: &str) -> Result<Vec<OpLogEntry>, SyncError> {
+pub(crate) fn parse_ops_jsonl(text: &str, label: &str) -> Result<Vec<OpLogEntry>, SyncError> {
     let mut ops = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -1074,7 +1096,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<String, SyncError> {
 
 /// The file name of a batch: the first op's HLC, so it sorts by time and is
 /// the same on every peer that pushes the same batch.
-fn batch_file_name(ops: &[OpLogEntry]) -> String {
+pub(crate) fn batch_file_name(ops: &[OpLogEntry]) -> String {
     let first = ops.first().map(|op| op.hlc.as_str()).unwrap_or("empty");
     // Locally minted HLCs are `[0-9a-zA-Z-]` and safe; a peer-supplied HLC
     // is not ours to trust inside a URL or a file name.
@@ -1092,7 +1114,7 @@ fn batch_file_name(ops: &[OpLogEntry]) -> String {
 }
 
 /// A batch of ops as JSONL: one op per line.
-fn ops_as_jsonl(ops: &[OpLogEntry]) -> Result<String, SyncError> {
+pub(crate) fn ops_as_jsonl(ops: &[OpLogEntry]) -> Result<String, SyncError> {
     let mut out = String::new();
     for op in ops {
         let line = serde_json::to_string(op).map_err(|e| SyncError::BadFile {
