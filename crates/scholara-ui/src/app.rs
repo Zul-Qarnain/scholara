@@ -257,6 +257,8 @@ pub struct ScholaraApp {
     add_task: Option<Task<()>>,
     /// Files attached to the selected paper.
     attachments: Vec<Attachment>,
+    /// Papers related to the selected paper.
+    related: Vec<ItemSummary>,
     /// The notes editor: the body of the note being edited.
     note_editor: Entity<TextareaState>,
     /// The note the editor is editing, if any.
@@ -294,6 +296,8 @@ pub struct ScholaraApp {
     reading_task: Option<Task<()>>,
     /// The in-flight retraction check.
     retraction_task: Option<Task<()>>,
+    /// The in-flight related-items update.
+    related_task: Option<Task<()>>,
     /// The in-flight delete.
     delete_task: Option<Task<()>>,
     /// The loaded page(s) of the trash, most recently trashed first.
@@ -548,6 +552,7 @@ impl ScholaraApp {
             add_error: None,
             add_task: None,
             attachments: Vec::new(),
+            related: Vec::new(),
             note_editor,
             editing_note: None,
             pending_group: None,
@@ -563,6 +568,7 @@ impl ScholaraApp {
             favorite_task: None,
             reading_task: None,
             retraction_task: None,
+            related_task: None,
             delete_task: None,
             trash_items: Vec::new(),
             trash_next_cursor: None,
@@ -1641,18 +1647,20 @@ impl ScholaraApp {
                     let notes = store.notes(&id);
                     let annotations = store.annotations(&id);
                     let attachments = store.attachments(&id);
-                    (item, notes, annotations, attachments)
+                    let related = store.related(&id);
+                    (item, notes, annotations, attachments, related)
                 })
                 .await;
 
             let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
-                let (item, notes, annotations, attachments) = result;
+                let (item, notes, annotations, attachments, related) = result;
                 tracing::info!(item = %log_id, ok = item.is_ok(), "item loaded");
                 if let Ok(item) = item {
                     this.selected = item;
                     this.notes = notes.unwrap_or_default();
                     this.annotations = annotations.unwrap_or_default();
                     this.attachments = attachments.unwrap_or_default();
+                    this.related = related.unwrap_or_default();
                     // The editor shows the first note of the newly selected
                     // paper, so it never shows the previous paper's text.
                     this.load_note_into_editor(cx);
@@ -1801,6 +1809,34 @@ impl ScholaraApp {
             });
         });
         self.retraction_task = Some(task);
+    }
+
+    /// Link/unlink the selected paper and another paper as related.
+    fn change_related(&mut self, other_id: String, link: bool, cx: &mut Context<Self>) {
+        let Some(item) = self.selected.clone() else {
+            return;
+        };
+        let socket = socket_path();
+        let task = cx.spawn(async move |this, cx| {
+            let result = change_related(&socket, &item.id, &other_id, link).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                Ok(()) => {
+                    this.status_message = if link {
+                        "Related paper linked.".into()
+                    } else {
+                        "Related paper unlinked.".into()
+                    };
+                    let id = item.id.clone();
+                    this.select(id, cx);
+                    this.reload(cx);
+                }
+                Err(e) => {
+                    this.status_message = format!("Could not update related papers: {e}");
+                    cx.notify();
+                }
+            });
+        });
+        self.related_task = Some(task);
     }
 
     /// Delete the selected paper.
@@ -6810,6 +6846,103 @@ impl ScholaraApp {
                 .font_weight(FontWeight::BOLD)
                 .text_color(palette::text_faint())
                 .mt(px(6.))
+                .child("RELATED"),
+        );
+        if self.related.is_empty() {
+            body = body.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(palette::text_muted())
+                    .child("No related papers yet"),
+            );
+        } else {
+            body = body.child(div().flex().flex_col().gap(px(4.)).children(
+                self.related.iter().map(|rel| {
+                    let select_entity = entity.clone();
+                    let unlink_entity = entity.clone();
+                    let rel_id = rel.id.clone();
+                    let unlink_id = rel.id.clone();
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id(format!("related-{rel_id}"))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .text_color(palette::accent())
+                                .truncate()
+                                .child(rel.title.clone())
+                                .on_click(move |_, _window, cx| {
+                                    select_entity
+                                        .update(cx, |this, cx| this.select(rel_id.clone(), cx));
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(format!("related-unlink-{unlink_id}"))
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .text_color(palette::text_muted())
+                                .child("✕")
+                                .on_click(move |_, _window, cx| {
+                                    unlink_entity.update(cx, |this, cx| {
+                                        this.change_related(unlink_id.clone(), false, cx)
+                                    });
+                                }),
+                        )
+                }),
+            ));
+        }
+        {
+            let candidates: Vec<ItemSummary> = self
+                .items
+                .iter()
+                .filter(|candidate| {
+                    candidate.id != item.id
+                        && !self.related.iter().any(|rel| rel.id == candidate.id)
+                })
+                .take(5)
+                .cloned()
+                .collect();
+            if !candidates.is_empty() {
+                body = body.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(palette::text_faint())
+                        .child("Link a paper from this list:"),
+                );
+                body = body.child(div().flex().flex_col().gap(px(4.)).children(
+                    candidates.iter().map(|candidate| {
+                        let entity = entity.clone();
+                        let candidate_id = candidate.id.clone();
+                        div()
+                            .id(format!("related-link-{candidate_id}"))
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .text_color(palette::text_muted())
+                            .truncate()
+                            .child(format!("+ {}", candidate.title))
+                            .on_click(move |_, _window, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.change_related(candidate_id.clone(), true, cx)
+                                });
+                            })
+                    }),
+                ));
+            }
+        }
+
+        body = body.child(
+            div()
+                .text_size(px(10.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(palette::text_faint())
+                .mt(px(6.))
                 .child("CITATION"),
         );
 
@@ -7250,6 +7383,22 @@ async fn check_retraction(
     )
     .await?;
     serde_json::from_value(value["result"].clone()).map_err(|e| e.to_string())
+}
+
+/// Link/unlink related papers through the daemon.
+async fn change_related(socket: &Path, id: &str, other_id: &str, link: bool) -> Result<(), String> {
+    let method = if link {
+        "library.related.link"
+    } else {
+        "library.related.unlink"
+    };
+    daemon_request(
+        socket,
+        method,
+        serde_json::json!({"id": id, "other_id": other_id, "now_millis": now_millis()}),
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Delete a paper (move it to the trash).

@@ -116,6 +116,11 @@ impl LibraryStore {
         self.with(|db| db.reading_state(id))
     }
 
+    /// Live papers related to `id`.
+    pub fn related(&self, id: &str) -> Result<Vec<scholara_models::ItemSummary>, DbError> {
+        self.with(|db| db.list_related(id))
+    }
+
     /// A full item record, for the inspector.
     pub fn item(&self, id: &str) -> Result<Option<Item>, DbError> {
         self.with(|db| db.get_item(id))

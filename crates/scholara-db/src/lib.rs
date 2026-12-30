@@ -259,6 +259,15 @@ CREATE TABLE IF NOT EXISTS saved_searches (
     updated_at INTEGER NOT NULL,
     hlc TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS item_relations (
+    item_a TEXT NOT NULL,
+    item_b TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    hlc TEXT NOT NULL DEFAULT '',
+    deleted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (item_a, item_b),
+    CHECK (item_a < item_b)
+);
 CREATE INDEX IF NOT EXISTS idx_annotations_item ON annotations(item_id);
 CREATE INDEX IF NOT EXISTS idx_annotations_chunk ON annotations(chunk_id);
 "#;
@@ -1332,6 +1341,10 @@ impl LibraryDb {
         tx.execute("DELETE FROM item_blobs WHERE item_id = ?1", params![id])?;
         // The chunks_ad trigger drops the matching chunks_fts entries.
         tx.execute("DELETE FROM chunks WHERE item_id = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM item_relations WHERE item_a = ?1 OR item_b = ?1",
+            params![id],
+        )?;
         tx.execute("DELETE FROM item_tags WHERE item_id = ?1", params![id])?;
         tx.execute("DELETE FROM item_creators WHERE item_id = ?1", params![id])?;
         tx.execute(
@@ -2285,6 +2298,55 @@ impl LibraryDb {
                 self.observe_hlc(&entry.hlc);
                 Ok(true)
             }
+
+            "item_relations" => {
+                let kind = entry
+                    .op
+                    .get("op")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let (Some(a), Some(b)) = (
+                    entry.op.get("a").and_then(serde_json::Value::as_str),
+                    entry.op.get("b").and_then(serde_json::Value::as_str),
+                ) else {
+                    return Ok(false);
+                };
+                let (item_a, item_b) = Self::relation_pair(a, b);
+                if item_a == item_b {
+                    return Ok(false);
+                }
+                let cur: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT hlc FROM item_relations WHERE item_a = ?1 AND item_b = ?2",
+                        params![item_a, item_b],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if cur.as_deref().is_some_and(|h| entry.hlc.as_str() <= h) {
+                    return Ok(false);
+                }
+                let deleted = match kind {
+                    "link" => 0,
+                    "unlink" => 1,
+                    _ => return Ok(false),
+                };
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "INSERT INTO item_relations (item_a, item_b, created_at, hlc, deleted) VALUES (?1,?2,?3,?4,?5)
+                     ON CONFLICT(item_a, item_b) DO UPDATE SET deleted = excluded.deleted, hlc = excluded.hlc",
+                    params![item_a, item_b, entry.ts, entry.hlc, deleted],
+                )?;
+                tx.execute(
+                    "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts) VALUES (?1,?2,'item_relations',?3,?4,?5) ON CONFLICT(hlc) DO NOTHING",
+                    params![entry.hlc, entry.node_id, entry.entity_id, serde_json::to_string(&entry.op)?, entry.ts],
+                )?;
+                tx.commit()?;
+                self.observe_hlc(&entry.hlc);
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
@@ -2808,6 +2870,23 @@ impl LibraryDb {
              SELECT ?1, hash FROM item_blobs WHERE item_id = ?2",
             params![keep_id, drop_id],
         )?;
+        // Rewire relations from the dropped record to the kept one.
+        let related: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT CASE WHEN item_a = ?1 THEN item_b ELSE item_a END FROM item_relations WHERE deleted = 0 AND (item_a = ?1 OR item_b = ?1)",
+            )?;
+            let rows = stmt.query_map(params![drop_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for other in related {
+            if other != keep_id {
+                let _ = self.link_items(keep_id, &other, now_millis);
+            }
+        }
+        self.conn.execute(
+            "UPDATE item_relations SET deleted = 1 WHERE item_a = ?1 OR item_b = ?1",
+            params![drop_id],
+        )?;
         self.delete_item(drop_id, now_millis)?;
         Ok(merged)
     }
@@ -3014,7 +3093,7 @@ impl LibraryDb {
              FROM items i
              LEFT JOIN item_creators ic ON ic.item_id = i.id
              LEFT JOIN creators c ON c.id = ic.creator_id
-             WHERE i.id IN ({placeholders})
+             WHERE i.deleted = 0 AND i.id IN ({placeholders})
              GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite, i.updated_at, i.container_title, i.reading_status, i.priority, i.retracted"
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -3053,6 +3132,116 @@ impl LibraryDb {
                 .unwrap_or(usize::MAX)
         });
         Ok(found)
+    }
+
+    fn relation_pair(a: &str, b: &str) -> (String, String) {
+        if a < b {
+            (a.to_owned(), b.to_owned())
+        } else {
+            (b.to_owned(), a.to_owned())
+        }
+    }
+
+    /// Link two papers as related (bidirectional, synced).
+    pub fn link_items(&mut self, a: &str, b: &str, now_millis: i64) -> Result<OpLogEntry, DbError> {
+        if a == b {
+            return Err(DbError::ItemNotFound(
+                "a paper cannot be related to itself".into(),
+            ));
+        }
+        for id in [a, b] {
+            let live: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT deleted FROM items WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match live {
+                None => return Err(DbError::ItemNotFound(id.to_owned())),
+                Some(1) => return Err(DbError::ItemNotFound(format!("{id} is in the trash"))),
+                _ => {}
+            }
+        }
+        let (item_a, item_b) = Self::relation_pair(a, b);
+        let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+        let op = serde_json::json!({"op": "link", "a": item_a, "b": item_b, "at": now_millis});
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO item_relations (item_a, item_b, created_at, hlc, deleted) VALUES (?1,?2,?3,?4,0)
+             ON CONFLICT(item_a, item_b) DO UPDATE SET deleted = 0, hlc = excluded.hlc",
+            params![item_a, item_b, now_millis, hlc],
+        )?;
+        let entity_id = format!("{item_a}|{item_b}");
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts) VALUES (?1,?2,'item_relations',?3,?4,?5)",
+            params![hlc, self.node_id, entity_id, op.to_string(), ms],
+        )?;
+        tx.commit()?;
+        Ok(OpLogEntry {
+            hlc,
+            node_id: self.node_id.clone(),
+            entity: "item_relations".into(),
+            entity_id,
+            op,
+            ts: ms,
+        })
+    }
+
+    /// Remove a related-items link (synced tombstone).
+    pub fn unlink_items(
+        &mut self,
+        a: &str,
+        b: &str,
+        now_millis: i64,
+    ) -> Result<OpLogEntry, DbError> {
+        let (item_a, item_b) = Self::relation_pair(a, b);
+        let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+        let op = serde_json::json!({"op": "unlink", "a": item_a, "b": item_b, "at": now_millis});
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO item_relations (item_a, item_b, created_at, hlc, deleted) VALUES (?1,?2,?3,?4,1)
+             ON CONFLICT(item_a, item_b) DO UPDATE SET deleted = 1, hlc = excluded.hlc",
+            params![item_a, item_b, now_millis, hlc],
+        )?;
+        let entity_id = format!("{item_a}|{item_b}");
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts) VALUES (?1,?2,'item_relations',?3,?4,?5)",
+            params![hlc, self.node_id, entity_id, op.to_string(), ms],
+        )?;
+        tx.commit()?;
+        Ok(OpLogEntry {
+            hlc,
+            node_id: self.node_id.clone(),
+            entity: "item_relations".into(),
+            entity_id,
+            op,
+            ts: ms,
+        })
+    }
+
+    /// Live papers related to `id`, title order.
+    pub fn list_related(&self, id: &str) -> Result<Vec<ItemSummary>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT CASE WHEN item_a = ?1 THEN item_b ELSE item_a END FROM item_relations WHERE deleted = 0 AND (item_a = ?1 OR item_b = ?1)",
+        )?;
+        let rows = stmt.query_map(params![id], |r| r.get::<_, String>(0))?;
+        let ids = rows.collect::<Result<Vec<_>, _>>()?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut summaries = self.item_summaries_by_ids(&ids)?;
+        summaries.sort_by(|x, y| {
+            x.title
+                .to_ascii_lowercase()
+                .cmp(&y.title.to_ascii_lowercase())
+        });
+        Ok(summaries)
     }
 
     // ------------------------------------------------------ saved searches
@@ -5179,5 +5368,48 @@ mod tests {
             Some(("reading".into(), 3, Some(7)))
         );
         assert_eq!(t.db.sidebar_counts().unwrap().reading_queue, 2);
+    }
+    #[test]
+    fn related_items_link_unlink_trash_and_sync() {
+        let mut t = TempDb::new();
+        let a = sample("Alpha Paper", None);
+        let b = sample("Beta Paper", None);
+        let c = sample("Gamma Paper", None);
+        for item in [&a, &b, &c] {
+            t.db.insert_item(item).unwrap();
+        }
+        assert!(t.db.link_items(&a.id, &a.id, 1).is_err());
+        t.db.link_items(&b.id, &a.id, 2).unwrap();
+        t.db.link_items(&a.id, &c.id, 3).unwrap();
+        assert_eq!(
+            t.db.list_related(&a.id)
+                .unwrap()
+                .iter()
+                .map(|i| i.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Beta Paper", "Gamma Paper"]
+        );
+        assert_eq!(t.db.list_related(&b.id).unwrap()[0].id, a.id);
+        t.db.delete_item(&c.id, 4).unwrap();
+        assert_eq!(t.db.list_related(&a.id).unwrap().len(), 1);
+        t.db.restore_item(&c.id, 5).unwrap();
+        assert_eq!(t.db.list_related(&a.id).unwrap().len(), 2);
+        t.db.unlink_items(&a.id, &b.id, 6).unwrap();
+        assert_eq!(t.db.list_related(&a.id).unwrap()[0].id, c.id);
+        let ops = t.db.read_ops(None, 5000).unwrap();
+        let mut peer = TempDb::new();
+        for op in &ops {
+            peer.db.replay_op(op).unwrap();
+        }
+        assert_eq!(
+            peer.db
+                .list_related(&a.id)
+                .unwrap()
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![c.id.as_str()]
+        );
+        assert!(peer.db.list_related(&b.id).unwrap().is_empty());
     }
 }

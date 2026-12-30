@@ -836,6 +836,43 @@ impl AppEngine {
         Ok(report)
     }
 
+    /// Link two papers as related (synced).
+    pub fn link_items(&self, a: &str, b: &str, now_millis: i64) -> Result<OpLogEntry, CoreError> {
+        let entry = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .link_items(a, b, now_millis)?;
+        let _ = self.events.send(DomainEvent {
+            kind: "item.related.updated".into(),
+            entity_id: a.to_owned(),
+            hlc: entry.hlc.clone(),
+        });
+        Ok(entry)
+    }
+    /// Remove a related-items link (synced).
+    pub fn unlink_items(&self, a: &str, b: &str, now_millis: i64) -> Result<OpLogEntry, CoreError> {
+        let entry = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .unlink_items(a, b, now_millis)?;
+        let _ = self.events.send(DomainEvent {
+            kind: "item.related.updated".into(),
+            entity_id: a.to_owned(),
+            hlc: entry.hlc.clone(),
+        });
+        Ok(entry)
+    }
+    /// Live papers related to `id`.
+    pub fn list_related(&self, id: &str) -> Result<Vec<ItemSummary>, CoreError> {
+        Ok(self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .list_related(id)?)
+    }
+
     /// Exact trash count.
     pub fn trash_count(&self) -> Result<i64, CoreError> {
         Ok(self.db.lock().expect("db mutex poisoned").trash_count()?)

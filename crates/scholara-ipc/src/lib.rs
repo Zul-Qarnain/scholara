@@ -303,6 +303,9 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         | "library.saved_searches.items" => saved_search_frame(req, engine).await,
         "library.item.update" => item_update_frame(req, engine).await,
         "library.reading.set" | "library.reading.set_page" => reading_frame(req, engine).await,
+        "library.related.list" | "library.related.link" | "library.related.unlink" => {
+            related_frame(req, engine).await
+        }
         "library.retraction.check" | "library.retraction.check_all" => {
             retraction_frame(req, engine).await
         }
@@ -789,6 +792,52 @@ async fn reading_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<
     Ok(match res {
         Ok(Ok(())) => ok(&req.id, serde_json::json!({"saved": true})),
         Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for related items.
+async fn related_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
+    let Some(id) = req.params.get("id").and_then(Value::as_str) else {
+        return Ok(bad_params(&req.id, "need id"));
+    };
+    let id = id.to_owned();
+    let other = req
+        .params
+        .get("other_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let method = req.method.clone();
+    let now = req
+        .params
+        .get("now_millis")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(now_millis);
+    let eng = Arc::clone(engine);
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        match method.as_str() {
+            "library.related.list" => eng
+                .list_related(&id)
+                .map(|items| serde_json::json!({"items": items}))
+                .map_err(|e| e.to_string()),
+            "library.related.link" => {
+                let other = other.ok_or("need other_id")?;
+                eng.link_items(&id, &other, now)
+                    .map(|entry| serde_json::json!({"entry": entry}))
+                    .map_err(|e| e.to_string())
+            }
+            _ => {
+                let other = other.ok_or("need other_id")?;
+                eng.unlink_items(&id, &other, now)
+                    .map(|entry| serde_json::json!({"entry": entry}))
+                    .map_err(|e| e.to_string())
+            }
+        }
+    })
+    .await;
+    Ok(match res {
+        Ok(Ok(v)) => ok(&req.id, v),
+        Ok(Err(e)) => err(&req.id, -32000, e),
         Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
     })
 }

@@ -120,7 +120,7 @@ released; see the [changelog](../CHANGELOG.md).
 | Coloured tags (assign colour, number-key toggle, dots in list) | done (no number keys) | Colour swatches in tag dialog + `scholara tag color`; coloured dots in sidebar, coloured chips in list/inspector | — | — |
 | Saved searches (smart collections) | done | `saved_searches` table + op-log sync, sidebar section with live counts/results, create/edit/delete dialog, `scholara saved-search` CLI (`scholara-db`, `scholara-ui`) | — | — |
 | Advanced search (field conditions, any/all, date ranges) | partial | Saved-search conditions cover title/creator/tag/collection/type/year/DOI/container/publisher/abstract/favorite/unfiled/has-PDF/reading-status/priority/retracted with contains/is/is-not/starts-with/greater/less/empty operators and match-all/any; no date-added ranges or nested groups, and the global search box is still substring + single filters | M | M |
-| Related items (manual bidirectional links) | missing | No relation table, model, or UI | M | M |
+| Related items (manual bidirectional links) | done | Synced `item_relations` with tombstones, inspector link/click/unlink, CLI; trash hides, merge rewires | — | — |
 | Duplicate detection | done (basic) | Grouping by DOI, then ISBN, then normalised title; Duplicates dialog in the UI; identifier add also checks arXiv/PMID before inserting. No author/year comparison | — | — |
 | Duplicate merge (keep fields/tags/collections/notes/attachments) | done | Duplicates dialog "Merge all into the first record" + `scholara merge <keep> <drop>` + `library.duplicates.merge` IPC: missing fields filled, tags/collections unioned, notes/annotations/attachments moved, duplicate trashed (restorable). Child moves are local-only until notes/attachments sync | — | — |
 | Trash (view, restore, empty, auto-purge) | done (no auto-purge) | Delete tombstones the item and keeps its tags/creators/collections; restore, single permanent delete, bulk empty-trash with confirmation + exact count, synced delete/restore/purge ops | L | S |
@@ -223,7 +223,7 @@ including the star requirement for merging.
 - **Citation styles (CSL rendering) and cite-while-you-write** (H, L):
   the largest missing piece for day-to-day writing. Likely starts with
   evaluating an existing Rust CSL engine.
-- **Site translators, RSS feeds, related items,
+- **Site translators, RSS feeds,
   plugins, mobile, localisation** (M–H, M–L each): all genuinely
   missing. Translators must be clean-room extractors built on embedded
   page metadata (citation meta tags, JSON-LD, COinS) — never Zotero's

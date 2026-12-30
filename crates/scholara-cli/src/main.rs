@@ -263,6 +263,14 @@ enum Cmd {
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
+    /// Related items: list, link or unlink two papers.
+    Related {
+        id: String,
+        #[arg(long)]
+        link: Option<String>,
+        #[arg(long)]
+        unlink: Option<String>,
+    },
     /// The reading queue: unread/reading papers, priority first.
     Queue {
         #[arg(long, default_value_t = 20)]
@@ -614,6 +622,40 @@ impl Writer {
                         .map(|report| serde_json::json!({"report": report}))
                         .map_err(|e| e.to_string())
                 }
+            }
+        }
+    }
+
+    async fn related(
+        &mut self,
+        id: &str,
+        other: Option<&str>,
+        link: bool,
+    ) -> Result<serde_json::Value, String> {
+        match self {
+            Writer::Daemon(c) => {
+                let method = if link {
+                    "library.related.link"
+                } else {
+                    "library.related.unlink"
+                };
+                c.request(
+                    method,
+                    serde_json::json!({"id": id, "other_id": other, "now_millis": now_ms()}),
+                )
+                .await
+                .map_err(|e| e.to_string())
+            }
+            Writer::Local(e) => {
+                let other = other.ok_or("need other id")?;
+                let entry = if link {
+                    e.link_items(id, other, now_ms())
+                } else {
+                    e.unlink_items(id, other, now_ms())
+                };
+                entry
+                    .map(|entry| serde_json::json!({"entry": entry}))
+                    .map_err(|e| e.to_string())
             }
         }
     }
@@ -1562,6 +1604,34 @@ async fn main() {
                 Err(e) => {
                     eprintln!("retractions: {e}");
                     std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Related { id, link, unlink } => {
+            if link.is_some() && unlink.is_some() {
+                eprintln!("related: use only one of --link / --unlink");
+                std::process::exit(2);
+            }
+            if let Some(other) = link.as_deref().or(unlink.as_deref()) {
+                let mut writer = open_writer(&ctx).await;
+                match writer.related(&id, Some(other), link.is_some()).await {
+                    Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
+                    Err(e) => {
+                        eprintln!("related: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                let engine = open_ro_or_exit(&ctx);
+                match engine.list_related(&id) {
+                    Ok(items) => println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({"items": items})).unwrap()
+                    ),
+                    Err(e) => {
+                        eprintln!("related: {e}");
+                        std::process::exit(1);
+                    }
                 }
             }
         }
