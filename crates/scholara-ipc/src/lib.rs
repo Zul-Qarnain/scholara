@@ -9,6 +9,7 @@
 //! `library.collections.upsert`, `library.collections.delete`,
 //! `library.duplicates`, `library.annotation.upsert`, `library.annotations.list`, `library.item_chunks`,
 //! `library.favorite.set`, `library.note.upsert`, `library.attachment.add`,
+//! `library.add_by_identifier`, `library.add_pdf`,
 //! `library.sync.run`, `library.subscribe` (after the ack, the
 //! server streams `{"jsonrpc":"2.0","method":"event","params":{...}}`
 //! until disconnect). `Client` is reused by `scholara-cli` and tests.
@@ -297,6 +298,7 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         "library.note.upsert" => note_upsert_frame(req, engine).await,
         "library.attachment.add" => attachment_add_frame(req, engine).await,
         "library.add_by_identifier" => add_by_identifier_frame(req, engine).await,
+        "library.add_pdf" => add_pdf_frame(req, engine).await,
         "library.saved_searches.list"
         | "library.saved_searches.upsert"
         | "library.saved_searches.delete"
@@ -706,6 +708,25 @@ async fn add_by_identifier_frame(
             Err(e) => err(&req.id, -32000, e.to_string()),
         },
     )
+}
+
+/// Response frame for `library.add_pdf` (dropped-PDF identification).
+///
+/// Params: `{path}` — a PDF file on the daemon's machine, exactly
+/// like `library.attachment.add`. The daemon extracts the first
+/// pages, identifies and resolves the paper, dedupes, attaches the
+/// file (or saves a stub with it attached when identification
+/// fails), so the single-writer rule holds. Result is the
+/// `AddPdfOutcome` JSON.
+async fn add_pdf_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
+    let Some(path) = req.params.get("path").and_then(Value::as_str) else {
+        return Ok(bad_params(&req.id, "need path"));
+    };
+    let path = PathBuf::from(path);
+    Ok(match engine.add_pdf(&path).await {
+        Ok(outcome) => ok(&req.id, serde_json::json!({"outcome": outcome})),
+        Err(e) => err(&req.id, -32000, e.to_string()),
+    })
 }
 
 /// Response frame for the saved-search methods.
@@ -1403,6 +1424,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res["exported"].as_u64(), Some(1));
+
+        // Dropped-PDF add over IPC: an unidentifiable file still
+        // lands as a stub with the PDF attached, never lost.
+        let dropped = dir.join("dropped.pdf");
+        std::fs::write(&dropped, b"%PDF-1.7 not really a pdf").unwrap();
+        let res = c
+            .request(
+                "library.add_pdf",
+                json!({"path": dropped.to_str().unwrap()}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["outcome"]["status"], "stub");
+        assert_eq!(res["outcome"]["title"], "dropped");
+        assert_eq!(res["outcome"]["attachment"]["filename"], "dropped.pdf");
+        let err = c.request("library.add_pdf", json!({})).await.unwrap_err();
+        assert!(matches!(err, IpcError::Rpc { code: -32602, .. }));
 
         // A missing id is a params error, not a panic.
         let err = c

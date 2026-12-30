@@ -63,13 +63,21 @@ enum Cmd {
     /// `scholara add --identifier 10.1000/xyz` (or an arXiv ID, ISBN or
     /// PMID) resolves the metadata from the free public APIs and tries
     /// to attach the legal open-access PDF. `scholara add --doi <doi>`
-    /// with no title does the same. With a title, a manual stub is
-    /// added exactly as given (no network).
+    /// with no title does the same. `scholara add --pdf <file.pdf>`
+    /// identifies a dropped PDF from its first pages (DOI / arXiv ID /
+    /// ISBN / title), resolves and attaches it — or saves a stub with
+    /// the PDF attached when identification fails, so it is never
+    /// lost. With a title, a manual stub is added exactly as given
+    /// (no network).
     Add {
         title: Option<String>,
         /// DOI, arXiv ID, ISBN or PMID to resolve and add.
         #[arg(long)]
         identifier: Option<String>,
+        /// A PDF file to identify from its first pages and add,
+        /// with the file attached.
+        #[arg(long)]
+        pdf: Option<PathBuf>,
         /// Do not try to download the open-access PDF.
         #[arg(long)]
         no_pdf: bool,
@@ -418,6 +426,22 @@ impl Writer {
                 .add_by_identifier(identifier, download_pdf)
                 .await
                 .map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn add_pdf(&mut self, file: &Path) -> Result<scholara_models::AddPdfOutcome, String> {
+        match self {
+            Writer::Daemon(c) => {
+                let v = c
+                    .request(
+                        "library.add_pdf",
+                        serde_json::json!({ "path": file.to_string_lossy() }),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_value(v["outcome"].clone()).map_err(|e| e.to_string())
+            }
+            Writer::Local(e) => e.add_pdf(file).await.map_err(|e| e.to_string()),
         }
     }
 
@@ -1104,6 +1128,7 @@ async fn main() {
         Cmd::Add {
             title,
             identifier,
+            pdf,
             no_pdf,
             kind,
             year,
@@ -1119,6 +1144,35 @@ async fn main() {
             edition,
             tags,
         } => {
+            // Dropped PDF: identify from its first pages, resolve,
+            // dedupe and attach — or keep a stub with the file.
+            if let Some(pdf) = pdf {
+                if title.is_some()
+                    || identifier.is_some()
+                    || doi.is_some()
+                    || kind.is_some()
+                    || year.is_some()
+                    || !authors.is_empty()
+                    || !tags.is_empty()
+                {
+                    eprintln!("add: --pdf takes no title/identifier/manual fields");
+                    std::process::exit(2);
+                }
+                let mut writer = open_writer(&ctx).await;
+                match writer.add_pdf(&pdf).await {
+                    Ok(outcome) => {
+                        println!("{}", serde_json::to_string_pretty(&outcome).unwrap());
+                        if outcome.status != scholara_models::AddPdfStatus::Identified {
+                            eprintln!("{}", outcome.message);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("add: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
             // Magic wand: an explicit --identifier, or --doi with no
             // title, resolves metadata (and the OA PDF) automatically.
             let wand = identifier.or_else(|| if title.is_none() { doi.clone() } else { None });
@@ -1143,7 +1197,9 @@ async fn main() {
                 return;
             }
             let Some(title) = title else {
-                eprintln!("add: give a title, or --identifier <DOI|arXiv ID|ISBN|PMID>");
+                eprintln!(
+                    "add: give a title, --identifier <DOI|arXiv ID|ISBN|PMID>, or --pdf <file.pdf>"
+                );
                 std::process::exit(2);
             };
             let item_type = match kind.as_deref() {

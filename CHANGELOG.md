@@ -7,6 +7,20 @@ All notable changes to Scholara are documented here, following
 ## [Unreleased]
 
 ### Added
+- Dropped-PDF identification: `scholara add --pdf <file.pdf>` and
+  the desktop `+ Add` dialog's "Add a PDF" mode read the
+  PDF's first pages in the daemon, extract a DOI (including
+  doi.org links and line-broken DOIs), arXiv ID or ISBN, resolve
+  the metadata through the existing CrossRef/OpenAlex, arXiv and
+  Open Library/Google Books resolvers, check for a duplicate by
+  DOI/ISBN/arXiv/title, and attach + index the file. A duplicate
+  attaches to the existing record (re-adding the exact same file
+  is a no-op). When identification or resolution fails — no
+  identifier, offline, a scanned PDF with no text layer — a stub
+  is saved instead, titled from the first page when a title could
+  be read and otherwise from the filename, with the PDF attached
+  and a clear status message: the file is never lost. IPC gains
+  `library.add_pdf`.
 - Citation styles: hand-written APA 7, MLA 9, Chicago author-date,
   IEEE and Vancouver formatters in `scholara-bib` (in-text citations
   and bibliographies, plain text and HTML with italic containers and

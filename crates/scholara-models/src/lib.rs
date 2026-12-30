@@ -333,6 +333,45 @@ pub struct AddIdentifierOutcome {
     pub pdf: PdfStatus,
 }
 
+/// How a dropped-PDF add turned out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AddPdfStatus {
+    /// An identifier was found in the PDF and its metadata resolved.
+    Identified,
+    /// The paper was already in the library; the PDF was attached to
+    /// the existing record instead of creating a duplicate.
+    Duplicate,
+    /// Identification (or metadata resolution) failed, so a stub was
+    /// saved — titled from the PDF's first page when a title could be
+    /// read, otherwise from the filename — with the PDF attached.
+    /// The file is never lost.
+    Stub,
+}
+
+/// Outcome of one dropped-PDF add (`scholara add --pdf`, the desktop
+/// Add dialog's PDF mode, IPC `library.add_pdf`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddPdfOutcome {
+    /// Id of the added (or already-present) item.
+    pub item_id: String,
+    /// Title of the added (or already-present) item.
+    pub title: String,
+    /// Identified, duplicate or stub (see [`AddPdfStatus`]).
+    pub status: AddPdfStatus,
+    /// Which field matched for a duplicate (`doi`, `isbn`, `arxiv`,
+    /// `title`).
+    pub matched_on: Option<String>,
+    /// Human label of the identifier found in the PDF, when one was
+    /// found (even if resolving it failed and a stub was saved).
+    pub identifier_label: Option<String>,
+    /// The stored attachment (an existing one when the same file was
+    /// already attached to the duplicate record).
+    pub attachment: Attachment,
+    /// One-line human summary for the status line / CLI.
+    pub message: String,
+}
+
 /// Outcome of one import run.
 ///
 /// It lives in the models crate so that the importer, the daemon and the

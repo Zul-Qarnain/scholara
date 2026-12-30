@@ -33,10 +33,10 @@ use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
 
 use scholara_models::{
-    AddIdentifierOutcome, Annotation, Attachment, Collection, Creator, DuplicateGroup, Feed,
-    FullTextHit, ImportReport, Item, ItemFilter, ItemMetadataPatch, ItemSort, ItemSummary,
-    ItemType, Note, PdfStatus, SavedSearch, SavedSearchSummary, SearchCondition, SearchField,
-    SearchMatchMode, SearchOperator, SidebarCounts, TagOutcome,
+    AddIdentifierOutcome, AddPdfOutcome, Annotation, Attachment, Collection, Creator,
+    DuplicateGroup, Feed, FullTextHit, ImportReport, Item, ItemFilter, ItemMetadataPatch, ItemSort,
+    ItemSummary, ItemType, Note, PdfStatus, SavedSearch, SavedSearchSummary, SearchCondition,
+    SearchField, SearchMatchMode, SearchOperator, SidebarCounts, TagOutcome,
 };
 
 use crate::library::LibraryStore;
@@ -245,6 +245,10 @@ pub struct ScholaraApp {
     add_busy: bool,
     /// True when the manual title/DOI/year form is shown instead.
     add_manual: bool,
+    /// True when the dropped-PDF path form is shown instead.
+    add_pdf_mode: bool,
+    /// The add-a-PDF form: the path of the PDF to identify and add.
+    add_pdf_path: Entity<InputState>,
     /// The add-paper form: the title field.
     add_title: Entity<InputState>,
     /// The add-paper form: the DOI field.
@@ -464,6 +468,8 @@ impl ScholaraApp {
         let add_title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
         let add_doi = cx.new(|cx| InputState::new(window, cx).placeholder("DOI (optional)"));
         let add_year = cx.new(|cx| InputState::new(window, cx).placeholder("Year (optional)"));
+        let add_pdf_path =
+            cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/paper.pdf"));
         // The notes editor is a multi-line field, so it is a `TextareaState`
         // rather than an `InputState`.
         let note_editor = cx.new(|cx| TextareaState::new(window, cx));
@@ -558,6 +564,8 @@ impl ScholaraApp {
             add_identifier,
             add_busy: false,
             add_manual: false,
+            add_pdf_mode: false,
+            add_pdf_path,
             add_title,
             add_doi,
             add_year,
@@ -2375,6 +2383,7 @@ impl ScholaraApp {
                                             this.add_error = None;
                                             this.add_busy = false;
                                             this.add_manual = false;
+                                            this.add_pdf_mode = false;
                                             this.modal = Some(Modal::AddPaper);
                                             cx.notify();
                                         });
@@ -2390,6 +2399,9 @@ impl ScholaraApp {
                                                 state.set_value("", window, cx)
                                             });
                                             this.add_identifier.update(cx, |state, cx| {
+                                                state.set_value("", window, cx)
+                                            });
+                                            this.add_pdf_path.update(cx, |state, cx| {
                                                 state.set_value("", window, cx)
                                             });
                                             let focus = this
@@ -2497,7 +2509,9 @@ impl ScholaraApp {
                 div()
                     .text_size(px(16.))
                     .font_weight(FontWeight::BOLD)
-                    .child(if self.add_manual {
+                    .child(if self.add_pdf_mode {
+                        "Add a PDF"
+                    } else if self.add_manual {
                         "Add a paper manually"
                     } else {
                         "Add by identifier"
@@ -2507,8 +2521,12 @@ impl ScholaraApp {
                 div()
                     .text_size(px(11.))
                     .text_color(palette::text_muted())
-                    .child(if self.add_busy {
+                    .child(if self.add_busy && self.add_pdf_mode {
+                        "Reading the first pages and identifying the paper…"
+                    } else if self.add_busy {
                         "Resolving metadata and looking for an open-access PDF…"
+                    } else if self.add_pdf_mode {
+                        "Type the path of a PDF — Scholara reads its first pages, identifies the paper (DOI, arXiv ID or ISBN), fetches the details and attaches the file. If it cannot identify it, the PDF is still saved as a stub."
                     } else if self.add_manual {
                         "The daemon owns library.sqlite — this paper is written over IPC."
                     } else {
@@ -2516,7 +2534,9 @@ impl ScholaraApp {
                     }),
             );
 
-        if self.add_manual {
+        if self.add_pdf_mode {
+            panel = panel.child(Input::new(&self.add_pdf_path).h(px(34.)));
+        } else if self.add_manual {
             panel = panel
                 .child(Input::new(&self.add_title).h(px(34.)))
                 .child(Input::new(&self.add_doi).h(px(34.)))
@@ -2566,13 +2586,17 @@ impl ScholaraApp {
             );
         }
 
-        let toggle_label = if self.add_manual {
+        let toggle_label = if self.add_manual || self.add_pdf_mode {
             "Add by identifier instead"
         } else {
             "Add manually instead"
         };
-        let primary_label = if self.add_busy {
+        let primary_label = if self.add_busy && self.add_pdf_mode {
+            "Identifying…"
+        } else if self.add_busy {
             "Fetching…"
+        } else if self.add_pdf_mode {
+            "Identify & add"
         } else if self.add_manual {
             "Add to library"
         } else {
@@ -2590,12 +2614,32 @@ impl ScholaraApp {
                     entity.clone(),
                     |this, cx| {
                         if !this.add_busy {
-                            this.add_manual = !this.add_manual;
+                            if this.add_pdf_mode {
+                                this.add_pdf_mode = false;
+                                this.add_manual = false;
+                            } else {
+                                this.add_manual = !this.add_manual;
+                            }
                             this.add_error = None;
                             cx.notify();
                         }
                     },
                 ))
+                .when(!self.add_pdf_mode, |row| {
+                    row.child(self.action_button(
+                        "btn-add-pdf-mode",
+                        "Add a PDF",
+                        entity.clone(),
+                        |this, cx| {
+                            if !this.add_busy {
+                                this.add_pdf_mode = true;
+                                this.add_manual = false;
+                                this.add_error = None;
+                                cx.notify();
+                            }
+                        },
+                    ))
+                })
                 .child(div().flex_1())
                 .child(
                     self.action_button("btn-cancel", "Cancel", entity.clone(), |this, cx| {
@@ -2613,7 +2657,9 @@ impl ScholaraApp {
                     primary_label,
                     entity.clone(),
                     |this, cx| {
-                        if this.add_manual {
+                        if this.add_pdf_mode {
+                            this.submit_add_pdf(cx);
+                        } else if this.add_manual {
                             this.submit_add(cx);
                         } else {
                             this.submit_add_by_identifier(cx);
@@ -5106,6 +5152,7 @@ impl ScholaraApp {
                 self.add_error = None;
                 self.add_busy = false;
                 self.add_manual = action == PaletteAction::AddPaperManual;
+                self.add_pdf_mode = false;
                 self.modal = Some(Modal::AddPaper);
                 // Every paper starts from an empty form, like "+ Add" does.
                 self.add_title
@@ -5115,6 +5162,8 @@ impl ScholaraApp {
                 self.add_year
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 self.add_identifier
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.add_pdf_path
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 let focus = self
                     .add_identifier
@@ -5233,6 +5282,56 @@ impl ScholaraApp {
                         this.status_message = add_outcome_message(&outcome);
                         // Show the new/existing item even if a filter was
                         // active: reset to the full library first.
+                        this.scope = Scope::All;
+                        this.filter = ItemFilter::default();
+                        this.workspace = Workspace::Library;
+                        let item_id = outcome.item_id.clone();
+                        this.reload(cx);
+                        this.select(item_id, cx);
+                    }
+                    Err(e) => {
+                        this.add_error = Some(e);
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self.add_task = Some(task);
+    }
+
+    /// Dropped-PDF submit: the daemon reads the first pages,
+    /// identifies and resolves the paper, dedupes, and attaches the
+    /// file — or saves a stub with it attached when identification
+    /// fails. The outcome message (identified title, duplicate, or
+    /// stub) lands in the status line either way.
+    fn submit_add_pdf(&mut self, cx: &mut Context<Self>) {
+        if self.add_busy {
+            return;
+        }
+        let path = self
+            .add_pdf_path
+            .read_with(cx, |state, _| state.value().to_string());
+        let path = path.trim().to_string();
+        if path.is_empty() {
+            self.add_error = Some("Type the path of the PDF to add.".to_string());
+            cx.notify();
+            return;
+        }
+        self.add_error = None;
+        self.add_busy = true;
+        cx.notify();
+        let socket = socket_path();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { add_pdf(&socket, &path).await })
+                .await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
+                this.add_busy = false;
+                match result {
+                    Ok(outcome) => {
+                        this.modal = None;
+                        this.status_message = outcome.message.clone();
                         this.scope = Scope::All;
                         this.filter = ItemFilter::default();
                         this.workspace = Workspace::Library;
@@ -7647,6 +7746,17 @@ async fn add_by_identifier(
         socket,
         "library.add_by_identifier",
         serde_json::json!({ "identifier": identifier, "download_pdf": true }),
+    )
+    .await?;
+    serde_json::from_value(value["outcome"].clone()).map_err(|e| e.to_string())
+}
+
+/// Dropped-PDF add through the daemon.
+async fn add_pdf(socket: &Path, path: &str) -> Result<AddPdfOutcome, String> {
+    let value = daemon_request(
+        socket,
+        "library.add_pdf",
+        serde_json::json!({ "path": path }),
     )
     .await?;
     serde_json::from_value(value["outcome"].clone()).map_err(|e| e.to_string())

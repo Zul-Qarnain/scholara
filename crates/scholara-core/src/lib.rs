@@ -12,12 +12,13 @@
 use scholara_db::{DbError, LibraryDb};
 // The importer trait has to be in scope: `import` is a trait method.
 use scholara_ingest::ZoteroImporter;
+use scholara_ingest::identify::{PdfIdentification, PdfLine};
 use scholara_ingest::resolvers::{self, Identifier, MetadataEnricher, ResolverBases};
 use scholara_models::{
-    AddIdentifierOutcome, Annotation, Attachment, Collection, Creator, DomainEvent, Feed,
-    FeedRefreshReport, FullTextHit, IndexReport, Item, ItemFilter, ItemMetadataPatch, ItemSort,
-    ItemSummary, ItemType, Note, OpLogEntry, Page, PdfStatus, RetractionCheck, RetractionReport,
-    SavedSearch, SavedSearchSummary, TagCount, TagOutcome,
+    AddIdentifierOutcome, AddPdfOutcome, AddPdfStatus, Annotation, Attachment, Collection, Creator,
+    DomainEvent, Feed, FeedRefreshReport, FullTextHit, IndexReport, Item, ItemFilter,
+    ItemMetadataPatch, ItemSort, ItemSummary, ItemType, Note, OpLogEntry, Page, PdfStatus,
+    RetractionCheck, RetractionReport, SavedSearch, SavedSearchSummary, TagCount, TagOutcome,
 };
 use scholara_sync::{SyncError, Transport};
 use std::path::{Path, PathBuf};
@@ -303,6 +304,120 @@ fn pdf_filename(item: &Item, id: &Identifier) -> String {
         })
         .collect();
     format!("{safe}.pdf")
+}
+
+/// Extract the lines of a PDF's first pages for identification:
+/// page 1 carries the title and usually the identifier, page 2 the
+/// rest of a book's front matter, page 3 is slack for a cover sheet.
+/// `None` when PDFium is unavailable or the file does not parse —
+/// identification then fails soft and the caller saves a stub, so a
+/// scanned or corrupt PDF is still never lost.
+fn extract_first_pages_lines(path: &Path) -> Option<Vec<PdfLine>> {
+    use scholara_pdf::PdfBackend;
+    let backend = scholara_pdf::pdfium_backend::PdfiumBackend::open(path).ok()?;
+    let pages = backend.page_count().min(3) as u32;
+    let mut lines = Vec::new();
+    for page in 0..pages {
+        let Ok(page_text) = backend.extract_text(page) else {
+            continue;
+        };
+        lines.extend(group_glyph_lines(&page_text));
+        // A page whose glyphs carry no geometry still has text.
+        if lines.is_empty() && !page_text.text.trim().is_empty() {
+            lines.extend(page_text.text.lines().map(|text| PdfLine {
+                text: text.to_owned(),
+                height: 0.0,
+            }));
+        }
+    }
+    (!lines.is_empty()).then_some(lines)
+}
+
+/// Group a page's glyphs into visual lines for identification.
+///
+/// `PageText::lines` groups by baseline centre, which fragments a
+/// line wherever a descender (`g`, `y`) or a capital shifts the
+/// centre — fine for bounding-box unions, useless for reading a
+/// title. Here a glyph joins the current line when their vertical
+/// spans overlap substantially, so a whole typeset line stays one
+/// line and its height is the largest glyph height on it (the
+/// font-size proxy: the title is set in the biggest type).
+fn group_glyph_lines(page_text: &scholara_pdf::PageText) -> Vec<PdfLine> {
+    let mut lines: Vec<PdfLine> = Vec::new();
+    let mut text = String::new();
+    let (mut top, mut bottom, mut height) = (0.0f32, 0.0f32, 0.0f32);
+    fn flush(text: &mut String, height: f32, lines: &mut Vec<PdfLine>) {
+        if text.trim().is_empty() {
+            text.clear();
+        } else {
+            lines.push(PdfLine {
+                text: std::mem::take(text),
+                height,
+            });
+        }
+    }
+    for glyph in &page_text.chars {
+        if glyph.ch == '\n' || glyph.ch == '\r' {
+            flush(&mut text, height, &mut lines);
+            height = 0.0;
+            continue;
+        }
+        let bbox = glyph.bbox;
+        if text.is_empty() {
+            top = bbox.top;
+            bottom = bbox.bottom;
+            height = bbox.height();
+            text.push(glyph.ch);
+            continue;
+        }
+        let overlap = bottom.min(bbox.bottom) - top.max(bbox.top);
+        let joins = if bbox.height() <= 0.0 {
+            // Spaces carry no height: they belong to the line whose
+            // span contains their centre.
+            let centre = (bbox.top + bbox.bottom) / 2.0;
+            centre >= top - 2.0 && centre <= bottom + 2.0
+        } else {
+            overlap > 0.4 * bbox.height().min(height.max(1.0))
+        };
+        if joins {
+            top = top.min(bbox.top);
+            bottom = bottom.max(bbox.bottom);
+            height = height.max(bbox.height());
+            text.push(glyph.ch);
+        } else {
+            flush(&mut text, height, &mut lines);
+            top = bbox.top;
+            bottom = bbox.bottom;
+            height = bbox.height();
+            text.push(glyph.ch);
+        }
+    }
+    flush(&mut text, height, &mut lines);
+    lines
+}
+
+/// Stub title from a filename: the stem verbatim, so the user
+/// recognises the file they dropped.
+fn filename_title(path: &Path) -> String {
+    path.file_stem()
+        .map(|stem| stem.to_string_lossy().trim().to_owned())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or_else(|| "Untitled PDF".to_owned())
+}
+
+/// Stamp every identifier the PDF itself carried onto an item that
+/// is missing it (the resolved record may omit the arXiv id of the
+/// published version, and vice versa).
+fn stamp_pdf_identifiers(item: &mut Item, found: &PdfIdentification) {
+    if item.doi.is_none() {
+        item.doi = found.doi.clone();
+    }
+    if item.arxiv_id.is_none() {
+        item.arxiv_id = found.arxiv_id.clone();
+    }
+    if item.isbn.is_none() {
+        item.isbn = found.isbn.clone();
+    }
 }
 
 /// The single writer. Share with `Arc<AppEngine>`; never construct two
@@ -1461,6 +1576,199 @@ impl AppEngine {
         })
     }
 
+    /// Dropped-PDF add: read the first pages, identify the paper
+    /// (DOI / arXiv id / ISBN / title candidate), resolve its
+    /// metadata through the same resolvers as the magic wand,
+    /// refuse to duplicate an existing record, then attach the PDF
+    /// itself (which also queues full-text indexing).
+    ///
+    /// Failure contract — the PDF is never lost: no identifier, an
+    /// unresolvable identifier, an offline network, a scanned PDF
+    /// with no text layer or a missing PDFium library all still save
+    /// a stub (titled from the first page when a title could be
+    /// read, otherwise from the filename) with the PDF attached,
+    /// and the outcome message says so. The only hard errors are a
+    /// missing/unreadable source file and database failures.
+    ///
+    /// Duplicate contract: when the identified paper is already in
+    /// the library (matched on DOI, ISBN, arXiv id or exact title),
+    /// no new record is created — the dropped PDF is attached to the
+    /// existing record, unless that exact file is already attached
+    /// to it, in which case nothing changes. The outcome reports
+    /// `Duplicate` either way.
+    pub async fn add_pdf(&self, src_path: &Path) -> Result<AddPdfOutcome, CoreError> {
+        // Validate the source before any network or database work,
+        // so a typo'd path adds nothing.
+        let meta = std::fs::metadata(src_path).map_err(|e| {
+            CoreError::Io(std::io::Error::new(
+                e.kind(),
+                format!("cannot read PDF source {}: {e}", src_path.display()),
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(CoreError::Io(std::io::Error::other(format!(
+                "PDF source is not a file: {}",
+                src_path.display()
+            ))));
+        }
+        // PDFium extraction is blocking work: keep it off the async
+        // worker, like the blob ingest in `attach_pdf` callers do.
+        let path = src_path.to_path_buf();
+        let lines = tokio::task::spawn_blocking(move || extract_first_pages_lines(&path))
+            .await
+            .ok()
+            .flatten();
+        let identification = lines
+            .as_deref()
+            .map(scholara_ingest::identify::identify_pdf_lines)
+            .unwrap_or_default();
+        self.add_pdf_identified(src_path, identification).await
+    }
+
+    /// Test seam: add a PDF whose first-pages text is given, so the
+    /// mock-server tests need no PDFium and no real PDF bytes.
+    #[cfg(test)]
+    async fn add_pdf_with_text(
+        &self,
+        src_path: &Path,
+        first_pages_text: &str,
+    ) -> Result<AddPdfOutcome, CoreError> {
+        let identification = scholara_ingest::identify::identify_pdf_text(first_pages_text);
+        self.add_pdf_identified(src_path, identification).await
+    }
+
+    /// The shared tail of [`AppEngine::add_pdf`]: resolve, dedupe,
+    /// insert-or-reuse, attach.
+    async fn add_pdf_identified(
+        &self,
+        src_path: &Path,
+        identification: PdfIdentification,
+    ) -> Result<AddPdfOutcome, CoreError> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let primary = identification.primary_identifier();
+        let identifier_label = primary.as_ref().map(Identifier::label);
+
+        // Resolve outside the db lock; failure is soft (stub below).
+        let mut resolved: Option<Item> = None;
+        let mut resolve_failed = false;
+        if let Some(id) = &primary {
+            match self.enricher.resolve_strict(id, now_ms).await {
+                Ok(mut item) => {
+                    stamp_pdf_identifiers(&mut item, &identification);
+                    resolved = Some(item);
+                }
+                Err(_) => resolve_failed = true,
+            }
+        }
+
+        // The record to insert if it is not already here. A stub
+        // keeps the identifiers the PDF carried, so a later edit or
+        // re-add can still match on them.
+        let identified = resolved.is_some();
+        let title_from_page = identification.title_candidate.is_some();
+        let probe = match resolved {
+            Some(item) => item,
+            None => {
+                let kind = if identification.isbn.is_some() {
+                    ItemType::Book
+                } else {
+                    ItemType::Preprint
+                };
+                let title = identification
+                    .title_candidate
+                    .clone()
+                    .unwrap_or_else(|| filename_title(src_path));
+                let mut stub = Item::new(kind, title, now_ms)
+                    .map_err(|e| CoreError::Identifier(e.to_string()))?;
+                stamp_pdf_identifiers(&mut stub, &identification);
+                stub
+            }
+        };
+
+        let existing = {
+            let guard = self.db.lock().expect("db mutex poisoned");
+            guard.find_existing_duplicate(&probe)?
+        };
+        let (item_id, title, status, matched_on) = match existing {
+            Some((existing_id, existing_title, matched)) => (
+                existing_id,
+                existing_title,
+                AddPdfStatus::Duplicate,
+                Some(matched.to_owned()),
+            ),
+            None => {
+                let item_id = probe.id.clone();
+                let title = probe.title.clone();
+                self.upsert_item(&probe)?;
+                let status = if identified {
+                    AddPdfStatus::Identified
+                } else {
+                    AddPdfStatus::Stub
+                };
+                (item_id, title, status, None)
+            }
+        };
+
+        // Attach the dropped file itself. Re-adding the exact same
+        // file to the record it already hangs off is a no-op, not a
+        // second attachment row.
+        let already = if status == AddPdfStatus::Duplicate {
+            let hash = {
+                let mut file = std::fs::File::open(src_path)?;
+                let mut hasher = blake3::Hasher::new();
+                hasher.update_reader(&mut file)?;
+                hasher.finalize().to_hex().to_string()
+            };
+            self.list_attachments(&item_id)?
+                .into_iter()
+                .find(|a| a.blob_hash.as_deref() == Some(hash.as_str()))
+        } else {
+            None
+        };
+        let (attachment, already_attached) = match already {
+            Some(attachment) => (attachment, true),
+            None => (self.attach_pdf(&item_id, src_path)?, false),
+        };
+
+        let message = match status {
+            AddPdfStatus::Identified => format!(
+                "Identified {} \u{2014} added \u{201c}{title}\u{201d} with the PDF attached",
+                identifier_label.as_deref().unwrap_or("the PDF")
+            ),
+            AddPdfStatus::Duplicate if already_attached => format!(
+                "Already in library (matched on {}) \u{2014} this PDF is already attached to \u{201c}{title}\u{201d}",
+                matched_on.as_deref().unwrap_or("title")
+            ),
+            AddPdfStatus::Duplicate => format!(
+                "Already in library (matched on {}) \u{2014} attached the PDF to \u{201c}{title}\u{201d}",
+                matched_on.as_deref().unwrap_or("title")
+            ),
+            AddPdfStatus::Stub if resolve_failed => format!(
+                "Couldn\u{2019}t fetch metadata for {} (offline, or not found) \u{2014} saved \u{201c}{title}\u{201d} as a stub with the PDF attached; edit it to fill in the details",
+                identifier_label.as_deref().unwrap_or("the PDF")
+            ),
+            AddPdfStatus::Stub if title_from_page => format!(
+                "Couldn\u{2019}t identify this PDF \u{2014} saved \u{201c}{title}\u{201d} (read from its first page) as a stub with the PDF attached"
+            ),
+            AddPdfStatus::Stub => format!(
+                "Couldn\u{2019}t identify this PDF \u{2014} saved it as \u{201c}{title}\u{201d} from the filename, with the PDF attached"
+            ),
+        };
+
+        Ok(AddPdfOutcome {
+            item_id,
+            title,
+            status,
+            matched_on,
+            identifier_label,
+            attachment,
+            message,
+        })
+    }
+
     async fn fetch_oa_pdf(&self, id: &Identifier, item: &Item, item_id: &str) -> PdfStatus {
         let Some(candidate) = self.enricher.find_oa_pdf(id, item).await else {
             return PdfStatus::NoOpenAccess;
@@ -2110,6 +2418,203 @@ mod tests {
         assert!(eng.add_by_identifier("hello world", true).await.is_err());
         let page = eng.list_items(None, 10, &ItemFilter::default()).unwrap();
         assert_eq!(page.items.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Glyph grouping for identification: descenders and capitals
+    /// must not fragment a typeset line, and the line height is the
+    /// largest glyph height on it.
+    #[test]
+    fn glyph_lines_do_not_fragment_on_descenders() {
+        use scholara_pdf::{BBox, PageText, TextChar};
+        let glyph = |ch: char, top: f32, bottom: f32| TextChar {
+            ch,
+            bbox: BBox {
+                left: 0.0,
+                top,
+                right: 5.0,
+                bottom,
+            },
+        };
+        // "Widgets" in 22pt: the `g` descends below the baseline,
+        // then a smaller author line underneath.
+        let mut chars: Vec<TextChar> = "Wid".chars().map(|c| glyph(c, 10.0, 26.0)).collect();
+        chars.extend("ge".chars().map(|c| glyph(c, 14.0, 31.0)));
+        chars.extend("ts".chars().map(|c| glyph(c, 11.0, 26.0)));
+        chars.push(glyph('\n', 26.0, 26.0));
+        chars.extend("Jane Doe".chars().map(|c| glyph(c, 40.0, 49.0)));
+        let lines = group_glyph_lines(&PageText::new(String::new(), chars));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0].text, "Widgets");
+        assert_eq!(lines[0].height, 17.0);
+        assert_eq!(lines[1].text, "Jane Doe");
+    }
+
+    /// Mock CrossRef for the dropped-PDF tests: one known DOI,
+    /// everything else 404s. Returns resolver bases pointing at it.
+    async fn mock_pdf_resolvers() -> ResolverBases {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    let (status, body) = if path.starts_with("/works/10.1000/oa") {
+                        (
+                            "200 OK",
+                            r#"{"message":{"title":["OA Paper"],"author":[{"given":"Jane","family":"Doe"}],"type":"journal-article","DOI":"10.1000/oa","container-title":["Journal of Examples"],"published":{"date-parts":[[2024]]}}}"#.to_owned(),
+                        )
+                    } else {
+                        ("404 Not Found", r#"{"error":"nope"}"#.to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        ResolverBases {
+            crossref: base.clone(),
+            arxiv: base.clone(),
+            openalex: base.clone(),
+            open_library: base.clone(),
+            google_books: base.clone(),
+            pubmed: base.clone(),
+            unpaywall: base.clone(),
+            arxiv_pdf: base,
+        }
+    }
+
+    const PDF_FIRST_PAGE: &str = "Journal of Examples 12 (2024) 123-145\nOA Paper\nJane Doe\nAbstract\nWidgets, measured.\nhttps://doi.org/10.1000/oa";
+
+    /// Dropped PDF with a DOI: metadata resolves, the file attaches,
+    /// and dropping it again attaches to the same record instead of
+    /// duplicating it (the exact same file is a no-op).
+    #[tokio::test]
+    async fn add_pdf_with_doi_resolves_attaches_and_dedupes() {
+        let dir = tmp_dir();
+        let eng =
+            AppEngine::open_with_resolvers(dir.join("library.sqlite"), mock_pdf_resolvers().await)
+                .unwrap();
+        let src = dir.join("oa-paper.pdf");
+        std::fs::write(&src, b"%PDF-1.7 fake dropped paper").unwrap();
+
+        let outcome = eng.add_pdf_with_text(&src, PDF_FIRST_PAGE).await.unwrap();
+        assert_eq!(outcome.status, AddPdfStatus::Identified);
+        assert_eq!(outcome.title, "OA Paper");
+        assert_eq!(outcome.identifier_label.as_deref(), Some("DOI 10.1000/oa"));
+        assert_eq!(outcome.attachment.filename, "oa-paper.pdf");
+        assert!(outcome.message.contains("Identified DOI 10.1000/oa"));
+        let item = eng.get_item(&outcome.item_id).unwrap().unwrap();
+        assert_eq!(item.doi.as_deref(), Some("10.1000/oa"));
+        assert_eq!(item.container_title.as_deref(), Some("Journal of Examples"));
+        assert_eq!(eng.list_attachments(&outcome.item_id).unwrap().len(), 1);
+
+        // Same file again: duplicate, still one item, one attachment.
+        let again = eng.add_pdf_with_text(&src, PDF_FIRST_PAGE).await.unwrap();
+        assert_eq!(again.status, AddPdfStatus::Duplicate);
+        assert_eq!(again.matched_on.as_deref(), Some("doi"));
+        assert_eq!(again.item_id, outcome.item_id);
+        assert_eq!(again.attachment.id, outcome.attachment.id);
+        assert!(again.message.contains("already attached"));
+        assert_eq!(
+            eng.list_items(None, 10, &ItemFilter::default())
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+        assert_eq!(eng.list_attachments(&outcome.item_id).unwrap().len(), 1);
+
+        // A different copy of the same paper attaches to the record.
+        let copy = dir.join("oa-paper-copy.pdf");
+        std::fs::write(&copy, b"%PDF-1.7 fake dropped paper, second copy").unwrap();
+        let dup = eng.add_pdf_with_text(&copy, PDF_FIRST_PAGE).await.unwrap();
+        assert_eq!(dup.status, AddPdfStatus::Duplicate);
+        assert_eq!(dup.item_id, outcome.item_id);
+        assert_eq!(eng.list_attachments(&outcome.item_id).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No identifier in the PDF: a stub is saved (first-page title
+    /// when readable, filename otherwise) and the PDF is attached —
+    /// never lost. A missing source file adds nothing.
+    #[tokio::test]
+    async fn add_pdf_without_identifier_keeps_a_stub() {
+        let dir = tmp_dir();
+        let eng = AppEngine::open(dir.join("library.sqlite")).unwrap();
+
+        let src = dir.join("workshop-notes.pdf");
+        std::fs::write(&src, b"%PDF-1.7 fake notes").unwrap();
+        let text = "Workshop Notes on Widget Sorting\nJane Doe\nAbstract\nWe talked.";
+        let outcome = eng.add_pdf_with_text(&src, text).await.unwrap();
+        assert_eq!(outcome.status, AddPdfStatus::Stub);
+        assert_eq!(outcome.title, "Workshop Notes on Widget Sorting");
+        assert_eq!(outcome.identifier_label, None);
+        assert!(outcome.message.contains("as a stub"));
+        assert_eq!(eng.list_attachments(&outcome.item_id).unwrap().len(), 1);
+        let blob = scholara_db::LibraryDb::blob_path(
+            eng.storage_root(),
+            outcome.attachment.blob_hash.as_deref().unwrap(),
+        );
+        assert!(blob.exists(), "stub PDF blob missing");
+
+        // No readable title either (scanned page): filename title.
+        let scan = dir.join("scan-0042.pdf");
+        std::fs::write(&scan, b"%PDF-1.7 fake scan").unwrap();
+        let outcome = eng.add_pdf_with_text(&scan, "").await.unwrap();
+        assert_eq!(outcome.status, AddPdfStatus::Stub);
+        assert_eq!(outcome.title, "scan-0042");
+        assert!(outcome.message.contains("from the filename"));
+        assert_eq!(eng.list_attachments(&outcome.item_id).unwrap().len(), 1);
+
+        // A missing file is a hard error and adds nothing.
+        assert!(
+            eng.add_pdf(&dir.join("nope.pdf")).await.is_err(),
+            "missing PDF must error"
+        );
+        assert_eq!(
+            eng.list_items(None, 10, &ItemFilter::default())
+                .unwrap()
+                .items
+                .len(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An identifier that will not resolve (offline / 404) still
+    /// saves a stub carrying the identifier, with the PDF attached.
+    #[tokio::test]
+    async fn add_pdf_unresolvable_doi_keeps_a_stub() {
+        let dir = tmp_dir();
+        let eng =
+            AppEngine::open_with_resolvers(dir.join("library.sqlite"), mock_pdf_resolvers().await)
+                .unwrap();
+        let src = dir.join("missing-paper.pdf");
+        std::fs::write(&src, b"%PDF-1.7 fake missing paper").unwrap();
+        let text = "A Paper Nobody Indexed Yet\nJane Doe\ndoi: 10.9999/missing";
+        let outcome = eng.add_pdf_with_text(&src, text).await.unwrap();
+        assert_eq!(outcome.status, AddPdfStatus::Stub);
+        assert_eq!(outcome.title, "A Paper Nobody Indexed Yet");
+        assert_eq!(
+            outcome.identifier_label.as_deref(),
+            Some("DOI 10.9999/missing")
+        );
+        assert!(outcome.message.contains("as a stub"));
+        let item = eng.get_item(&outcome.item_id).unwrap().unwrap();
+        assert_eq!(item.doi.as_deref(), Some("10.9999/missing"));
+        assert_eq!(eng.list_attachments(&outcome.item_id).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

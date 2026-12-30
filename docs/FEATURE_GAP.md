@@ -72,8 +72,20 @@ the [changelog](../CHANGELOG.md).
   validates the `%PDF-` magic bytes and a 50 MiB cap, and attaches
   through the normal blob store. Paywalls are never bypassed; the
   outcome (downloaded / no OA copy / failed) is reported in the UI
-  status line and CLI JSON. Identifying metadata from a dropped PDF
-  is still missing.
+  status line and CLI JSON.
+- **Dropped-PDF identification.** `scholara add --pdf <file.pdf>`
+  and the desktop `+ Add` dialog's PDF mode read the first pages in
+  the daemon, extract a DOI (doi.org links and line-broken DOIs
+  included), arXiv ID or ISBN, resolve through the same free APIs,
+  dedupe by DOI/ISBN/arXiv/title (a duplicate attaches to the
+  existing record; the exact same file again is a no-op), and
+  attach + index the file. Identification or resolution failure
+  saves a stub — first-page title when readable, filename
+  otherwise — with the PDF attached and a clear message, so the
+  file is never lost. Limits: first three pages only, no OCR for
+  scanned PDFs, title is a largest-line/first-lines heuristic, and
+  there is no drag-and-drop onto the window yet (path entry, like
+  attach).
 
 - **Trash, restore, permanent delete.** Deleting an item now only
   tombstones it — tags, creators, and collection memberships are kept —
@@ -172,7 +184,7 @@ next-step guidance; the contributor list below orders the work.
 | Metadata lookup by DOI | done | Browser capture enrichment, plus desktop `+ Add` and `scholara add --identifier`/`--doi` resolving via CrossRef with OpenAlex fallback; duplicates refused; offline/404 adds nothing | — | — |
 | Metadata lookup by arXiv ID | done | Browser capture enrichment, plus desktop/CLI add-by-identifier resolving through the arXiv API, with the arXiv PDF attached | — | — |
 | Metadata lookup by ISBN / PMID | done | ISBN-10/13 checksum-validated and normalised to ISBN-13, resolved via Open Library with Google Books fallback; PMID via PubMed E-utilities. Desktop + CLI | — | — |
-| Retrieve metadata for a dropped PDF / find an available PDF | partial | Identifier add auto-downloads a legal OA PDF (arXiv/Unpaywall/OpenAlex, magic-byte + size validation). Attaching a dropped PDF still stores bytes only; no identification from PDF text | M | M |
+| Retrieve metadata for a dropped PDF / find an available PDF | done | Identifier add auto-downloads a legal OA PDF (arXiv/Unpaywall/OpenAlex, magic-byte + size validation); `scholara add --pdf` / desktop Add-a-PDF identifies a dropped PDF from its first pages (DOI/arXiv/ISBN/title), resolves, dedupes onto the existing record, attaches + indexes, and keeps a stub with the file when identification fails. No OCR, no drag-and-drop yet | — | — |
 | Browser connector capture (rich metadata + PDF, choose collection/tags) | partial | MV3 popup sends the page title/URL plus `citation_doi`/`citation_arxiv_id` identifiers, and the connector enriches missing fields from CrossRef/arXiv; still no PDF capture and no collection/tag picker | H | M |
 | Site translators (hundreds of sites) | missing (runtime stub) | Only a lazy JavaScript runtime shell in `scholara-ingest`; the clean-room rule also bars shipping Zotero's translator corpus, so this needs our own extractors (embedded metadata such as citation meta tags, JSON-LD, COinS) | H | L |
 | Export BibLaTeX | done | `scholara-bib` exporter with stable cite keys; used by MCP, the connector export endpoint, and the inspector's Copy BibLaTeX | — | — |

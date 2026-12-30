@@ -39,7 +39,7 @@
 - **Citing:** APA 7, MLA 9, Chicago author-date, IEEE and Vancouver citations and bibliographies (inspector style picker with copy buttons, `scholara cite` / `scholara bibliography`, MCP `format_citation`; plain text and HTML), plus BibLaTeX, BibTeX, RIS, CSL-JSON and CSV export with stable keys, carrying journal/volume/issue/pages/publisher/ISBN/ISSN/edition
 - **Migration:** Zotero import (items, creators, tags, PDFs); BibTeX and RIS import from the CLI
 - **Feeds:** RSS/Atom subscriptions refreshed manually into a collection as unread papers
-- **Capture:** add by identifier — paste a DOI, arXiv ID, ISBN or PMID in the desktop `+ Add` dialog or `scholara add --identifier <id>` and the metadata (plus the legal open-access PDF, when one exists) is fetched automatically; browser extension save enriched from CrossRef/arXiv, with an offline fallback that still saves the page
+- **Capture:** add by identifier — paste a DOI, arXiv ID, ISBN or PMID in the desktop `+ Add` dialog or `scholara add --identifier <id>` and the metadata (plus the legal open-access PDF, when one exists) is fetched automatically; add by PDF — `scholara add --pdf <file.pdf>` (or "Add a PDF" in `+ Add`) identifies a dropped PDF from its first pages, resolves and attaches it, and keeps a stub with the file attached when identification fails; browser extension save enriched from CrossRef/arXiv, with an offline fallback that still saves the page
 - **Group sync:** shared file, folder, Git repository or WebDAV
 - **Automation:** CLI, single-writer daemon, MCP server (10 tools) and a browser extension
 
@@ -226,7 +226,7 @@ Codespaces → Create codespace*), but it is not needed for the build.
 | Star a paper | ★ in the inspector |
 | Edit a note | The NOTES box in the inspector → **Save note** |
 | Open a PDF | Click an attachment → it opens in the centre workspace |
-| Add a PDF | **+ Attach PDF** in the inspector |
+| Add a PDF | **+ Add** → **Add a PDF** (identified from its first pages), or **+ Attach PDF** in the inspector to attach to the selected paper |
 | New collection | **+** next to `COLLECTIONS` in the sidebar |
 | Rename / delete a collection | **✎** / **✕** on the collection row |
 | Review duplicates | **Duplicates** in the sidebar → remove the copies you do not want |
@@ -257,6 +257,8 @@ or `$SCHOLARA_DB`.
 | Command | What it does |
 |---|---|
 | `scholara add "TITLE" [--kind preprint\|journal_article\|book] [--year Y]` | Adds a paper |
+| `scholara add --identifier <DOI\|arXiv ID\|ISBN\|PMID>` | Resolves metadata and attaches the legal open-access PDF |
+| `scholara add --pdf <file.pdf>` | Identifies a PDF from its first pages, resolves, dedupes and attaches it (stub + file kept when identification fails) |
 | `scholara list [--query Q] [--limit N]` | Lists papers as JSON (keyset pages) |
 | `scholara delete <id>` | Moves a paper to the trash (tombstone + op-log; restorable) |
 | `scholara export [--format biblatex\|bibtex\|ris\|csl-json\|csv] [--output FILE]` | Exports the library in an interchange format |
