@@ -374,7 +374,6 @@ pub struct ScholaraApp {
 /// Creating and renaming a collection are the same operation on the wire
 /// (`library.collections.upsert`), but they read very differently to the
 /// user, so the dialog says which one it is doing.
-#[derive(Debug, Clone, PartialEq, Eq)]
 /// What the tag dialog is doing.
 #[derive(Debug, Clone)]
 enum TagMode {
@@ -382,6 +381,7 @@ enum TagMode {
     Delete { name: String, count: i64 },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum CollectionMode {
     /// A new collection.
     Create,
