@@ -23,7 +23,7 @@
 <p align="center">
   <a href="https://github.com/Zul-Qarnain/scholara/actions/workflows/ci.yml"><img src="https://github.com/Zul-Qarnain/scholara/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/version-0.1.0--alpha.4-orange.svg" alt="0.1.0-alpha.4" />
+  <img src="https://img.shields.io/badge/version-0.1.0--alpha.5-orange.svg" alt="0.1.0-alpha.5" />
 </p>
 
 ![Scholara desktop app](docs/screenshots/scholara-desktop.png)
@@ -129,12 +129,12 @@ Full rules in [`AGENTS.md`](AGENTS.md), specs in [`docs/specs/`](docs/specs/).
 
 ### Linux — AppImage (recommended)
 
-Grab [`Scholara-0.1.0-alpha.4-x86_64.AppImage`](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.4)
+Grab [`Scholara-0.1.0-alpha.5-x86_64.AppImage`](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.5)
 from the [releases page](https://github.com/Zul-Qarnain/scholara/releases):
 
 ```bash
-chmod +x Scholara-0.1.0-alpha.4-x86_64.AppImage
-./Scholara-0.1.0-alpha.4-x86_64.AppImage
+chmod +x Scholara-0.1.0-alpha.5-x86_64.AppImage
+./Scholara-0.1.0-alpha.5-x86_64.AppImage
 ```
 
 It runs on any modern x86-64 Linux — Arch, Ubuntu, Fedora, Debian, openSUSE —
@@ -156,13 +156,13 @@ screenshots and packages the AppImage as an artifact.
 To install it into your menu:
 
 ```bash
-sudo mv Scholara-0.1.0-alpha.4-x86_64.AppImage /opt/scholara.AppImage
+sudo mv Scholara-0.1.0-alpha.5-x86_64.AppImage /opt/scholara.AppImage
 sudo ln -s /opt/scholara.AppImage /usr/local/bin/scholara
 
 # The desktop entry lives inside the image; copy it out to register it.
 mkdir -p ~/.local/share/applications ~/.local/share/icons/hicolor/512x512/apps
 cp /opt/scholara.AppDir/scholara.desktop ~/.local/share/applications/ 2>/dev/null || \
-  (cd /tmp && ./Scholara-0.1.0-alpha.4-x86_64.AppImage --appimage-extract >/dev/null && \
+  (cd /tmp && ./Scholara-0.1.0-alpha.5-x86_64.AppImage --appimage-extract >/dev/null && \
    cp /tmp/squashfs-root/scholara.desktop ~/.local/share/applications/ && \
    cp /tmp/squashfs-root/scholara.png ~/.local/share/icons/hicolor/512x512/apps/scholara.png)
 ```

@@ -6,6 +6,8 @@ All notable changes to Scholara are documented here, following
 
 ## [Unreleased]
 
+## [0.1.0-alpha.5] — 2026-12-30
+
 ### Added
 - Saved searches (smart collections): named field/operator/value
   conditions with match-all or match-any, live results and counts in
