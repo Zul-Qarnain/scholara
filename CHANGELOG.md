@@ -19,6 +19,12 @@ All notable changes to Scholara are documented here, following
   attaches from the CLI, `scholara search --full-text` and the desktop
   search box return grounded passages with page numbers, and MCP
   `search_full_text` / `get_paper_chunks` serve the same chunks.
+- Tag colours and management: assign a colour per tag (coloured dots
+  and chips in sidebar, list and inspector), rename/merge/delete tags
+  from the sidebar or `scholara tag rename|color|delete|list`, and
+  add/remove tags on a paper in the inspector or `scholara tag
+  add|remove`. Tag changes sync through the group op log, and
+  saved-search tag conditions follow renames.
 
 ## [0.1.0-alpha.4] — 2026-12-30
 

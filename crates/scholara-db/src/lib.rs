@@ -12,7 +12,7 @@ use scholara_models::{
     Annotation, Attachment, Collection, CollectionCount, Creator, DuplicateGroup, DuplicateMatch,
     FullTextHit, Item, ItemFilter, ItemSort, ItemSummary, Note, OpLogEntry, Page, SavedSearch,
     SavedSearchSummary, SearchCondition, SearchField, SearchMatchMode, SearchOperator,
-    SidebarCounts, TagCount,
+    SidebarCounts, TagCount, TagOutcome,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
@@ -33,6 +33,12 @@ pub enum DbError {
     /// No item row with this id (restore / permanent delete of a ghost).
     #[error("item not found: {0}")]
     ItemNotFound(String),
+    /// No tag with this name.
+    #[error("tag not found: {0}")]
+    TagNotFound(String),
+    /// A tag name or colour that cannot be stored.
+    #[error("invalid tag: {0}")]
+    InvalidTag(String),
     /// The item exists but is not in the trash, so it cannot be restored
     /// or permanently deleted — permanent delete is trash-only, so a live
     /// paper can never be purged by mistake.
@@ -111,7 +117,8 @@ CREATE TABLE IF NOT EXISTS items (
 );
 CREATE TABLE IF NOT EXISTS tags (
     name TEXT PRIMARY KEY,
-    color TEXT
+    color TEXT,
+    hlc TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS item_tags (
     item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
@@ -612,6 +619,72 @@ fn snippet_around(text: &str, query: &str) -> String {
     snippet.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Normalise a tag name: trim, collapse whitespace, bound the length.
+fn validate_tag_name(name: &str) -> Result<String, DbError> {
+    let clean = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() || clean.chars().count() > 64 || clean.chars().any(char::is_control) {
+        return Err(DbError::InvalidTag(format!("bad tag name {name:?}")));
+    }
+    Ok(clean)
+}
+
+/// Normalise a tag colour to lowercase `#rrggbb`.
+fn validate_tag_color(hex: &str) -> Result<String, DbError> {
+    let raw = hex.trim().trim_start_matches('#');
+    if raw.len() == 6 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
+        Ok(format!("#{}", raw.to_lowercase()))
+    } else {
+        Err(DbError::InvalidTag(format!(
+            "colour must be #rrggbb, got {hex:?}"
+        )))
+    }
+}
+
+/// Point saved-search tag conditions at a renamed tag, emitting an
+/// upsert op per changed search so peers converge.
+fn rewrite_saved_search_tag(
+    tx: &Transaction<'_>,
+    old: &str,
+    new: &str,
+    now_millis: i64,
+    hlc_state: &Mutex<HlcState>,
+    node_id: &str,
+) -> Result<(), DbError> {
+    let mut stmt = tx.prepare("SELECT id, definition FROM saved_searches")?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for (id, definition) in rows {
+        let Ok(mut search) = serde_json::from_str::<SavedSearch>(&definition) else {
+            continue;
+        };
+        let mut changed = false;
+        for cond in &mut search.conditions {
+            if cond.field == SearchField::Tag && cond.value == old {
+                cond.value = new.to_owned();
+                changed = true;
+            }
+        }
+        if !changed {
+            continue;
+        }
+        search.updated_at = now_millis;
+        let definition = serde_json::to_string(&search)?;
+        let (hlc, ms) = LibraryDb::next_hlc(hlc_state, node_id);
+        tx.execute(
+            "UPDATE saved_searches SET definition = ?2, updated_at = ?3, hlc = ?4 WHERE id = ?1",
+            params![id, definition, now_millis, hlc],
+        )?;
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+             VALUES (?1,?2,'saved_searches',?3,?4,?5)",
+            params![hlc, node_id, id, definition, ms],
+        )?;
+    }
+    Ok(())
+}
+
 /// Normalise a DOI so the same paper always produces the same key.
 ///
 /// `10.1000/xyz`, `https://doi.org/10.1000/xyz` and `DOI: 10.1000/XYZ` are
@@ -828,6 +901,11 @@ impl LibraryDb {
         ] {
             add_column(&conn, ddl)?;
         }
+        // v7 migration: tags carry an HLC for synced rename/merge/delete.
+        add_column(
+            &conn,
+            "ALTER TABLE tags ADD COLUMN hlc TEXT NOT NULL DEFAULT ''",
+        )?;
         // v6 migration: chunks know their PDF page + attachment, so a
         // full-text hit can point at the exact passage.
         for ddl in [
@@ -1051,7 +1129,7 @@ impl LibraryDb {
             "SELECT i.id, i.item_type, i.title, i.year,
                     COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators,
                     i.is_favorite,
-                    COALESCE((SELECT GROUP_CONCAT(t.tag, ', ') FROM item_tags t WHERE t.item_id = i.id), '') AS tags,
+                    COALESCE((SELECT GROUP_CONCAT(t.tag, char(31)) FROM item_tags t WHERE t.item_id = i.id), '') AS tags,
                     i.updated_at, i.container_title
              FROM items i
              LEFT JOIN item_creators ic ON ic.item_id = i.id
@@ -1072,7 +1150,7 @@ impl LibraryDb {
                 is_favorite: r.get::<_, i64>(5)? != 0,
                 tags: r
                     .get::<_, String>(6)?
-                    .split(", ")
+                    .split('\u{1f}')
                     .filter(|t| !t.is_empty())
                     .map(str::to_string)
                     .collect(),
@@ -1647,7 +1725,7 @@ impl LibraryDb {
             "SELECT i.id, i.item_type, i.title, i.year,
                     COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators,
                     i.is_favorite,
-                    COALESCE((SELECT GROUP_CONCAT(t.tag, ', ') FROM item_tags t WHERE t.item_id = i.id), '') AS tags,
+                    COALESCE((SELECT GROUP_CONCAT(t.tag, char(31)) FROM item_tags t WHERE t.item_id = i.id), '') AS tags,
                     i.updated_at, i.container_title
              FROM items i
              LEFT JOIN item_creators ic ON ic.item_id = i.id
@@ -1674,7 +1752,7 @@ impl LibraryDb {
                 is_favorite: r.get::<_, i64>(5)? != 0,
                 tags: r
                     .get::<_, String>(6)?
-                    .split(", ")
+                    .split('\u{1f}')
                     .filter(|t| !t.is_empty())
                     .map(str::to_string)
                     .collect(),
@@ -2042,6 +2120,78 @@ impl LibraryDb {
                     "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
                      VALUES (?1,?2,'saved_searches',?3,?4,?5) ON CONFLICT(hlc) DO NOTHING",
                     params![entry.hlc, entry.node_id, entry.entity_id, op_json, entry.ts],
+                )?;
+                tx.commit()?;
+                self.observe_hlc(&entry.hlc);
+                Ok(true)
+            }
+            "tags" => {
+                let kind = entry
+                    .op
+                    .get("op")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let from = entry.entity_id.clone();
+                let cur: Option<String> = self
+                    .conn
+                    .query_row("SELECT hlc FROM tags WHERE name = ?1", params![from], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                if cur.as_deref().is_some_and(|h| entry.hlc.as_str() <= h) {
+                    return Ok(false);
+                }
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                match kind {
+                    "delete" => {
+                        tx.execute("DELETE FROM item_tags WHERE tag = ?1", params![from])?;
+                        tx.execute("DELETE FROM tags WHERE name = ?1", params![from])?;
+                    }
+                    "update" => {
+                        let to = entry
+                            .op
+                            .get("to")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(&from)
+                            .to_owned();
+                        let color = entry.op.get("color").and_then(|v| v.as_str());
+                        tx.execute(
+                            "INSERT INTO tags (name, color, hlc) VALUES (?1,?2,?3)
+                             ON CONFLICT(name) DO UPDATE SET color=excluded.color, hlc=excluded.hlc",
+                            params![to, color, entry.hlc],
+                        )?;
+                        if to != from {
+                            tx.execute(
+                                "INSERT OR IGNORE INTO item_tags (item_id, tag)
+                                 SELECT item_id, ?2 FROM item_tags WHERE tag = ?1",
+                                params![from, to],
+                            )?;
+                            tx.execute("DELETE FROM item_tags WHERE tag = ?1", params![from])?;
+                            tx.execute("DELETE FROM tags WHERE name = ?1", params![from])?;
+                            rewrite_saved_search_tag(
+                                &tx,
+                                &from,
+                                &to,
+                                entry.ts,
+                                &self.hlc,
+                                &self.node_id,
+                            )?;
+                        }
+                    }
+                    _ => return Ok(false),
+                }
+                tx.execute(
+                    "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+                     VALUES (?1,?2,'tags',?3,?4,?5) ON CONFLICT(hlc) DO NOTHING",
+                    params![
+                        entry.hlc,
+                        entry.node_id,
+                        entry.entity_id,
+                        serde_json::to_string(&entry.op)?,
+                        entry.ts
+                    ],
                 )?;
                 tx.commit()?;
                 self.observe_hlc(&entry.hlc);
@@ -2771,7 +2921,7 @@ impl LibraryDb {
             "SELECT i.id, i.item_type, i.title, i.year,
                     COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators,
                     i.is_favorite,
-                    COALESCE((SELECT GROUP_CONCAT(t.tag, ', ') FROM item_tags t WHERE t.item_id = i.id), '') AS tags,
+                    COALESCE((SELECT GROUP_CONCAT(t.tag, char(31)) FROM item_tags t WHERE t.item_id = i.id), '') AS tags,
                     i.updated_at, i.container_title
              FROM items i
              LEFT JOIN item_creators ic ON ic.item_id = i.id
@@ -2793,7 +2943,7 @@ impl LibraryDb {
                 is_favorite: r.get::<_, i64>(5)? != 0,
                 tags: r
                     .get::<_, String>(6)?
-                    .split(", ")
+                    .split('\u{1f}')
                     .filter(|t| !t.is_empty())
                     .map(str::to_string)
                     .collect(),
@@ -2999,7 +3149,7 @@ impl LibraryDb {
             "SELECT i.id, i.item_type, i.title, i.year,
                     COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators,
                     i.is_favorite,
-                    COALESCE((SELECT GROUP_CONCAT(t.tag, ', ') FROM item_tags t WHERE t.item_id = i.id), '') AS tags,
+                    COALESCE((SELECT GROUP_CONCAT(t.tag, char(31)) FROM item_tags t WHERE t.item_id = i.id), '') AS tags,
                     i.updated_at, i.container_title
              FROM items i
              LEFT JOIN item_creators ic ON ic.item_id = i.id
@@ -3024,7 +3174,7 @@ impl LibraryDb {
                 is_favorite: r.get::<_, i64>(5)? != 0,
                 tags: r
                     .get::<_, String>(6)?
-                    .split(", ")
+                    .split('\u{1f}')
                     .filter(|t| !t.is_empty())
                     .map(str::to_string)
                     .collect(),
@@ -3050,6 +3200,183 @@ impl LibraryDb {
     ///
     /// Computed in one round trip so the sidebar never mixes counts from
     /// different database snapshots. Trashed items are excluded everywhere.
+    /// Every tag in the vocabulary with its colour and live count.
+    pub fn list_tags(&self) -> Result<Vec<TagCount>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.name, t.color,
+                    (SELECT COUNT(*) FROM item_tags it
+                     JOIN items i ON i.id = it.item_id AND i.deleted = 0
+                     WHERE it.tag = t.name) AS n
+             FROM tags t ORDER BY t.name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(TagCount {
+                tag: r.get(0)?,
+                color: r.get(1)?,
+                count: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Rename / merge / recolour one tag atomically.
+    ///
+    /// `color`: `None` keeps the current colour, `Some(None)` clears it,
+    /// `Some(Some(hex))` sets it. Renaming onto an existing tag merges:
+    /// links union, the target colour wins (inheriting the source colour
+    /// only when the target has none, unless `color` overrides).
+    /// Saved-search tag conditions follow the rename. One transaction,
+    /// one op-log entry, so group peers converge.
+    pub fn update_tag(
+        &mut self,
+        old: &str,
+        new: &str,
+        color: Option<Option<&str>>,
+        now_millis: i64,
+    ) -> Result<(OpLogEntry, TagOutcome), DbError> {
+        let new = validate_tag_name(new)?;
+        let color = match color {
+            Some(Some(hex)) => Some(Some(validate_tag_color(hex)?)),
+            other => other.map(|_| None),
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let source_color: Option<Option<String>> = tx
+            .query_row(
+                "SELECT color FROM tags WHERE name = ?1",
+                params![old],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(source_color) = source_color else {
+            return Err(DbError::TagNotFound(old.to_owned()));
+        };
+        let affected: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM item_tags WHERE tag = ?1",
+            params![old],
+            |r| r.get(0),
+        )?;
+        let merged = new != old
+            && tx
+                .query_row("SELECT 1 FROM tags WHERE name = ?1", params![new], |_| {
+                    Ok(())
+                })
+                .optional()?
+                .is_some();
+        let target_color: Option<String> = if merged {
+            tx.query_row(
+                "SELECT color FROM tags WHERE name = ?1",
+                params![new],
+                |r| r.get(0),
+            )?
+        } else {
+            None
+        };
+        let final_color: Option<String> = match &color {
+            Some(c) => c.clone(),
+            None => target_color.clone().or(source_color),
+        };
+        let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+        if new != old {
+            tx.execute(
+                "INSERT INTO tags (name, color, hlc) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(name) DO UPDATE SET color = excluded.color, hlc = excluded.hlc",
+                params![new, final_color, hlc],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO item_tags (item_id, tag)
+                 SELECT item_id, ?2 FROM item_tags WHERE tag = ?1",
+                params![old, new],
+            )?;
+            tx.execute("DELETE FROM item_tags WHERE tag = ?1", params![old])?;
+            tx.execute("DELETE FROM tags WHERE name = ?1", params![old])?;
+            rewrite_saved_search_tag(&tx, old, &new, now_millis, &self.hlc, &self.node_id)?;
+        } else {
+            tx.execute(
+                "UPDATE tags SET color = ?2, hlc = ?3 WHERE name = ?1",
+                params![old, final_color, hlc],
+            )?;
+        }
+        let op = serde_json::json!({
+            "op": "update", "from": old, "to": new, "color": final_color,
+        });
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+             VALUES (?1,?2,'tags',?3,?4,?5)",
+            params![hlc, self.node_id, old, op.to_string(), ms],
+        )?;
+        let entry = OpLogEntry {
+            hlc,
+            node_id: self.node_id.clone(),
+            entity: "tags".to_owned(),
+            entity_id: old.to_owned(),
+            op,
+            ts: ms,
+        };
+        tx.commit()?;
+        Ok((
+            entry,
+            TagOutcome {
+                tag: new,
+                merged,
+                affected,
+            },
+        ))
+    }
+
+    /// Delete one tag: links and vocabulary row go, papers stay.
+    pub fn delete_tag(
+        &mut self,
+        name: &str,
+        now_millis: i64,
+    ) -> Result<(OpLogEntry, TagOutcome), DbError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists = tx
+            .query_row("SELECT 1 FROM tags WHERE name = ?1", params![name], |_| {
+                Ok(())
+            })
+            .optional()?
+            .is_some();
+        if !exists {
+            return Err(DbError::TagNotFound(name.to_owned()));
+        }
+        let affected: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM item_tags WHERE tag = ?1",
+            params![name],
+            |r| r.get(0),
+        )?;
+        tx.execute("DELETE FROM item_tags WHERE tag = ?1", params![name])?;
+        tx.execute("DELETE FROM tags WHERE name = ?1", params![name])?;
+        let _ = now_millis;
+        let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+        let op = serde_json::json!({"op": "delete", "name": name});
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+             VALUES (?1,?2,'tags',?3,?4,?5)",
+            params![hlc, self.node_id, name, op.to_string(), ms],
+        )?;
+        let entry = OpLogEntry {
+            hlc,
+            node_id: self.node_id.clone(),
+            entity: "tags".to_owned(),
+            entity_id: name.to_owned(),
+            op,
+            ts: ms,
+        };
+        tx.commit()?;
+        Ok((
+            entry,
+            TagOutcome {
+                tag: name.to_owned(),
+                merged: false,
+                affected,
+            },
+        ))
+    }
+
     pub fn sidebar_counts(&self) -> Result<SidebarCounts, DbError> {
         let all: i64 =
             self.conn
@@ -3087,7 +3414,7 @@ impl LibraryDb {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut stmt = self.conn.prepare(
-            "SELECT t.name, COUNT(i.id)
+            "SELECT t.name, COUNT(i.id), t.color
              FROM tags t
              LEFT JOIN item_tags x ON x.tag = t.name
              LEFT JOIN items i ON i.id = x.item_id AND i.deleted = 0
@@ -3099,6 +3426,7 @@ impl LibraryDb {
                 Ok(TagCount {
                     tag: r.get(0)?,
                     count: r.get(1)?,
+                    color: r.get(2)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -3341,6 +3669,95 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn tags_rename_merge_colour_and_sync() {
+        let mut t = TempDb::new();
+        let mut a = sample("Neural Widgets", None);
+        a.tags = vec!["ml".into(), "vision".into()];
+        let mut b = sample("Cooking Widgets", None);
+        b.tags = vec!["food".into(), "vision".into()];
+        t.db.insert_item(&a).unwrap();
+        t.db.insert_item(&b).unwrap();
+
+        // Colour set + invalid colour rejected.
+        let (_, out) =
+            t.db.update_tag("ml", "ml", Some(Some("#38BDF8")), 1_700_000_000_000)
+                .unwrap();
+        assert_eq!(out.affected, 1);
+        assert!(
+            t.db.update_tag("ml", "ml", Some(Some("blue")), 1_700_000_000_001)
+                .is_err()
+        );
+        let tags = t.db.list_tags().unwrap();
+        assert_eq!(
+            tags.iter()
+                .find(|x| x.tag == "ml")
+                .unwrap()
+                .color
+                .as_deref(),
+            Some("#38bdf8")
+        );
+
+        // Rename carries links + colour; saved search follows.
+        let search = SavedSearch::new(
+            "ML papers".to_string(),
+            SearchMatchMode::All,
+            vec![SearchCondition::parse("tag:is:ml").unwrap()],
+            1_700_000_000_002,
+        )
+        .unwrap();
+        t.db.upsert_saved_search(&search, 1_700_000_000_003)
+            .unwrap();
+        t.db.update_tag("ml", "machine learning", None, 1_700_000_000_004)
+            .unwrap();
+        assert_eq!(
+            t.db.get_item(&a.id).unwrap().unwrap().tags,
+            vec!["machine learning".to_string(), "vision".to_string()]
+        );
+        assert_eq!(t.db.saved_search_summaries().unwrap()[0].count, 1);
+
+        // Merge into existing: union, dedupe, target colour wins.
+        t.db.update_tag("vision", "vision", Some(Some("#f87171")), 1_700_000_000_005)
+            .unwrap();
+        let (_, out) =
+            t.db.update_tag("machine learning", "vision", None, 1_700_000_000_006)
+                .unwrap();
+        assert!(out.merged);
+        assert_eq!(
+            t.db.get_item(&a.id).unwrap().unwrap().tags,
+            vec!["vision".to_string()]
+        );
+        let tags = t.db.list_tags().unwrap();
+        assert_eq!(
+            tags.iter()
+                .find(|x| x.tag == "vision")
+                .unwrap()
+                .color
+                .as_deref(),
+            Some("#f87171")
+        );
+        assert_eq!(tags.iter().find(|x| x.tag == "vision").unwrap().count, 2);
+
+        // Replay all ops into a peer: tags converge.
+        let ops = t.db.read_ops(None, 5000).unwrap();
+        let mut peer = TempDb::new();
+        for op in &ops {
+            peer.db.replay_op(op).unwrap();
+        }
+        let peer_tags = peer.db.list_tags().unwrap();
+        assert_eq!(peer_tags.len(), 2);
+        assert_eq!(
+            peer.db.get_item(&a.id).unwrap().unwrap().tags,
+            vec!["vision".to_string()]
+        );
+
+        // Delete removes links, papers stay; missing tag errors.
+        let (_, out) = t.db.delete_tag("vision", 1_700_000_000_007).unwrap();
+        assert_eq!(out.affected, 2);
+        assert!(t.db.get_item(&a.id).unwrap().unwrap().tags.is_empty());
+        assert!(t.db.delete_tag("vision", 1_700_000_000_008).is_err());
     }
 
     #[test]

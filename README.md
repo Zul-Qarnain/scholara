@@ -32,7 +32,7 @@
 
 ## Features
 
-- **Library:** collections, saved searches (smart collections with live results), tags, favorites, notes, attachments, duplicate detection and merge, and a trash with restore and permanent delete
+- **Library:** collections, saved searches (smart collections with live results), coloured tags with rename/merge/delete, favorites, notes, attachments, duplicate detection and merge, and a trash with restore and permanent delete
 - **Search:** title, authors, DOI, abstract and tags, plus full-text passage search inside indexed PDFs (page + snippet) in the app, `search --full-text`, and MCP; local similarity ranking with `search --semantic`
 - **Reading:** built-in PDFium reader with zoom, page jump and highlights
 - **Citing:** BibLaTeX, BibTeX, RIS, CSL-JSON and CSV export with stable keys, carrying journal/volume/issue/pages/publisher/ISBN/ISSN/edition

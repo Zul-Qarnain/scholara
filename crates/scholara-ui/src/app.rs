@@ -36,7 +36,7 @@ use scholara_models::{
     AddIdentifierOutcome, Annotation, Attachment, Collection, DuplicateGroup, FullTextHit,
     ImportReport, Item, ItemFilter, ItemSort, ItemSummary, ItemType, Note, PdfStatus, SavedSearch,
     SavedSearchSummary, SearchCondition, SearchField, SearchMatchMode, SearchOperator,
-    SidebarCounts,
+    SidebarCounts, TagOutcome,
 };
 
 use crate::library::LibraryStore;
@@ -125,6 +125,8 @@ enum Modal {
     PurgePaper,
     /// Create or edit a saved search.
     SavedSearch,
+    /// Edit or delete a tag.
+    Tag,
 }
 
 /// What a row of the command palette does.
@@ -317,6 +319,12 @@ pub struct ScholaraApp {
     collection_name: Entity<InputState>,
     /// What the collection dialog is doing.
     collection_mode: Option<CollectionMode>,
+    tag_name: Entity<InputState>,
+    tag_input: Entity<InputState>,
+    tag_mode: Option<TagMode>,
+    tag_color_choice: Option<String>,
+    tag_error: Option<String>,
+    tag_task: Option<Task<()>>,
     /// The last failure of the collection form.
     collection_error: Option<String>,
     /// The in-flight collection request.
@@ -367,6 +375,13 @@ pub struct ScholaraApp {
 /// (`library.collections.upsert`), but they read very differently to the
 /// user, so the dialog says which one it is doing.
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// What the tag dialog is doing.
+#[derive(Debug, Clone)]
+enum TagMode {
+    Edit { name: String, count: i64 },
+    Delete { name: String, count: i64 },
+}
+
 enum CollectionMode {
     /// A new collection.
     Create,
@@ -423,6 +438,8 @@ impl ScholaraApp {
         let saved_search_name =
             cx.new(|cx| InputState::new(window, cx).placeholder("Saved search name"));
         let saved_search_value = cx.new(|cx| InputState::new(window, cx).placeholder("Value"));
+        let tag_name = cx.new(|cx| InputState::new(window, cx).placeholder("Tag name"));
+        let tag_input = cx.new(|cx| InputState::new(window, cx).placeholder("Add a tag"));
         // The command palette keeps its own query, highlight and scroll
         // state; the shell only tells it what the rows are.
         let command_state = cx.new(|cx| CommandState::new(window, cx));
@@ -508,6 +525,12 @@ impl ScholaraApp {
             logo: logo::render(palette::logo_stroke()),
             collection_name,
             collection_mode: None,
+            tag_name,
+            tag_input,
+            tag_mode: None,
+            tag_color_choice: None,
+            tag_error: None,
+            tag_task: None,
             collection_error: None,
             collection_task: None,
             saved_search_name,
@@ -1880,6 +1903,7 @@ impl Render for ScholaraApp {
             Some(Modal::ImportZotero) => self.import_zotero_modal(entity.clone(), cx),
             Some(Modal::PurgePaper) => self.purge_modal(entity.clone(), cx),
             Some(Modal::SavedSearch) => self.saved_search_modal(entity.clone(), cx),
+            Some(Modal::Tag) => self.tag_modal(entity.clone(), cx),
             None => div()
                 .flex_1()
                 .flex()
@@ -3159,6 +3183,311 @@ impl ScholaraApp {
                                 "Save",
                                 entity.clone(),
                                 |this, cx| this.submit_saved_search(cx),
+                            )),
+                    ),
+            )
+    }
+
+    /// The colour assigned to a tag, from the loaded vocabulary.
+    fn tag_color(&self, name: &str) -> Option<String> {
+        self.counts
+            .tags
+            .iter()
+            .find(|t| t.tag == name)
+            .and_then(|t| t.color.clone())
+    }
+
+    /// Open the tag dialog to rename/recolour (or merge) a tag.
+    fn open_edit_tag(
+        &mut self,
+        name: String,
+        count: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tag_mode = Some(TagMode::Edit {
+            name: name.clone(),
+            count,
+        });
+        self.tag_color_choice = self.tag_color(&name);
+        self.tag_error = None;
+        self.tag_name
+            .update(cx, |state, cx| state.set_value(&name, window, cx));
+        self.modal = Some(Modal::Tag);
+        cx.notify();
+    }
+
+    /// Ask before deleting a tag.
+    fn confirm_delete_tag(&mut self, name: String, count: i64, cx: &mut Context<Self>) {
+        self.tag_mode = Some(TagMode::Delete { name, count });
+        self.tag_error = None;
+        self.modal = Some(Modal::Tag);
+        cx.notify();
+    }
+
+    /// Apply the tag dialog (rename/merge/recolour or delete).
+    fn submit_tag(&mut self, cx: &mut Context<Self>) {
+        let Some(mode) = self.tag_mode.clone() else {
+            return;
+        };
+        let socket = socket_path();
+        let now = now_millis();
+        match mode {
+            TagMode::Edit { name, .. } => {
+                let new_name = self
+                    .tag_name
+                    .read_with(cx, |state, _| state.value().to_string());
+                let new_name = new_name.trim().to_owned();
+                if new_name.is_empty() {
+                    self.tag_error = Some("Give the tag a name.".into());
+                    cx.notify();
+                    return;
+                }
+                let color = self.tag_color_choice.clone();
+                let old = name.clone();
+                let task = cx.spawn(async move |this, cx| {
+                    let result = update_tag(&socket, &old, &new_name, color.as_deref(), now).await;
+                    let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                        Ok(outcome) => {
+                            this.status_message = if outcome.merged {
+                                format!(
+                                    "Merged “{old}” into “{}” ({} papers)",
+                                    outcome.tag, outcome.affected
+                                )
+                            } else {
+                                format!("Tag “{}” saved", outcome.tag)
+                            };
+                            if this.filter.tag.as_deref() == Some(old.as_str()) {
+                                this.filter.tag = Some(outcome.tag.clone());
+                            }
+                            if let Some(selected) = &mut this.selected {
+                                for tag in &mut selected.tags {
+                                    if *tag == old {
+                                        *tag = outcome.tag.clone();
+                                    }
+                                }
+                                selected.tags.sort();
+                                selected.tags.dedup();
+                            }
+                            this.modal = None;
+                            this.reload(cx);
+                        }
+                        Err(e) => {
+                            this.tag_error = Some(format!("Could not save the tag: {e}"));
+                            cx.notify();
+                        }
+                    });
+                });
+                self.tag_task = Some(task);
+            }
+            TagMode::Delete { name, .. } => {
+                let task = cx.spawn(async move |this, cx| {
+                    let result = delete_tag(&socket, &name, now).await;
+                    let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                        Ok(outcome) => {
+                            this.status_message = format!(
+                                "Deleted tag “{}” ({} papers keep their records)",
+                                outcome.tag, outcome.affected
+                            );
+                            if this.filter.tag.as_deref() == Some(name.as_str()) {
+                                this.filter.tag = None;
+                            }
+                            if let Some(selected) = &mut this.selected {
+                                selected.tags.retain(|t| t != &name);
+                            }
+                            this.modal = None;
+                            this.reload(cx);
+                        }
+                        Err(e) => {
+                            this.tag_error = Some(format!("Could not delete the tag: {e}"));
+                            cx.notify();
+                        }
+                    });
+                });
+                self.tag_task = Some(task);
+            }
+        }
+    }
+
+    /// Add the tag in the inspector input to the selected paper.
+    fn add_tag_to_selected(&mut self, cx: &mut Context<Self>) {
+        let tag = self
+            .tag_input
+            .read_with(cx, |state, _| state.value().to_string());
+        let tag = tag.trim().to_owned();
+        if tag.is_empty() {
+            return;
+        }
+        self.change_selected_tags(tag, true, cx);
+    }
+
+    /// Add or remove one tag on the selected paper through the daemon.
+    fn change_selected_tags(&mut self, tag: String, adding: bool, cx: &mut Context<Self>) {
+        let Some(item) = self.selected.clone() else {
+            return;
+        };
+        let mut tags = item.tags.clone();
+        if adding {
+            if !tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+                tags.push(tag);
+            }
+        } else {
+            tags.retain(|t| !t.eq_ignore_ascii_case(&tag));
+        }
+        let socket = socket_path();
+        let now = now_millis();
+        let id = item.id.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = set_item_tags(&socket, &id, tags, now).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                Ok(updated) => {
+                    this.selected = Some(updated);
+                    this.reload(cx);
+                }
+                Err(e) => {
+                    this.status_message = format!("Could not update tags: {e}");
+                    cx.notify();
+                }
+            });
+        });
+        self.tag_task = Some(task);
+    }
+
+    /// The tag dialog: rename (merge hint when the name exists),
+    /// colour swatches, or delete confirmation.
+    fn tag_modal(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> Div {
+        let mode = self.tag_mode.clone();
+        let (title, body, confirm_label) = match &mode {
+            Some(TagMode::Edit { name, count }) => (
+                "Edit tag",
+                format!(
+                    "“{name}” is on {count} papers. Renaming onto an existing tag merges them."
+                ),
+                "Save",
+            ),
+            Some(TagMode::Delete { name, count }) => (
+                "Delete tag",
+                format!(
+                    "Delete “{name}” from {count} papers? The papers themselves stay in the library."
+                ),
+                "Delete",
+            ),
+            None => ("Tag", String::new(), "Save"),
+        };
+        let swatches = palette::TAG_COLORS.iter().map(|(name, hex)| {
+            let entity = entity.clone();
+            let hex = hex.to_string();
+            let selected = self.tag_color_choice.as_deref() == Some(hex.as_str());
+            let color = palette::parse_hex_color(&hex).unwrap_or(palette::accent());
+            div()
+                .id(format!("tag-swatch-{name}"))
+                .w(px(24.))
+                .h(px(24.))
+                .rounded_full()
+                .bg(color)
+                .border_2()
+                .border_color(if selected {
+                    palette::text()
+                } else {
+                    gpui::rgba(0x00000000)
+                })
+                .cursor_pointer()
+                .on_click(move |_, _window, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.tag_color_choice = Some(hex.clone());
+                        cx.notify();
+                    });
+                })
+        });
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(palette::app_bg())
+            .p(px(24.))
+            .child(
+                div()
+                    .id("modal-tag")
+                    .w_full()
+                    .max_w(px(520.))
+                    .max_h(px(560.))
+                    .overflow_y_scroll()
+                    .p(px(20.))
+                    .rounded_lg()
+                    .bg(palette::panel_bg())
+                    .border_1()
+                    .border_color(palette::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette::text_muted())
+                            .child(body),
+                    )
+                    .when(matches!(mode, Some(TagMode::Edit { .. })), |this| {
+                        this.child(Input::new(&self.tag_name).h(px(34.))).child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(6.))
+                                .items_center()
+                                .children(swatches)
+                                .child(self.action_button(
+                                    "tag-swatch-none",
+                                    "None",
+                                    entity.clone(),
+                                    |this, cx| {
+                                        this.tag_color_choice = None;
+                                        cx.notify();
+                                    },
+                                )),
+                        )
+                    })
+                    .when(self.tag_error.is_some(), |this| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .p(px(8.))
+                                .rounded_md()
+                                .bg(palette::code_bg())
+                                .border_1()
+                                .border_color(palette::border())
+                                .text_size(px(11.))
+                                .text_color(palette::text_muted())
+                                .child(self.tag_error.clone().unwrap_or_default()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .justify_end()
+                            .child(self.action_button(
+                                "btn-cancel-tag",
+                                "Cancel",
+                                entity.clone(),
+                                |this, cx| {
+                                    this.modal = None;
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.action_button(
+                                "btn-confirm-tag",
+                                confirm_label,
+                                entity.clone(),
+                                |this, cx| this.submit_tag(cx),
                             )),
                     ),
             )
@@ -4445,6 +4774,16 @@ impl ScholaraApp {
         let tag_rows = self.counts.tags.iter().take(24).map(|tag| {
             let entity = entity.clone();
             let name = tag.tag.clone();
+            let count = tag.count;
+            let dot = tag
+                .color
+                .as_deref()
+                .and_then(palette::parse_hex_color)
+                .unwrap_or_else(palette::text_faint);
+            let edit_entity = entity.clone();
+            let edit_name = name.clone();
+            let delete_entity = entity.clone();
+            let delete_name = name.clone();
             let active = active_tag.as_deref() == Some(tag.tag.as_str());
             div()
                 .id(format!("tag-{name}"))
@@ -4466,8 +4805,9 @@ impl ScholaraApp {
                 .child(
                     div()
                         .w(px(16.))
-                        .text_color(palette::text_muted())
-                        .child("#".to_string()),
+                        .flex()
+                        .justify_center()
+                        .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(dot)),
                 )
                 .child(
                     div()
@@ -4486,7 +4826,37 @@ impl ScholaraApp {
                     div()
                         .text_size(px(11.))
                         .text_color(palette::text_faint())
-                        .child(tag.count.to_string()),
+                        .child(count.to_string()),
+                )
+                .child(
+                    div()
+                        .id(format!("tag-edit-{name}"))
+                        .w(px(16.))
+                        .text_color(palette::text_faint())
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(palette::accent()))
+                        .child(crate::icons::pencil(12.))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            edit_entity.update(cx, |this, cx| {
+                                this.open_edit_tag(edit_name.clone(), count, window, cx);
+                            });
+                        }),
+                )
+                .child(
+                    div()
+                        .id(format!("tag-delete-{name}"))
+                        .w(px(16.))
+                        .text_color(palette::text_faint())
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(palette::accent()))
+                        .child(crate::icons::x(12.))
+                        .on_click(move |_, _window, cx| {
+                            cx.stop_propagation();
+                            delete_entity.update(cx, |this, cx| {
+                                this.confirm_delete_tag(delete_name.clone(), count, cx);
+                            });
+                        }),
                 )
                 .on_click(move |_, _window, cx| {
                     entity.update(cx, |this, cx| {
@@ -5014,15 +5384,17 @@ impl ScholaraApp {
                         .flex_wrap()
                         .gap(px(4.))
                         .children(item.tags.iter().take(5).map(|tag| {
+                            let (bg, text) =
+                                palette::tag_chip_colors(self.tag_color(tag).as_deref());
                             div()
                                 .px(px(6.))
                                 .py(px(2.))
                                 .rounded_sm()
                                 .max_w(px(160.))
                                 .overflow_hidden()
-                                .bg(palette::tag_bg())
+                                .bg(bg)
                                 .text_size(px(10.))
-                                .text_color(palette::tag_text())
+                                .text_color(text)
                                 .child(div().min_w(px(0.)).truncate().child(format!("#{tag}")))
                         })),
                 )
@@ -5627,19 +5999,95 @@ impl ScholaraApp {
             ),
         );
 
-        if !item.tags.is_empty() {
-            body = body.child(div().flex().flex_row().flex_wrap().gap(px(6.)).children(
-                item.tags.iter().map(|tag| {
+        // Tags: coloured chips with remove, an add box, and suggestions
+        // from the existing vocabulary.
+        body = body.child(
+            div()
+                .text_size(px(10.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(palette::text_faint())
+                .mt(px(6.))
+                .child("TAGS"),
+        );
+        body = body.child(div().flex().flex_row().flex_wrap().gap(px(6.)).children(
+            item.tags.iter().map(|tag| {
+                let (bg, text) = palette::tag_chip_colors(self.tag_color(tag).as_deref());
+                let remove_entity = entity.clone();
+                let remove_tag = tag.clone();
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded_sm()
+                    .max_w(px(180.))
+                    .overflow_hidden()
+                    .bg(bg)
+                    .text_size(px(10.))
+                    .text_color(text)
+                    .child(div().min_w(px(0.)).truncate().child(format!("#{tag}")))
+                    .child(
+                        div()
+                            .id(format!("tag-remove-{tag}"))
+                            .cursor_pointer()
+                            .child("✕")
+                            .on_click(move |_, _window, cx| {
+                                remove_entity.update(cx, |this, cx| {
+                                    this.change_selected_tags(remove_tag.clone(), false, cx);
+                                });
+                            }),
+                    )
+            }),
+        ));
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.))
+                .items_center()
+                .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(Input::new(&self.tag_input).h(px(28.))),
+                )
+                .child(
+                    self.action_button("btn-add-tag", "Add tag", entity.clone(), |this, cx| {
+                        this.add_tag_to_selected(cx)
+                    }),
+                ),
+        );
+        let suggestions: Vec<String> = self
+            .counts
+            .tags
+            .iter()
+            .map(|t| t.tag.clone())
+            .filter(|t| !item.tags.iter().any(|x| x.eq_ignore_ascii_case(t)))
+            .take(8)
+            .collect();
+        if !suggestions.is_empty() {
+            body = body.child(div().flex().flex_row().flex_wrap().gap(px(6.)).children(
+                suggestions.iter().map(|tag| {
+                    let (bg, text) = palette::tag_chip_colors(self.tag_color(tag).as_deref());
+                    let add_entity = entity.clone();
+                    let add_tag = tag.clone();
+                    div()
+                        .id(format!("tag-suggest-{tag}"))
                         .px(px(7.))
                         .py(px(2.))
                         .rounded_sm()
-                        .max_w(px(160.))
-                        .overflow_hidden()
-                        .bg(palette::tag_bg())
+                        .bg(bg)
                         .text_size(px(10.))
-                        .text_color(palette::tag_text())
-                        .child(div().min_w(px(0.)).truncate().child(format!("#{tag}")))
+                        .text_color(text)
+                        .cursor_pointer()
+                        .child(format!("+ #{tag}"))
+                        .on_click(move |_, _window, cx| {
+                            add_entity.update(cx, |this, cx| {
+                                this.change_selected_tags(add_tag.clone(), true, cx);
+                            });
+                        })
                 }),
             ));
         }
@@ -6193,6 +6641,53 @@ async fn delete_saved_search(socket: &Path, id: &str, now: i64) -> Result<(), St
     )
     .await
     .map(|_| ())
+}
+
+/// Rename/merge/recolour a tag through the daemon. Colour `None`
+/// clears it (the dialog always sends its choice explicitly).
+async fn update_tag(
+    socket: &Path,
+    name: &str,
+    new_name: &str,
+    color: Option<&str>,
+    now: i64,
+) -> Result<TagOutcome, String> {
+    let value = daemon_request(
+        socket,
+        "library.tags.update",
+        serde_json::json!({
+            "name": name, "new_name": new_name, "color": color, "now_millis": now,
+        }),
+    )
+    .await?;
+    serde_json::from_value(value).map_err(|e| e.to_string())
+}
+
+/// Delete a tag through the daemon.
+async fn delete_tag(socket: &Path, name: &str, now: i64) -> Result<TagOutcome, String> {
+    let value = daemon_request(
+        socket,
+        "library.tags.delete",
+        serde_json::json!({ "name": name, "now_millis": now }),
+    )
+    .await?;
+    serde_json::from_value(value).map_err(|e| e.to_string())
+}
+
+/// Replace one paper's tags through the daemon; returns the updated item.
+async fn set_item_tags(
+    socket: &Path,
+    id: &str,
+    tags: Vec<String>,
+    now: i64,
+) -> Result<Item, String> {
+    let value = daemon_request(
+        socket,
+        "library.item.tags.set",
+        serde_json::json!({ "id": id, "tags": tags, "now_millis": now }),
+    )
+    .await?;
+    serde_json::from_value(value["item"].clone()).map_err(|e| e.to_string())
 }
 
 /// Delete a collection. The papers in it stay in the library.

@@ -102,3 +102,56 @@ pub fn logo_stroke() -> Rgba {
 pub fn logo_badge_bg() -> Rgba {
     theme::active_palette().logo_badge_bg
 }
+
+/// Preset tag colours offered in the tag dialog: `(name, #rrggbb)`.
+pub const TAG_COLORS: [(&str, &str); 10] = [
+    ("sky", "#38bdf8"),
+    ("blue", "#60a5fa"),
+    ("violet", "#a78bfa"),
+    ("pink", "#f472b6"),
+    ("red", "#f87171"),
+    ("orange", "#fb923c"),
+    ("amber", "#fbbf24"),
+    ("green", "#4ade80"),
+    ("teal", "#2dd4bf"),
+    ("gray", "#94a3b8"),
+];
+
+/// Parse `#rrggbb` into an opaque colour.
+pub fn parse_hex_color(hex: &str) -> Option<Rgba> {
+    let raw = hex.trim().trim_start_matches('#');
+    if raw.len() != 6 {
+        return None;
+    }
+    let value = u32::from_str_radix(raw, 16).ok()?;
+    Some(gpui::rgba((value << 8) | 0xff))
+}
+
+/// `(background, text)` for a tag chip: the tag's own colour at low
+/// alpha behind its full-strength text, or the theme pill colours.
+pub fn tag_chip_colors(color: Option<&str>) -> (Rgba, Rgba) {
+    match color.and_then(parse_hex_color) {
+        Some(c) => {
+            let mut bg = c;
+            bg.a = 0.18;
+            (bg, c)
+        }
+        None => (tag_bg(), tag_text()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tag_chip_colors_parse_and_fallback() {
+        let (bg, text) = tag_chip_colors(Some("#38bdf8"));
+        assert!(bg.a < 0.5);
+        assert_eq!(text.a, 1.0);
+        let (bg2, _) = tag_chip_colors(Some("not-a-colour"));
+        assert_eq!(bg2, tag_bg());
+        let (bg3, _) = tag_chip_colors(None);
+        assert_eq!(bg3, tag_bg());
+    }
+}

@@ -16,7 +16,7 @@ use scholara_ingest::resolvers::{self, Identifier, MetadataEnricher, ResolverBas
 use scholara_models::{
     AddIdentifierOutcome, Annotation, Attachment, Collection, DomainEvent, FullTextHit,
     IndexReport, Item, ItemFilter, ItemSort, ItemSummary, Note, OpLogEntry, Page, PdfStatus,
-    SavedSearch, SavedSearchSummary,
+    SavedSearch, SavedSearchSummary, TagCount, TagOutcome,
 };
 use scholara_sync::{SyncError, Transport};
 use std::path::{Path, PathBuf};
@@ -532,6 +532,91 @@ impl AppEngine {
             .lock()
             .expect("db mutex poisoned")
             .list_item_chunks(item_id)?)
+    }
+
+    /// Every tag with colour + live count.
+    pub fn list_tags(&self) -> Result<Vec<TagCount>, CoreError> {
+        Ok(self.db.lock().expect("db mutex poisoned").list_tags()?)
+    }
+
+    /// Rename / merge / recolour a tag; broadcasts `tag.updated`.
+    pub fn update_tag(
+        &self,
+        old: &str,
+        new: &str,
+        color: Option<Option<&str>>,
+        now_millis: i64,
+    ) -> Result<TagOutcome, CoreError> {
+        let (entry, outcome) = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .update_tag(old, new, color, now_millis)?;
+        let _ = self.events.send(DomainEvent {
+            kind: "tag.updated".into(),
+            entity_id: outcome.tag.clone(),
+            hlc: entry.hlc,
+        });
+        Ok(outcome)
+    }
+
+    /// Delete a tag; broadcasts `tag.deleted`.
+    pub fn delete_tag(&self, name: &str, now_millis: i64) -> Result<TagOutcome, CoreError> {
+        let (entry, outcome) = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .delete_tag(name, now_millis)?;
+        let _ = self.events.send(DomainEvent {
+            kind: "tag.deleted".into(),
+            entity_id: outcome.tag.clone(),
+            hlc: entry.hlc,
+        });
+        Ok(outcome)
+    }
+
+    /// Replace one paper's tags (add/remove in the inspector), adopting
+    /// the existing vocabulary spelling case-insensitively. Syncs as an
+    /// ordinary item snapshot; favourite/notes/attachments untouched.
+    pub fn set_item_tags(
+        &self,
+        id: &str,
+        tags: Vec<String>,
+        now_millis: i64,
+    ) -> Result<Item, CoreError> {
+        let mut db = self.db.lock().expect("db mutex poisoned");
+        let mut item = db
+            .get_item(id)?
+            .ok_or_else(|| DbError::ItemNotFound(id.to_owned()))?;
+        if item.deleted {
+            return Err(CoreError::Identifier("item is in the trash".into()));
+        }
+        let vocab = db.list_tags()?;
+        let mut clean: Vec<String> = Vec::new();
+        for tag in tags {
+            let tag = tag.split_whitespace().collect::<Vec<_>>().join(" ");
+            if tag.is_empty() || tag.chars().count() > 64 {
+                continue;
+            }
+            let adopted = vocab
+                .iter()
+                .find(|t| t.tag.eq_ignore_ascii_case(&tag))
+                .map(|t| t.tag.clone())
+                .unwrap_or(tag);
+            if !clean.iter().any(|t| t.eq_ignore_ascii_case(&adopted)) {
+                clean.push(adopted);
+            }
+        }
+        item.tags = clean;
+        item.updated_at = now_millis;
+        let entry = db.insert_item(&item)?;
+        drop(db);
+        let _ = self.events.send(DomainEvent {
+            kind: "item.upserted".into(),
+            entity_id: entry.entity_id,
+            hlc: entry.hlc,
+        });
+        Ok(item)
     }
 
     /// Full-text search inside indexed PDFs: BM25 over chunk text fused

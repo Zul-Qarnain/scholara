@@ -765,6 +765,20 @@ pub struct CollectionCount {
 pub struct TagCount {
     pub tag: String,
     pub count: i64,
+    /// Tag colour as `#rrggbb`, when the user assigned one.
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+/// Outcome of a tag rename/merge/recolour/delete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagOutcome {
+    /// The tag name after the operation.
+    pub tag: String,
+    /// True when a rename merged into an existing tag.
+    pub merged: bool,
+    /// Papers carrying the tag before the operation.
+    pub affected: i64,
 }
 
 /// The canonical deep link for an item.

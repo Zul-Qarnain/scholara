@@ -300,6 +300,9 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         | "library.saved_searches.upsert"
         | "library.saved_searches.delete"
         | "library.saved_searches.items" => saved_search_frame(req, engine).await,
+        "library.tags.update" | "library.tags.delete" | "library.item.tags.set" => {
+            tag_frame(req, engine).await
+        }
         "library.search.full_text" | "library.index.run" => full_text_frame(req, engine).await,
         "library.sync.run" => sync_run_frame(req, engine).await,
         _ => Ok(err(
@@ -729,6 +732,71 @@ async fn saved_search_frame(
                     .unwrap_or_default();
                 eng.saved_search_items(id, cursor, limit, sort)
                     .map(|page| serde_json::to_value(page).unwrap_or(Value::Null))
+                    .map_err(|e| e.to_string())
+            }
+        }
+    })
+    .await;
+    Ok(match res {
+        Ok(Ok(v)) => ok(&req.id, v),
+        Ok(Err(e)) => err(&req.id, -32000, e),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for tag management. Colour key absent = keep,
+/// `null` = clear, string = set.
+async fn tag_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
+    let eng = Arc::clone(engine);
+    let method = req.method.clone();
+    let params = req.params.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let now = params
+            .get("now_millis")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(now_millis);
+        match method.as_str() {
+            "library.tags.update" => {
+                let Some(name) = params.get("name").and_then(Value::as_str) else {
+                    return Err("need name".into());
+                };
+                let new_name = params
+                    .get("new_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(name);
+                let color: Option<Option<&str>> = match params.get("color") {
+                    None => None,
+                    Some(Value::Null) => Some(None),
+                    Some(v) => Some(v.as_str()),
+                };
+                if matches!(color, Some(None)) && params.get("color").is_some_and(|v| !v.is_null())
+                {
+                    return Err("color must be a string or null".into());
+                }
+                eng.update_tag(name, new_name, color, now)
+                    .map(|o| serde_json::to_value(o).unwrap_or(Value::Null))
+                    .map_err(|e| e.to_string())
+            }
+            "library.tags.delete" => {
+                let Some(name) = params.get("name").and_then(Value::as_str) else {
+                    return Err("need name".into());
+                };
+                eng.delete_tag(name, now)
+                    .map(|o| serde_json::to_value(o).unwrap_or(Value::Null))
+                    .map_err(|e| e.to_string())
+            }
+            _ => {
+                let Some(id) = params.get("id").and_then(Value::as_str) else {
+                    return Err("need id".into());
+                };
+                let tags: Vec<String> = params
+                    .get("tags")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or_default();
+                eng.set_item_tags(id, tags, now)
+                    .map(|item| serde_json::json!({"item": item}))
                     .map_err(|e| e.to_string())
             }
         }

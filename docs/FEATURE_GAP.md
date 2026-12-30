@@ -94,8 +94,6 @@ released; see the [changelog](../CHANGELOG.md).
    - Site translators: `scholara-ingest` has a lazy JavaScript runtime
      shell with smoke tests, but no translator format and no site
      extractors. The extension reads two citation meta tags; that is all.
-   - The `tags.color` column exists in the schema; nothing reads or
-     writes it, so coloured tags are not a feature yet.
    - The MCP `get_citation_graph` tool is a stub in effect: it checks
      the item exists and returns a single node with no edges.
 3. **Sync only carries items and collections.** Notes, annotations,
@@ -117,8 +115,8 @@ released; see the [changelog](../CHANGELOG.md).
 |---|---|---|---|---|
 | Collections (multi-membership, rename/delete, counts) | done | `item_collections` many-to-many; sidebar create/rename/delete with counts (`scholara-ui`, `scholara-db`) | — | — |
 | Subcollections (tree UI, create under parent, recursive view) | partial | `collections.parent_id` and CLI `collection --parent` exist; sidebar renders flat with no indent or create-child action; Zotero importer flattens the tree | M | S–M |
-| Tags (add/remove/rename/delete, multi-tag filter, auto-tags) | partial | `tags`/`item_tags` with filter-by-one-tag plus search; no UI/CLI/IPC path to add, remove, or rename a tag outside whole-item upsert and import; single-tag filter only | H | M |
-| Coloured tags (assign colour, number-key toggle, dots in list) | partial (schema only) | `tags.color` column is never read or written; list pills use one theme colour | M | S |
+| Tags (add/remove/rename/delete, multi-tag filter, auto-tags) | partial | Add/remove in inspector + `scholara tag add|remove`, rename/merge/delete with op-log sync, saved-search conditions follow renames; still single-tag filter, no auto-tags | M | M |
+| Coloured tags (assign colour, number-key toggle, dots in list) | done (no number keys) | Colour swatches in tag dialog + `scholara tag color`; coloured dots in sidebar, coloured chips in list/inspector | — | — |
 | Saved searches (smart collections) | done | `saved_searches` table + op-log sync, sidebar section with live counts/results, create/edit/delete dialog, `scholara saved-search` CLI (`scholara-db`, `scholara-ui`) | — | — |
 | Advanced search (field conditions, any/all, date ranges) | partial | Saved-search conditions cover title/creator/tag/collection/type/year/DOI/container/publisher/abstract/favorite/unfiled/has-PDF/reading-status/priority/retracted with contains/is/is-not/starts-with/greater/less/empty operators and match-all/any; no date-added ranges or nested groups, and the global search box is still substring + single filters | M | M |
 | Related items (manual bidirectional links) | missing | No relation table, model, or UI | M | M |
@@ -204,8 +202,6 @@ including the star requirement for merging.
 
 ### Good first areas (small, self-contained)
 
-- **Coloured tags** (M impact, S effort): the `tags.color` column
-  already exists. Wire it through the model, IPC, and list pills.
 - **Reading status** (M, S): a to-read/reading/read field plus
   remembering the last PDF page. Small schema change, visible payoff.
 - **Subcollection tree in the sidebar** (M, S–M): parent IDs are stored
@@ -221,8 +217,7 @@ including the star requirement for merging.
 
 ### Bigger, high-impact work
 
-- **Tag management in the UI** (H, M): add/remove/rename tags and
-  filter by more than one tag.
+- **Multi-tag filter** (M, S): filter by more than one tag at once.
 - **Inspector metadata editing** (M, S–M): edit title/authors/year and
   the rich fields in place instead of delete-and-re-add.
 - **Notes/annotations/favorites/attachment sync** (H, M–L): new op-log

@@ -192,6 +192,11 @@ enum Cmd {
         #[command(subcommand)]
         action: SavedSearchAction,
     },
+    /// Tag management: list, rename/merge, colour, delete, add/remove.
+    Tag {
+        #[command(subcommand)]
+        action: TagAction,
+    },
     /// Attach a PDF file to a paper (indexes it for full-text search).
     Attach {
         /// The paper id.
@@ -464,6 +469,67 @@ impl Writer {
         }
     }
 
+    async fn update_tag(
+        &mut self,
+        name: &str,
+        new_name: &str,
+        color: Option<Option<&str>>,
+    ) -> Result<serde_json::Value, String> {
+        match self {
+            Writer::Daemon(c) => {
+                let mut params = serde_json::json!({
+                    "name": name, "new_name": new_name, "now_millis": now_ms(),
+                });
+                if let Some(color) = color {
+                    params["color"] = serde_json::json!(color);
+                }
+                c.request("library.tags.update", params)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            Writer::Local(e) => e
+                .update_tag(name, new_name, color, now_ms())
+                .map(|o| serde_json::to_value(o).unwrap_or(serde_json::Value::Null))
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn delete_tag(&mut self, name: &str) -> Result<serde_json::Value, String> {
+        match self {
+            Writer::Daemon(c) => c
+                .request(
+                    "library.tags.delete",
+                    serde_json::json!({ "name": name, "now_millis": now_ms() }),
+                )
+                .await
+                .map_err(|e| e.to_string()),
+            Writer::Local(e) => e
+                .delete_tag(name, now_ms())
+                .map(|o| serde_json::to_value(o).unwrap_or(serde_json::Value::Null))
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn set_item_tags(
+        &mut self,
+        id: &str,
+        tags: Vec<String>,
+    ) -> Result<serde_json::Value, String> {
+        match self {
+            Writer::Daemon(c) => c
+                .request(
+                    "library.item.tags.set",
+                    serde_json::json!({ "id": id, "tags": tags, "now_millis": now_ms() }),
+                )
+                .await
+                .map_err(|e| e.to_string()),
+            Writer::Local(e) => e
+                .set_item_tags(id, tags, now_ms())
+                .map(|item| serde_json::json!({ "item": item }))
+                .map_err(|e| e.to_string()),
+        }
+    }
+
     async fn attach_pdf(
         &mut self,
         id: &str,
@@ -516,6 +582,29 @@ impl Writer {
                 .map_err(|e| e.to_string()),
         }
     }
+}
+
+/// What `scholara tag` can do.
+#[derive(Subcommand)]
+enum TagAction {
+    /// List tags with colours and live counts. Read-only.
+    List,
+    /// Rename a tag (renaming onto an existing tag merges them).
+    Rename { old: String, new: String },
+    /// Set a tag colour (`#rrggbb`), or `--clear` to remove it.
+    Color {
+        name: String,
+        /// The colour, e.g. `#38bdf8`.
+        hex: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Delete a tag (papers stay).
+    Delete { name: String },
+    /// Add a tag to a paper.
+    Add { id: String, tag: String },
+    /// Remove a tag from a paper.
+    Remove { id: String, tag: String },
 }
 
 /// What `scholara saved-search` can do.
@@ -1125,6 +1214,65 @@ async fn main() {
                 }
             }
         },
+        Cmd::Tag { action } => match action {
+            TagAction::List => {
+                let engine = open_ro_or_exit(&ctx);
+                match engine.list_tags() {
+                    Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
+                    Err(e) => {
+                        eprintln!("tag: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            TagAction::Rename { old, new } => {
+                let mut writer = open_writer(&ctx).await;
+                match writer.update_tag(&old, &new, None).await {
+                    Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
+                    Err(e) => {
+                        eprintln!("tag: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            TagAction::Color { name, hex, clear } => {
+                let color = if clear {
+                    Some(None)
+                } else {
+                    match hex.as_deref() {
+                        Some(h) => Some(Some(h)),
+                        None => {
+                            eprintln!("tag color: give a #rrggbb colour or --clear");
+                            std::process::exit(2);
+                        }
+                    }
+                };
+                let mut writer = open_writer(&ctx).await;
+                match writer.update_tag(&name, &name, color).await {
+                    Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
+                    Err(e) => {
+                        eprintln!("tag: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            TagAction::Delete { name } => {
+                let mut writer = open_writer(&ctx).await;
+                match writer.delete_tag(&name).await {
+                    Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
+                    Err(e) => {
+                        eprintln!("tag: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            TagAction::Add { id, tag } => {
+                tag_add_remove(&ctx, &id, &tag, true).await;
+            }
+            TagAction::Remove { id, tag } => {
+                tag_add_remove(&ctx, &id, &tag, false).await;
+            }
+        },
         Cmd::Attach { id, file } => {
             let mut writer = open_writer(&ctx).await;
             match writer.attach_pdf(&id, &file).await {
@@ -1336,6 +1484,45 @@ fn semantic_search(
     });
     hits.truncate(limit);
     Ok(hits.into_iter().map(|(_, hit)| hit).collect())
+}
+
+/// Add or remove one tag on one paper (CLI `tag add|remove`).
+async fn tag_add_remove(ctx: &Ctx, id: &str, tag: &str, adding: bool) {
+    let engine = open_ro_or_exit(ctx);
+    let item = match engine.get_item(id) {
+        Ok(Some(item)) => item,
+        Ok(None) => {
+            eprintln!("tag: no paper {id}");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("tag: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut tags = item.tags.clone();
+    if adding {
+        if !tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+            tags.push(tag.to_owned());
+        }
+    } else {
+        tags.retain(|t| !t.eq_ignore_ascii_case(tag));
+    }
+    let mut writer = open_writer(ctx).await;
+    match writer.set_item_tags(id, tags).await {
+        Ok(v) => println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "id": id,
+                "tags": v["item"]["tags"],
+            }))
+            .unwrap()
+        ),
+        Err(e) => {
+            eprintln!("tag: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Open the library read-only or exit with the usual hint.
