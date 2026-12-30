@@ -343,6 +343,278 @@ pub struct ItemFilter {
     pub sort: ItemSort,
 }
 
+/// Whether every condition in a saved search must match, or any one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMatchMode {
+    #[default]
+    All,
+    Any,
+}
+
+impl SearchMatchMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Any => "any",
+        }
+    }
+}
+impl std::str::FromStr for SearchMatchMode {
+    type Err = ModelError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "any" => Ok(Self::Any),
+            other => Err(ModelError::InvalidItem(format!(
+                "unknown match mode: {other}"
+            ))),
+        }
+    }
+}
+
+/// A field a saved-search condition can test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchField {
+    Title,
+    Creator,
+    Tag,
+    Collection,
+    ItemType,
+    Year,
+    Doi,
+    Container,
+    Publisher,
+    Abstract,
+    Favorite,
+    Unfiled,
+    HasPdf,
+    ReadingStatus,
+    Priority,
+    Retracted,
+}
+impl SearchField {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Creator => "creator",
+            Self::Tag => "tag",
+            Self::Collection => "collection",
+            Self::ItemType => "item_type",
+            Self::Year => "year",
+            Self::Doi => "doi",
+            Self::Container => "container",
+            Self::Publisher => "publisher",
+            Self::Abstract => "abstract",
+            Self::Favorite => "favorite",
+            Self::Unfiled => "unfiled",
+            Self::HasPdf => "has_pdf",
+            Self::ReadingStatus => "reading_status",
+            Self::Priority => "priority",
+            Self::Retracted => "retracted",
+        }
+    }
+}
+impl std::str::FromStr for SearchField {
+    type Err = ModelError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(
+            match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+                "title" => Self::Title,
+                "creator" | "author" => Self::Creator,
+                "tag" => Self::Tag,
+                "collection" => Self::Collection,
+                "item_type" | "type" => Self::ItemType,
+                "year" => Self::Year,
+                "doi" => Self::Doi,
+                "container" | "journal" | "venue" => Self::Container,
+                "publisher" => Self::Publisher,
+                "abstract" => Self::Abstract,
+                "favorite" | "favourite" | "starred" => Self::Favorite,
+                "unfiled" => Self::Unfiled,
+                "has_pdf" | "pdf" | "attachment" => Self::HasPdf,
+                "reading_status" | "status" => Self::ReadingStatus,
+                "priority" => Self::Priority,
+                "retracted" => Self::Retracted,
+                other => {
+                    return Err(ModelError::InvalidItem(format!(
+                        "unknown search field: {other}"
+                    )));
+                }
+            },
+        )
+    }
+}
+
+/// How a saved-search condition compares its field with its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchOperator {
+    Contains,
+    Is,
+    IsNot,
+    StartsWith,
+    GreaterThan,
+    LessThan,
+    IsEmpty,
+    IsNotEmpty,
+}
+impl SearchOperator {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Contains => "contains",
+            Self::Is => "is",
+            Self::IsNot => "is_not",
+            Self::StartsWith => "starts_with",
+            Self::GreaterThan => "greater_than",
+            Self::LessThan => "less_than",
+            Self::IsEmpty => "is_empty",
+            Self::IsNotEmpty => "is_not_empty",
+        }
+    }
+}
+impl std::str::FromStr for SearchOperator {
+    type Err = ModelError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(
+            match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+                "contains" => Self::Contains,
+                "is" | "=" | "equals" => Self::Is,
+                "is_not" | "!=" | "not" => Self::IsNot,
+                "starts_with" => Self::StartsWith,
+                "greater_than" | ">" | "after" => Self::GreaterThan,
+                "less_than" | "<" | "before" => Self::LessThan,
+                "is_empty" | "empty" => Self::IsEmpty,
+                "is_not_empty" | "not_empty" => Self::IsNotEmpty,
+                other => {
+                    return Err(ModelError::InvalidItem(format!(
+                        "unknown search operator: {other}"
+                    )));
+                }
+            },
+        )
+    }
+}
+
+/// One condition of a saved search: `field operator value`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchCondition {
+    pub field: SearchField,
+    pub operator: SearchOperator,
+    #[serde(default)]
+    pub value: String,
+}
+impl SearchCondition {
+    /// Parse the CLI form `field:operator:value` (value may contain `:`).
+    pub fn parse(raw: &str) -> Result<Self, ModelError> {
+        let mut parts = raw.splitn(3, ':');
+        let (Some(field), Some(operator)) = (parts.next(), parts.next()) else {
+            return Err(ModelError::InvalidItem(format!(
+                "condition must be field:operator:value, got: {raw}"
+            )));
+        };
+        Ok(Self {
+            field: field.parse()?,
+            operator: operator.parse()?,
+            value: parts.next().unwrap_or_default().trim().to_owned(),
+        })
+    }
+    pub fn validate(&self) -> Result<(), ModelError> {
+        let needs_value = !matches!(
+            self.operator,
+            SearchOperator::IsEmpty | SearchOperator::IsNotEmpty
+        );
+        if needs_value && self.value.trim().is_empty() {
+            return Err(ModelError::InvalidItem(format!(
+                "{} condition needs a value",
+                self.field.as_str()
+            )));
+        }
+        match self.field {
+            SearchField::Year | SearchField::Priority
+                if needs_value && self.value.trim().parse::<i64>().is_err() =>
+            {
+                Err(ModelError::InvalidItem(format!(
+                    "{} condition needs a number, got: {}",
+                    self.field.as_str(),
+                    self.value
+                )))
+            }
+            SearchField::Favorite
+            | SearchField::Unfiled
+            | SearchField::HasPdf
+            | SearchField::Retracted
+                if needs_value
+                    && !matches!(
+                        self.value.trim().to_ascii_lowercase().as_str(),
+                        "true" | "false" | "yes" | "no" | "1" | "0"
+                    ) =>
+            {
+                Err(ModelError::InvalidItem(format!(
+                    "{} condition needs true or false, got: {}",
+                    self.field.as_str(),
+                    self.value
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A saved search (smart collection): a named set of conditions whose
+/// results are always live — nothing is copied, the query re-runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSearch {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub match_mode: SearchMatchMode,
+    pub conditions: Vec<SearchCondition>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+impl SavedSearch {
+    pub fn new(
+        name: impl Into<String>,
+        match_mode: SearchMatchMode,
+        conditions: Vec<SearchCondition>,
+        now_millis: i64,
+    ) -> Result<Self, ModelError> {
+        let s = Self {
+            id: ulid::Ulid::new().to_string(),
+            name: name.into(),
+            match_mode,
+            conditions,
+            created_at: now_millis,
+            updated_at: now_millis,
+        };
+        s.validate()?;
+        Ok(s)
+    }
+    pub fn validate(&self) -> Result<(), ModelError> {
+        if self.name.trim().is_empty() {
+            return Err(ModelError::InvalidItem("saved search needs a name".into()));
+        }
+        if self.conditions.is_empty() || self.conditions.len() > 20 {
+            return Err(ModelError::InvalidItem(
+                "saved search needs between 1 and 20 conditions".into(),
+            ));
+        }
+        for c in &self.conditions {
+            c.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// A saved search plus its live result count, for the sidebar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSearchSummary {
+    pub saved_search: SavedSearch,
+    pub count: i64,
+}
+
 /// A user collection (folder). `parent_id` builds the tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Collection {

@@ -15,7 +15,7 @@ use scholara_ingest::ZoteroImporter;
 use scholara_ingest::resolvers::{self, Identifier, MetadataEnricher, ResolverBases};
 use scholara_models::{
     AddIdentifierOutcome, Annotation, Attachment, Collection, DomainEvent, Item, ItemFilter,
-    ItemSummary, Note, OpLogEntry, Page, PdfStatus,
+    ItemSort, ItemSummary, Note, OpLogEntry, Page, PdfStatus, SavedSearch, SavedSearchSummary,
 };
 use scholara_sync::{SyncError, Transport};
 use std::path::{Path, PathBuf};
@@ -331,6 +331,65 @@ impl AppEngine {
             hlc: entry.hlc.clone(),
         });
         Ok(entry)
+    }
+
+    /// Insert or replace a saved search (smart collection); broadcasts
+    /// `saved_search.upserted`. The definition syncs through the op log.
+    pub fn upsert_saved_search(
+        &self,
+        search: &SavedSearch,
+        now_millis: i64,
+    ) -> Result<OpLogEntry, CoreError> {
+        let entry = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .upsert_saved_search(search, now_millis)?;
+        let _ = self.events.send(DomainEvent {
+            kind: "saved_search.upserted".into(),
+            entity_id: entry.entity_id.clone(),
+            hlc: entry.hlc.clone(),
+        });
+        Ok(entry)
+    }
+
+    /// Delete a saved search; broadcasts `saved_search.deleted`.
+    pub fn delete_saved_search(&self, id: &str, now_millis: i64) -> Result<OpLogEntry, CoreError> {
+        let entry = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .delete_saved_search(id, now_millis)?;
+        let _ = self.events.send(DomainEvent {
+            kind: "saved_search.deleted".into(),
+            entity_id: entry.entity_id.clone(),
+            hlc: entry.hlc.clone(),
+        });
+        Ok(entry)
+    }
+
+    /// Saved searches with live counts (read).
+    pub fn saved_search_summaries(&self) -> Result<Vec<SavedSearchSummary>, CoreError> {
+        Ok(self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .saved_search_summaries()?)
+    }
+
+    /// One keyset page of a saved search's live results (read).
+    pub fn saved_search_items(
+        &self,
+        id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        sort: ItemSort,
+    ) -> Result<Page<ItemSummary>, CoreError> {
+        let guard = self.db.lock().expect("db mutex poisoned");
+        let search = guard
+            .get_saved_search(id)?
+            .ok_or_else(|| CoreError::Identifier(format!("no saved search {id}")))?;
+        Ok(guard.list_saved_search_items(&search, cursor, limit, sort)?)
     }
 
     /// The groups of records that look like the same paper.

@@ -32,7 +32,7 @@
 
 ## Features
 
-- **Library:** collections, tags, favorites, notes, attachments, duplicate detection, and a trash with restore and permanent delete
+- **Library:** collections, saved searches (smart collections with live results), tags, favorites, notes, attachments, duplicate detection and merge, and a trash with restore and permanent delete
 - **Search:** title, authors, DOI, abstract and tags; local similarity ranking with `search --semantic`
 - **Reading:** built-in PDFium reader with zoom, page jump and highlights
 - **Citing:** BibLaTeX, BibTeX, RIS, CSL-JSON and CSV export with stable keys, carrying journal/volume/issue/pages/publisher/ISBN/ISSN/edition
@@ -41,9 +41,9 @@
 - **Group sync:** shared file, folder, Git repository or WebDAV
 - **Automation:** CLI, single-writer daemon, MCP server (8 tools) and a browser extension
 
-What is missing compared with Zotero — saved searches, duplicate merge,
-full-text search inside PDFs, citation styles, RSS, retraction alerts,
-related items, reading status and more — is mapped honestly in
+What is missing compared with Zotero — full-text search inside PDFs,
+citation styles, RSS, retraction alerts, related items, reading
+status and more — is mapped honestly in
 [`docs/FEATURE_GAP.md`](docs/FEATURE_GAP.md), including good first areas
 for contributors.
 
@@ -409,7 +409,7 @@ This is an **alpha**, not production software:
   transports are still to come.
 - MCP transport is stdio only; there is no Streamable HTTP transport yet.
   The server runs on `rmcp` 2.1 (MCP protocol `2025-11-25`).
-- No RSS feeds, saved searches or plugin support yet — the
+- No RSS feeds or plugin support yet — the
   parts of Zotero that are not a local-first library. The full gap list,
   with impact and effort for contributors, is in
   [`docs/FEATURE_GAP.md`](docs/FEATURE_GAP.md).

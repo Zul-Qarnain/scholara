@@ -11,7 +11,10 @@
 //! conflict with the daemon's writer.
 
 use clap::{Parser, Subcommand};
-use scholara_models::{Collection, Creator, Item, ItemFilter, OpLogEntry, deep_link};
+use scholara_models::{
+    Collection, Creator, Item, ItemFilter, ItemSort, OpLogEntry, SavedSearch, SearchCondition,
+    SearchMatchMode, deep_link,
+};
 // The transports a group can use: a shared folder, a Git repository, a WebDAV server.
 use scholara_sync::Transport;
 use std::path::{Path, PathBuf};
@@ -96,6 +99,9 @@ enum Cmd {
         issn: Option<String>,
         #[arg(long)]
         edition: Option<String>,
+        /// A tag for the item (repeatable, manual add).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
     },
     /// Soft-delete an item: move it to the trash (tombstone + op_log).
     Delete { id: String },
@@ -179,6 +185,12 @@ enum Cmd {
         /// The group's branch — the git transport.
         #[arg(long, default_value = "main")]
         branch: String,
+    },
+    /// Saved searches (smart collections): named conditions, live results.
+    #[command(name = "saved-search")]
+    SavedSearch {
+        #[command(subcommand)]
+        action: SavedSearchAction,
     },
     /// Search the library.
     ///
@@ -388,6 +400,50 @@ impl Writer {
         }
     }
 
+    async fn upsert_saved_search(
+        &mut self,
+        search: &SavedSearch,
+        now_millis: i64,
+    ) -> Result<OpLogEntry, String> {
+        match self {
+            Writer::Daemon(c) => {
+                let v = c
+                    .request(
+                        "library.saved_searches.upsert",
+                        serde_json::json!({"saved_search": search, "now_millis": now_millis}),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_value(v["entry"].clone()).map_err(|e| e.to_string())
+            }
+            Writer::Local(e) => e
+                .upsert_saved_search(search, now_millis)
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn delete_saved_search(
+        &mut self,
+        id: &str,
+        now_millis: i64,
+    ) -> Result<OpLogEntry, String> {
+        match self {
+            Writer::Daemon(c) => {
+                let v = c
+                    .request(
+                        "library.saved_searches.delete",
+                        serde_json::json!({"id": id, "now_millis": now_millis}),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_value(v["entry"].clone()).map_err(|e| e.to_string())
+            }
+            Writer::Local(e) => e
+                .delete_saved_search(id, now_millis)
+                .map_err(|e| e.to_string()),
+        }
+    }
+
     async fn upsert_collection(
         &mut self,
         col: &Collection,
@@ -409,6 +465,38 @@ impl Writer {
                 .map_err(|e| e.to_string()),
         }
     }
+}
+
+/// What `scholara saved-search` can do.
+#[derive(Subcommand)]
+enum SavedSearchAction {
+    /// List saved searches with live counts. Read-only.
+    List,
+    /// Create a saved search.
+    ///
+    /// Conditions are `field:operator:value`, e.g.
+    /// `--condition tag:is:ml --condition year:greater_than:2020`.
+    /// Fields: title, creator, tag, collection, item_type, year, doi,
+    /// container, publisher, abstract, favorite, unfiled, has_pdf,
+    /// reading_status, priority, retracted. Operators: contains, is,
+    /// is_not, starts_with, greater_than, less_than, is_empty,
+    /// is_not_empty.
+    Create {
+        name: String,
+        /// `all` conditions must match, or `any` one of them.
+        #[arg(long = "match", default_value = "all")]
+        match_mode: String,
+        #[arg(long = "condition", required = true)]
+        conditions: Vec<String>,
+    },
+    /// Delete a saved search by id.
+    Delete { id: String },
+    /// The live results of a saved search. Read-only.
+    Items {
+        id: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
 }
 
 /// What `scholara group` can do.
@@ -566,6 +654,7 @@ async fn main() {
             isbn,
             issn,
             edition,
+            tags,
         } => {
             // Magic wand: an explicit --identifier, or --doi with no
             // title, resolves metadata (and the OA PDF) automatically.
@@ -619,6 +708,7 @@ async fn main() {
             item.issn = issn;
             item.edition = edition;
             item.creators = authors.iter().map(|a| parse_author(a)).collect();
+            item.tags = tags;
             let mut writer = open_writer(&ctx).await;
             match writer.upsert_item(&item).await {
                 Ok(entry) => println!(
@@ -909,6 +999,81 @@ async fn main() {
                 }
             }
         }
+        Cmd::SavedSearch { action } => match action {
+            SavedSearchAction::List => {
+                let engine = open_ro_or_exit(&ctx);
+                match engine.saved_search_summaries() {
+                    Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
+                    Err(e) => {
+                        eprintln!("saved-search: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            SavedSearchAction::Create {
+                name,
+                match_mode,
+                conditions,
+            } => {
+                let mode: SearchMatchMode = match match_mode.parse() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("saved-search: {e}");
+                        std::process::exit(2);
+                    }
+                };
+                let mut parsed = Vec::new();
+                for raw in &conditions {
+                    match SearchCondition::parse(raw) {
+                        Ok(c) => parsed.push(c),
+                        Err(e) => {
+                            eprintln!("saved-search: {e}");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                let search = match SavedSearch::new(name, mode, parsed, now_ms()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("saved-search: {e}");
+                        std::process::exit(2);
+                    }
+                };
+                let mut writer = open_writer(&ctx).await;
+                match writer.upsert_saved_search(&search, now_ms()).await {
+                    Ok(entry) => println!(
+                        "{}",
+                        serde_json::json!({"id": search.id, "name": search.name, "hlc": entry.hlc})
+                    ),
+                    Err(e) => {
+                        eprintln!("saved-search: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            SavedSearchAction::Delete { id } => {
+                let mut writer = open_writer(&ctx).await;
+                match writer.delete_saved_search(&id, now_ms()).await {
+                    Ok(entry) => {
+                        println!("{}", serde_json::json!({"deleted": id, "hlc": entry.hlc}))
+                    }
+                    Err(e) => {
+                        eprintln!("saved-search: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            SavedSearchAction::Items { id, limit } => {
+                let engine = open_ro_or_exit(&ctx);
+                match engine.saved_search_items(&id, None, limit, ItemSort::AddedOldest) {
+                    Ok(page) => println!("{}", serde_json::to_string_pretty(&page).unwrap()),
+                    Err(e) => {
+                        eprintln!("saved-search: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        },
         Cmd::Search {
             query,
             semantic,
@@ -1085,6 +1250,18 @@ fn semantic_search(
     });
     hits.truncate(limit);
     Ok(hits.into_iter().map(|(_, hit)| hit).collect())
+}
+
+/// Open the library read-only or exit with the usual hint.
+fn open_ro_or_exit(ctx: &Ctx) -> scholara_core::AppEngine {
+    scholara_core::AppEngine::open_ro(&ctx.db).unwrap_or_else(|e| {
+        eprintln!(
+            "open db {} read-only: {e}\nhint: create it first with `scholara-d --db {}`",
+            ctx.db.display(),
+            ctx.db.display()
+        );
+        std::process::exit(1);
+    })
 }
 
 /// Build the mutation writer: the daemon over IPC, or this process when

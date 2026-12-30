@@ -34,7 +34,8 @@ use gpui_component::scroll::ScrollableElement;
 
 use scholara_models::{
     AddIdentifierOutcome, Annotation, Attachment, Collection, DuplicateGroup, ImportReport, Item,
-    ItemFilter, ItemSort, ItemSummary, ItemType, Note, PdfStatus, SidebarCounts,
+    ItemFilter, ItemSort, ItemSummary, ItemType, Note, PdfStatus, SavedSearch, SavedSearchSummary,
+    SearchCondition, SearchField, SearchMatchMode, SearchOperator, SidebarCounts,
 };
 
 use crate::library::LibraryStore;
@@ -86,7 +87,7 @@ fn settings_panel_h(window_h: f32) -> f32 {
 }
 
 /// Which sidebar scope is active.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
     /// Every non-trashed item.
     All,
@@ -96,6 +97,8 @@ pub enum Scope {
     Unfiled,
     /// Soft-deleted items, waiting to be restored or purged.
     Trash,
+    /// A saved search (smart collection) by id; results are live.
+    SavedSearch(String),
 }
 
 /// The dialog that takes over the workspace while it is open.
@@ -119,6 +122,8 @@ enum Modal {
     ImportZotero,
     /// Confirm permanently deleting one trashed paper.
     PurgePaper,
+    /// Create or edit a saved search.
+    SavedSearch,
 }
 
 /// What a row of the command palette does.
@@ -188,6 +193,7 @@ pub struct ScholaraApp {
     error: Option<String>,
     counts: SidebarCounts,
     collections: Vec<Collection>,
+    saved_searches: Vec<SavedSearchSummary>,
     items: Vec<ItemSummary>,
     /// Keyset cursor for the next page, `None` when the end was reached.
     next_cursor: Option<String>,
@@ -312,6 +318,19 @@ pub struct ScholaraApp {
     collection_error: Option<String>,
     /// The in-flight collection request.
     collection_task: Option<Task<()>>,
+    /// The saved-search form: name, one condition being built, and the
+    /// conditions already staged.
+    saved_search_name: Entity<InputState>,
+    saved_search_value: Entity<InputState>,
+    saved_search_field: SearchField,
+    saved_search_operator: SearchOperator,
+    saved_search_match: SearchMatchMode,
+    saved_search_conditions: Vec<SearchCondition>,
+    /// The saved search being edited, if any (id + created_at).
+    saved_search_editing: Option<(String, i64)>,
+    saved_search_error: Option<String>,
+    saved_search_confirm_delete: bool,
+    saved_search_task: Option<Task<()>>,
     /// The groups of records that look like the same paper.
     duplicate_groups: Vec<DuplicateGroup>,
     /// Whether the duplicate scan has run at least once.
@@ -398,6 +417,9 @@ impl ScholaraApp {
         // reset when the dialog opens again.
         let collection_name =
             cx.new(|cx| InputState::new(window, cx).placeholder("Collection name"));
+        let saved_search_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Saved search name"));
+        let saved_search_value = cx.new(|cx| InputState::new(window, cx).placeholder("Value"));
         // The command palette keeps its own query, highlight and scroll
         // state; the shell only tells it what the rows are.
         let command_state = cx.new(|cx| CommandState::new(window, cx));
@@ -427,6 +449,7 @@ impl ScholaraApp {
             error,
             counts: SidebarCounts::default(),
             collections: Vec::new(),
+            saved_searches: Vec::new(),
             items: Vec::new(),
             next_cursor: None,
             filter: ItemFilter::default(),
@@ -483,6 +506,16 @@ impl ScholaraApp {
             collection_mode: None,
             collection_error: None,
             collection_task: None,
+            saved_search_name,
+            saved_search_value,
+            saved_search_field: SearchField::Title,
+            saved_search_operator: SearchOperator::Contains,
+            saved_search_match: SearchMatchMode::All,
+            saved_search_conditions: Vec::new(),
+            saved_search_editing: None,
+            saved_search_error: None,
+            saved_search_confirm_delete: false,
+            saved_search_task: None,
             duplicate_groups: Vec::new(),
             duplicates_scanned: false,
             duplicate_task: None,
@@ -518,7 +551,9 @@ impl ScholaraApp {
                 // Search looks through the live library; the trash list
                 // is not filtered by it, so typing leaves the trash
                 // instead of showing an unfiltered list under a query.
-                if this.scope == Scope::Trash && this.filter.query.is_some() {
+                if (this.scope == Scope::Trash || matches!(this.scope, Scope::SavedSearch(_)))
+                    && this.filter.query.is_some()
+                {
                     this.scope = Scope::All;
                     this.workspace = Workspace::Library;
                 }
@@ -1210,6 +1245,11 @@ impl ScholaraApp {
             return;
         };
         let filter = self.filter.clone();
+        let saved_id = match &self.scope {
+            Scope::SavedSearch(id) => Some(id.clone()),
+            _ => None,
+        };
+        let sort = self.filter.sort;
 
         let task = cx.spawn(async move |this, cx| {
             // SQLite reads must not block the UI thread.
@@ -1218,21 +1258,26 @@ impl ScholaraApp {
                 .spawn(async move {
                     let counts = store.counts();
                     let collections = store.collections();
-                    let page = store.page(None, PAGE_SIZE, &filter);
+                    let saved = store.saved_searches();
+                    let page = match &saved_id {
+                        Some(id) => store.saved_search_page(id, None, PAGE_SIZE, sort),
+                        None => store.page(None, PAGE_SIZE, &filter),
+                    };
                     // The first trash page rides along: it feeds both
                     // the sidebar count and the trash view, so neither
                     // needs a second round trip to be honest.
                     let trash = store.trash_page(None, PAGE_SIZE);
-                    (counts, collections, page, trash)
+                    (counts, collections, saved, page, trash)
                 })
                 .await;
 
             let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
-                let (counts, collections, page, trash) = result;
-                match (counts, collections, page, trash) {
-                    (Ok(counts), Ok(collections), Ok(page), Ok(trash)) => {
+                let (counts, collections, saved, page, trash) = result;
+                match (counts, collections, saved, page, trash) {
+                    (Ok(counts), Ok(collections), Ok(saved), Ok(page), Ok(trash)) => {
                         this.counts = counts;
                         this.collections = collections;
+                        this.saved_searches = saved;
                         this.items = page.items;
                         this.next_cursor = page.next_cursor;
                         this.trash_count_label =
@@ -1241,10 +1286,11 @@ impl ScholaraApp {
                         this.trash_next_cursor = trash.next_cursor;
                         this.error = None;
                     }
-                    (Err(e), _, _, _)
-                    | (_, Err(e), _, _)
-                    | (_, _, Err(e), _)
-                    | (_, _, _, Err(e)) => {
+                    (Err(e), _, _, _, _)
+                    | (_, Err(e), _, _, _)
+                    | (_, _, Err(e), _, _)
+                    | (_, _, _, Err(e), _)
+                    | (_, _, _, _, Err(e)) => {
                         this.error = Some(e.to_string());
                     }
                 }
@@ -1263,11 +1309,21 @@ impl ScholaraApp {
             return;
         };
         let filter = self.filter.clone();
+        let saved_id = match &self.scope {
+            Scope::SavedSearch(id) => Some(id.clone()),
+            _ => None,
+        };
+        let sort = self.filter.sort;
 
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { store.page(Some(&cursor), PAGE_SIZE, &filter) })
+                .spawn(async move {
+                    match &saved_id {
+                        Some(id) => store.saved_search_page(id, Some(&cursor), PAGE_SIZE, sort),
+                        None => store.page(Some(&cursor), PAGE_SIZE, &filter),
+                    }
+                })
                 .await;
 
             let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
@@ -1315,7 +1371,7 @@ impl ScholaraApp {
 
     /// Switch the library scope (All / Favorites / Unfiled / Trash).
     fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
-        self.scope = scope;
+        self.scope = scope.clone();
         self.workspace = Workspace::Library;
         self.filter.collection_id = None;
         self.filter.tag = None;
@@ -1812,6 +1868,7 @@ impl Render for ScholaraApp {
             Some(Modal::Duplicates) => self.duplicates_modal(entity.clone(), cx),
             Some(Modal::ImportZotero) => self.import_zotero_modal(entity.clone(), cx),
             Some(Modal::PurgePaper) => self.purge_modal(entity.clone(), cx),
+            Some(Modal::SavedSearch) => self.saved_search_modal(entity.clone(), cx),
             None => div()
                 .flex_1()
                 .flex()
@@ -2731,6 +2788,371 @@ impl ScholaraApp {
     ///
     /// Zotero lets a collection be created, renamed and deleted from the
     /// sidebar; this is that dialog. All three go through the daemon.
+    /// Open the saved-search dialog for a new smart collection.
+    fn open_new_saved_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.saved_search_editing = None;
+        self.saved_search_conditions.clear();
+        self.saved_search_match = SearchMatchMode::All;
+        self.saved_search_field = SearchField::Title;
+        self.saved_search_operator = SearchOperator::Contains;
+        self.saved_search_error = None;
+        self.saved_search_confirm_delete = false;
+        self.saved_search_name
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.saved_search_value
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.modal = Some(Modal::SavedSearch);
+        cx.notify();
+    }
+
+    /// Open the saved-search dialog to edit an existing one.
+    fn open_edit_saved_search(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(summary) = self
+            .saved_searches
+            .iter()
+            .find(|s| s.saved_search.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let search = summary.saved_search;
+        self.saved_search_editing = Some((search.id.clone(), search.created_at));
+        self.saved_search_conditions = search.conditions.clone();
+        self.saved_search_match = search.match_mode;
+        self.saved_search_error = None;
+        self.saved_search_confirm_delete = false;
+        self.saved_search_name
+            .update(cx, |state, cx| state.set_value(&search.name, window, cx));
+        self.saved_search_value
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.modal = Some(Modal::SavedSearch);
+        cx.notify();
+    }
+
+    /// Stage the condition currently in the form.
+    fn stage_saved_search_condition(&mut self, cx: &mut Context<Self>) {
+        let value = self
+            .saved_search_value
+            .read_with(cx, |state, _| state.value().to_string());
+        let cond = SearchCondition {
+            field: self.saved_search_field,
+            operator: self.saved_search_operator,
+            value: value.trim().to_owned(),
+        };
+        if let Err(e) = cond.validate() {
+            self.saved_search_error = Some(e.to_string());
+            cx.notify();
+            return;
+        }
+        self.saved_search_conditions.push(cond);
+        self.saved_search_error = None;
+        cx.notify();
+    }
+
+    /// Save the saved search in the dialog through the daemon.
+    fn submit_saved_search(&mut self, cx: &mut Context<Self>) {
+        let name = self
+            .saved_search_name
+            .read_with(cx, |state, _| state.value().to_string());
+        let mut conditions = self.saved_search_conditions.clone();
+        // A condition typed but not staged still counts: the user filled
+        // the row in and pressed Save, so honour it.
+        let pending = self
+            .saved_search_value
+            .read_with(cx, |state, _| state.value().to_string());
+        if conditions.is_empty() && !pending.trim().is_empty() {
+            conditions.push(SearchCondition {
+                field: self.saved_search_field,
+                operator: self.saved_search_operator,
+                value: pending.trim().to_owned(),
+            });
+        }
+        let now = now_millis();
+        let search = match &self.saved_search_editing {
+            Some((id, created_at)) => SavedSearch {
+                id: id.clone(),
+                name: name.trim().to_owned(),
+                match_mode: self.saved_search_match,
+                conditions,
+                created_at: *created_at,
+                updated_at: now,
+            },
+            None => match SavedSearch::new(
+                name.trim().to_owned(),
+                self.saved_search_match,
+                conditions,
+                now,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.saved_search_error = Some(e.to_string());
+                    cx.notify();
+                    return;
+                }
+            },
+        };
+        if let Err(e) = search.validate() {
+            self.saved_search_error = Some(e.to_string());
+            cx.notify();
+            return;
+        }
+        let socket = socket_path();
+        let task = cx.spawn(async move |this, cx| {
+            let result = upsert_saved_search(&socket, &search, now).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                Ok(()) => {
+                    this.status_message = format!("Saved search “{}” saved", search.name);
+                    this.modal = None;
+                    this.scope = Scope::SavedSearch(search.id.clone());
+                    this.workspace = Workspace::Library;
+                    this.reload(cx);
+                }
+                Err(e) => {
+                    this.saved_search_error = Some(format!("Could not save the saved search: {e}"));
+                    cx.notify();
+                }
+            });
+        });
+        self.saved_search_task = Some(task);
+    }
+
+    /// Delete the saved search being edited (two clicks: arm, confirm).
+    fn submit_delete_saved_search(&mut self, cx: &mut Context<Self>) {
+        if !self.saved_search_confirm_delete {
+            self.saved_search_confirm_delete = true;
+            cx.notify();
+            return;
+        }
+        let Some((id, _)) = self.saved_search_editing.clone() else {
+            return;
+        };
+        let socket = socket_path();
+        let now = now_millis();
+        let task = cx.spawn(async move |this, cx| {
+            let result = delete_saved_search(&socket, &id, now).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                Ok(()) => {
+                    this.status_message = "Saved search deleted".into();
+                    this.modal = None;
+                    if this.scope == Scope::SavedSearch(id.clone()) {
+                        this.scope = Scope::All;
+                    }
+                    this.reload(cx);
+                }
+                Err(e) => {
+                    this.saved_search_error =
+                        Some(format!("Could not delete the saved search: {e}"));
+                    cx.notify();
+                }
+            });
+        });
+        self.saved_search_task = Some(task);
+    }
+
+    /// The saved-search dialog: name, match mode, staged conditions and
+    /// one condition builder row (field and operator cycle on click).
+    fn saved_search_modal(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> Div {
+        let editing = self.saved_search_editing.is_some();
+        let field_label = self.saved_search_field.as_str().replace('_', " ");
+        let operator_label = self.saved_search_operator.as_str().replace('_', " ");
+        let match_label = match self.saved_search_match {
+            SearchMatchMode::All => "Match ALL conditions",
+            SearchMatchMode::Any => "Match ANY condition",
+        };
+        let conditions = self
+            .saved_search_conditions
+            .iter()
+            .enumerate()
+            .map(|(idx, cond)| {
+                let remove_entity = entity.clone();
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded_md()
+                    .bg(palette::code_bg())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(11.))
+                            .text_color(palette::text())
+                            .child(format!(
+                                "{} {} {}",
+                                cond.field.as_str().replace('_', " "),
+                                cond.operator.as_str().replace('_', " "),
+                                cond.value
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(format!("saved-cond-remove-{idx}"))
+                            .text_size(px(11.))
+                            .text_color(palette::text_faint())
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(palette::accent()))
+                            .child("✕")
+                            .on_click(move |_, _window, cx| {
+                                remove_entity.update(cx, |this, cx| {
+                                    if idx < this.saved_search_conditions.len() {
+                                        this.saved_search_conditions.remove(idx);
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                    )
+            })
+            .collect::<Vec<_>>();
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(palette::app_bg())
+            .p(px(24.))
+            .child(
+                div()
+                    .id("modal-saved-search")
+                    .w_full()
+                    .max_w(px(560.))
+                    .max_h(px(640.))
+                    .overflow_y_scroll()
+                    .p(px(20.))
+                    .rounded_lg()
+                    .bg(palette::panel_bg())
+                    .border_1()
+                    .border_color(palette::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(if editing {
+                                "Edit saved search"
+                            } else {
+                                "New saved search"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette::text_muted())
+                            .child(
+                                "A smart collection: the conditions re-run live, so papers \
+                                 that start matching appear on their own.",
+                            ),
+                    )
+                    .child(Input::new(&self.saved_search_name).h(px(34.)))
+                    .child(self.action_button(
+                        "btn-saved-match",
+                        match_label,
+                        entity.clone(),
+                        |this, cx| {
+                            this.saved_search_match = match this.saved_search_match {
+                                SearchMatchMode::All => SearchMatchMode::Any,
+                                SearchMatchMode::Any => SearchMatchMode::All,
+                            };
+                            cx.notify();
+                        },
+                    ))
+                    .children(conditions)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(self.action_button(
+                                "btn-saved-field",
+                                &field_label,
+                                entity.clone(),
+                                |this, cx| {
+                                    this.saved_search_field =
+                                        next_search_field(this.saved_search_field);
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.action_button(
+                                "btn-saved-operator",
+                                &operator_label,
+                                entity.clone(),
+                                |this, cx| {
+                                    this.saved_search_operator =
+                                        next_search_operator(this.saved_search_operator);
+                                    cx.notify();
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(Input::new(&self.saved_search_value).h(px(32.))),
+                            )
+                            .child(self.action_button(
+                                "btn-saved-add-cond",
+                                "Add",
+                                entity.clone(),
+                                |this, cx| this.stage_saved_search_condition(cx),
+                            )),
+                    )
+                    .when(self.saved_search_error.is_some(), |this| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .p(px(8.))
+                                .rounded_md()
+                                .bg(palette::code_bg())
+                                .border_1()
+                                .border_color(palette::border())
+                                .text_size(px(11.))
+                                .text_color(palette::text_muted())
+                                .child(self.saved_search_error.clone().unwrap_or_default()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .justify_end()
+                            .when(editing, |this| {
+                                this.child(self.action_button(
+                                    "btn-delete-saved-search",
+                                    if self.saved_search_confirm_delete {
+                                        "Confirm delete"
+                                    } else {
+                                        "Delete"
+                                    },
+                                    entity.clone(),
+                                    |this, cx| this.submit_delete_saved_search(cx),
+                                ))
+                            })
+                            .child(self.action_button(
+                                "btn-cancel-saved-search",
+                                "Cancel",
+                                entity.clone(),
+                                |this, cx| {
+                                    this.modal = None;
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.action_button(
+                                "btn-confirm-saved-search",
+                                "Save",
+                                entity.clone(),
+                                |this, cx| this.submit_saved_search(cx),
+                            )),
+                    ),
+            )
+    }
+
     fn collection_modal(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> Div {
         let mode = self
             .collection_mode
@@ -3888,6 +4310,7 @@ impl ScholaraApp {
                         .child(count),
                 )
                 .on_click(move |_, _window, cx| {
+                    let scope = scope.clone();
                     entity.update(cx, |this, cx| this.set_scope(scope, cx));
                 })
         };
@@ -4206,6 +4629,122 @@ impl ScholaraApp {
             .children(collection_rows)
             .child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .mt(px(14.))
+                    .mb(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(palette::text_faint())
+                            .font_weight(FontWeight::BOLD)
+                            .child("SAVED SEARCHES"),
+                    )
+                    .child({
+                        let add_entity = entity.clone();
+                        div()
+                            .id("btn-new-saved-search")
+                            .w(px(18.))
+                            .h(px(18.))
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.))
+                            .text_color(palette::text_faint())
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(palette::accent()))
+                            .child("+")
+                            .on_click(move |_, window, cx| {
+                                add_entity.update(cx, |this, cx| {
+                                    this.open_new_saved_search(window, cx);
+                                });
+                            })
+                    }),
+            )
+            .children(self.saved_searches.iter().map(|summary| {
+                let entity = entity.clone();
+                let id = summary.saved_search.id.clone();
+                let name = summary.saved_search.name.clone();
+                let active = self.scope == Scope::SavedSearch(id.clone());
+                let edit_entity = entity.clone();
+                let edit_id = id.clone();
+                div()
+                    .id(format!("saved-search-{id}"))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded_md()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .overflow_hidden()
+                    .bg(if active {
+                        palette::card_active_bg()
+                    } else {
+                        gpui::rgba(0x00000000)
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(palette::card_bg()))
+                    .child(
+                        div()
+                            .w(px(16.))
+                            .text_color(palette::text_muted())
+                            .child(crate::icons::search(14.)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(12.))
+                            .text_color(if active {
+                                palette::text()
+                            } else {
+                                palette::text_muted()
+                            })
+                            .truncate()
+                            .child(name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette::text_faint())
+                            .child(summary.count.to_string()),
+                    )
+                    .child(
+                        div()
+                            .id(format!("saved-search-edit-{id}"))
+                            .w(px(16.))
+                            .text_size(px(10.))
+                            .text_color(palette::text_faint())
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(palette::accent()))
+                            .child(crate::icons::pencil(12.))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                edit_entity.update(cx, |this, cx| {
+                                    this.open_edit_saved_search(edit_id.clone(), window, cx);
+                                });
+                            }),
+                    )
+                    .on_click(move |_, _window, cx| {
+                        entity.update(cx, |this, cx| {
+                            if this.scope == Scope::SavedSearch(id.clone()) {
+                                this.set_scope(Scope::All, cx);
+                            } else {
+                                this.filter.collection_id = None;
+                                this.filter.tag = None;
+                                this.filter.favorites = None;
+                                this.filter.unfiled = None;
+                                this.set_scope(Scope::SavedSearch(id.clone()), cx);
+                            }
+                        });
+                    })
+            }))
+            .child(
+                div()
                     .text_size(px(10.))
                     .text_color(palette::text_faint())
                     .font_weight(FontWeight::BOLD)
@@ -4401,12 +4940,18 @@ impl ScholaraApp {
             return self.trash_view(entity);
         }
         let selected_id = self.selected.as_ref().map(|i| i.id.clone());
-        let title = match self.scope {
+        let title = match &self.scope {
             Scope::All => "Library".to_string(),
             Scope::Favorites => "Favorites".to_string(),
             Scope::Unfiled => "Unfiled".to_string(),
             // Handled by `trash_view` above.
             Scope::Trash => "Trash".to_string(),
+            Scope::SavedSearch(id) => self
+                .saved_searches
+                .iter()
+                .find(|s| &s.saved_search.id == id)
+                .map(|s| s.saved_search.name.clone())
+                .unwrap_or_else(|| "Saved search".to_string()),
         };
 
         let cards = self.items.iter().map(|item| {
@@ -5520,6 +6065,66 @@ async fn upsert_collection(socket: &Path, collection: &Collection, now: i64) -> 
         socket,
         "library.collections.upsert",
         serde_json::json!({ "collection": collection, "now_millis": now }),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Cycle to the next saved-search field (the dialog's field picker).
+fn next_search_field(field: SearchField) -> SearchField {
+    use SearchField::*;
+    match field {
+        Title => Creator,
+        Creator => Tag,
+        Tag => Collection,
+        Collection => ItemType,
+        ItemType => Year,
+        Year => Doi,
+        Doi => Container,
+        Container => Publisher,
+        Publisher => Abstract,
+        Abstract => Favorite,
+        Favorite => Unfiled,
+        Unfiled => HasPdf,
+        HasPdf => ReadingStatus,
+        ReadingStatus => Priority,
+        Priority => Retracted,
+        Retracted => Title,
+    }
+}
+
+/// Cycle to the next saved-search operator.
+fn next_search_operator(op: SearchOperator) -> SearchOperator {
+    use SearchOperator::*;
+    match op {
+        Contains => Is,
+        Is => IsNot,
+        IsNot => StartsWith,
+        StartsWith => GreaterThan,
+        GreaterThan => LessThan,
+        LessThan => IsEmpty,
+        IsEmpty => IsNotEmpty,
+        IsNotEmpty => Contains,
+    }
+}
+
+/// Save a saved search through the daemon.
+async fn upsert_saved_search(socket: &Path, search: &SavedSearch, now: i64) -> Result<(), String> {
+    daemon_request(
+        socket,
+        "library.saved_searches.upsert",
+        serde_json::json!({ "saved_search": search, "now_millis": now }),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Delete a saved search through the daemon.
+async fn delete_saved_search(socket: &Path, id: &str, now: i64) -> Result<(), String> {
+    daemon_request(
+        socket,
+        "library.saved_searches.delete",
+        serde_json::json!({ "id": id, "now_millis": now }),
     )
     .await
     .map(|_| ())

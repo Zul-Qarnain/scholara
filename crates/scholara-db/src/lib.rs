@@ -10,7 +10,9 @@ use rusqlite::{
 };
 use scholara_models::{
     Annotation, Attachment, Collection, CollectionCount, Creator, DuplicateGroup, DuplicateMatch,
-    Item, ItemFilter, ItemSort, ItemSummary, Note, OpLogEntry, Page, SidebarCounts, TagCount,
+    Item, ItemFilter, ItemSort, ItemSummary, Note, OpLogEntry, Page, SavedSearch,
+    SavedSearchSummary, SearchCondition, SearchField, SearchMatchMode, SearchOperator,
+    SidebarCounts, TagCount,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
@@ -234,6 +236,14 @@ CREATE TABLE IF NOT EXISTS annotations (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS saved_searches (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    definition TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    hlc TEXT NOT NULL DEFAULT ''
+);
 CREATE INDEX IF NOT EXISTS idx_annotations_item ON annotations(item_id);
 CREATE INDEX IF NOT EXISTS idx_annotations_chunk ON annotations(chunk_id);
 "#;
@@ -381,6 +391,187 @@ fn escape_like(q: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+/// SQL for a saved search's conditions, parameters numbered from `?1`.
+fn saved_search_sql(search: &SavedSearch) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
+    saved_search_sql_from(search, 1)
+}
+
+/// SQL for a saved search's conditions, parameters numbered from
+/// `?start` so it can ride inside a larger query (keyset cursor first).
+/// Every value is a bound parameter — condition text never reaches the
+/// SQL string, so a saved search cannot inject SQL.
+fn saved_search_sql_from(
+    search: &SavedSearch,
+    start: usize,
+) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
+    let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
+    for cond in &search.conditions {
+        parts.push(condition_sql(cond, start + args.len(), &mut args));
+    }
+    let joiner = match search.match_mode {
+        SearchMatchMode::All => " AND ",
+        SearchMatchMode::Any => " OR ",
+    };
+    let joined = if parts.is_empty() {
+        "1 = 0".to_owned()
+    } else {
+        parts
+            .iter()
+            .map(|p| format!("({p})"))
+            .collect::<Vec<_>>()
+            .join(joiner)
+    };
+    (joined, args)
+}
+
+/// One condition as SQL over `items i`, pushing its bound values.
+fn condition_sql(
+    cond: &SearchCondition,
+    start: usize,
+    args: &mut Vec<Box<dyn rusqlite::ToSql>>,
+) -> String {
+    let value = cond.value.trim();
+    // Boolean fields: favorite / unfiled / has-pdf / retracted.
+    let bool_expr: Option<String> = match cond.field {
+        SearchField::Favorite => Some("i.is_favorite".to_owned()),
+        SearchField::Retracted => Some("i.retracted".to_owned()),
+        SearchField::Unfiled => Some(
+            "(NOT EXISTS (SELECT 1 FROM item_collections x WHERE x.item_id = i.id))".to_owned(),
+        ),
+        SearchField::HasPdf => {
+            Some("(EXISTS (SELECT 1 FROM attachments a WHERE a.item_id = i.id))".to_owned())
+        }
+        _ => None,
+    };
+    if let Some(expr) = bool_expr {
+        let want = matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1");
+        let want = if cond.operator == SearchOperator::IsNot {
+            !want
+        } else {
+            want
+        };
+        return format!("{expr} = {}", i64::from(want));
+    }
+    // Numeric fields.
+    if matches!(cond.field, SearchField::Year | SearchField::Priority) {
+        let col = match cond.field {
+            SearchField::Year => "i.year",
+            _ => "i.priority",
+        };
+        return match cond.operator {
+            SearchOperator::IsEmpty => format!("{col} IS NULL"),
+            SearchOperator::IsNotEmpty => format!("{col} IS NOT NULL"),
+            op => {
+                let n: i64 = value.parse().unwrap_or(0);
+                let cmp = match op {
+                    SearchOperator::GreaterThan => ">",
+                    SearchOperator::LessThan => "<",
+                    SearchOperator::IsNot => "!=",
+                    _ => "=",
+                };
+                args.push(Box::new(n));
+                format!("COALESCE({col}, 0) {cmp} ?{}", start)
+            }
+        };
+    }
+    // Relation fields: a condition matches when ANY related row matches
+    // (for IsNot: when NO related row equals the value).
+    let relation: Option<(&str, &str)> = match cond.field {
+        SearchField::Tag => Some((
+            "SELECT 1 FROM item_tags x WHERE x.item_id = i.id AND ",
+            "x.tag",
+        )),
+        SearchField::Creator => Some((
+            "SELECT 1 FROM item_creators ic2 JOIN creators c2 ON c2.id = ic2.creator_id \
+             WHERE ic2.item_id = i.id AND ",
+            "(c2.family_name || ', ' || c2.given_name)",
+        )),
+        SearchField::Collection => Some((
+            "SELECT 1 FROM item_collections x JOIN collections col ON col.id = x.collection_id \
+             WHERE x.item_id = i.id AND ",
+            "col.name",
+        )),
+        _ => None,
+    };
+    if let Some((prefix, col)) = relation {
+        return match cond.operator {
+            SearchOperator::IsEmpty => format!("NOT EXISTS ({prefix}1 = 1)"),
+            SearchOperator::IsNotEmpty => format!("EXISTS ({prefix}1 = 1)"),
+            SearchOperator::IsNot => {
+                args.push(Box::new(value.to_owned()));
+                let n = start;
+                if cond.field == SearchField::Collection {
+                    format!("NOT EXISTS ({prefix}({col} = ?{n} COLLATE NOCASE OR col.id = ?{n}))")
+                } else {
+                    format!("NOT EXISTS ({prefix}{col} = ?{n} COLLATE NOCASE)")
+                }
+            }
+            op => {
+                let (pattern, exact) = text_pattern(op, value);
+                args.push(Box::new(pattern));
+                let n = start;
+                if exact {
+                    if cond.field == SearchField::Collection {
+                        format!("EXISTS ({prefix}({col} = ?{n} COLLATE NOCASE OR col.id = ?{n}))")
+                    } else {
+                        format!("EXISTS ({prefix}{col} = ?{n} COLLATE NOCASE)")
+                    }
+                } else {
+                    format!("EXISTS ({prefix}{col} LIKE ?{n} ESCAPE '\\' COLLATE NOCASE)")
+                }
+            }
+        };
+    }
+    // Plain text columns.
+    let col = match cond.field {
+        SearchField::Title => "i.title",
+        SearchField::ItemType => "i.item_type",
+        SearchField::Doi => "i.doi",
+        SearchField::Container => "i.container_title",
+        SearchField::Publisher => "i.publisher",
+        SearchField::Abstract => "i.abstract_text",
+        SearchField::ReadingStatus => "i.reading_status",
+        _ => "i.title",
+    };
+    match cond.operator {
+        SearchOperator::IsEmpty => format!("({col} IS NULL OR {col} = '')"),
+        SearchOperator::IsNotEmpty => format!("({col} IS NOT NULL AND {col} != '')"),
+        SearchOperator::IsNot => {
+            args.push(Box::new(value.to_owned()));
+            format!("COALESCE({col}, '') != ?{} COLLATE NOCASE", start)
+        }
+        SearchOperator::GreaterThan | SearchOperator::LessThan => {
+            args.push(Box::new(value.to_owned()));
+            let cmp = if cond.operator == SearchOperator::GreaterThan {
+                ">"
+            } else {
+                "<"
+            };
+            format!("COALESCE({col}, '') {cmp} ?{} COLLATE NOCASE", start)
+        }
+        op => {
+            let (pattern, exact) = text_pattern(op, value);
+            args.push(Box::new(pattern));
+            let n = start;
+            if exact {
+                format!("COALESCE({col}, '') = ?{n} COLLATE NOCASE")
+            } else {
+                format!("COALESCE({col}, '') LIKE ?{n} ESCAPE '\\' COLLATE NOCASE")
+            }
+        }
+    }
+}
+
+/// LIKE pattern (or exact value) for a text operator.
+fn text_pattern(op: SearchOperator, value: &str) -> (String, bool) {
+    match op {
+        SearchOperator::Is => (value.to_owned(), true),
+        SearchOperator::StartsWith => (format!("{}%", escape_like(value)), false),
+        _ => (format!("%{}%", escape_like(value)), false),
+    }
 }
 
 /// Normalise a DOI so the same paper always produces the same key.
@@ -585,6 +776,17 @@ impl LibraryDb {
             "ALTER TABLE items ADD COLUMN edition TEXT",
             "ALTER TABLE items ADD COLUMN arxiv_id TEXT",
             "ALTER TABLE items ADD COLUMN pmid TEXT",
+        ] {
+            add_column(&conn, ddl)?;
+        }
+        // v5 migration: reading workflow + retraction flag. Nullable /
+        // defaulted, so alpha.4 libraries upgrade in place.
+        for ddl in [
+            "ALTER TABLE items ADD COLUMN reading_status TEXT NOT NULL DEFAULT 'unread'",
+            "ALTER TABLE items ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE items ADD COLUMN last_read_page INTEGER",
+            "ALTER TABLE items ADD COLUMN retracted INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE items ADD COLUMN retraction_note TEXT",
         ] {
             add_column(&conn, ddl)?;
         }
@@ -1652,6 +1854,58 @@ impl LibraryDb {
                 Ok(true)
             }
             "collections" => {
+                // Delete ops carry {"op": "delete", ...}; anything else is
+                // a full collection snapshot.
+                if entry.op.get("op").and_then(serde_json::Value::as_str) == Some("delete") {
+                    let cur: Option<String> = self
+                        .conn
+                        .query_row(
+                            "SELECT hlc FROM collections WHERE id = ?1",
+                            params![entry.entity_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if cur.as_deref().is_some_and(|h| entry.hlc.as_str() <= h) {
+                        return Ok(false);
+                    }
+                    let tx = self
+                        .conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    tx.execute(
+                        "DELETE FROM item_collections WHERE collection_id = ?1",
+                        params![entry.entity_id],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM collections WHERE id = ?1",
+                        params![entry.entity_id],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+                         VALUES (?1,?2,'collections',?3,?4,?5) ON CONFLICT(hlc) DO NOTHING",
+                        params![
+                            entry.hlc,
+                            entry.node_id,
+                            entry.entity_id,
+                            serde_json::to_string(&entry.op)?,
+                            entry.ts
+                        ],
+                    )?;
+                    tx.commit()?;
+                    self.observe_hlc(&entry.hlc);
+                    return Ok(true);
+                }
+                // An older upsert replayed after a delete must not
+                // resurrect the collection (the delete op is the tombstone).
+                let deleted_after: bool = self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM op_log
+                     WHERE entity = 'collections' AND entity_id = ?1 AND hlc > ?2
+                       AND json_extract(op, '$.op') = 'delete')",
+                    params![entry.entity_id, entry.hlc],
+                    |r| r.get(0),
+                )?;
+                if deleted_after {
+                    return Ok(false);
+                }
                 let col: Collection =
                     serde_json::from_value(entry.op.clone()).map_err(DbError::OpEncode)?;
                 let cur: Option<String> = self
@@ -1677,6 +1931,69 @@ impl LibraryDb {
                 tx.execute(
                     "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts) VALUES (?1,?2,'collections',?3,?4,?5)
                      ON CONFLICT(hlc) DO NOTHING",
+                    params![entry.hlc, entry.node_id, entry.entity_id, op_json, entry.ts],
+                )?;
+                tx.commit()?;
+                self.observe_hlc(&entry.hlc);
+                Ok(true)
+            }
+            "saved_searches" => {
+                let is_delete =
+                    entry.op.get("op").and_then(serde_json::Value::as_str) == Some("delete");
+                let cur: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT hlc FROM saved_searches WHERE id = ?1",
+                        params![entry.entity_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if cur.as_deref().is_some_and(|h| entry.hlc.as_str() <= h) {
+                    return Ok(false);
+                }
+                if !is_delete {
+                    let deleted_after: bool = self.conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM op_log
+                         WHERE entity = 'saved_searches' AND entity_id = ?1 AND hlc > ?2
+                           AND json_extract(op, '$.op') = 'delete')",
+                        params![entry.entity_id, entry.hlc],
+                        |r| r.get(0),
+                    )?;
+                    if deleted_after {
+                        return Ok(false);
+                    }
+                }
+                let op_json = serde_json::to_string(&entry.op)?;
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if is_delete {
+                    tx.execute(
+                        "DELETE FROM saved_searches WHERE id = ?1",
+                        params![entry.entity_id],
+                    )?;
+                } else {
+                    let search: SavedSearch =
+                        serde_json::from_value(entry.op.clone()).map_err(DbError::OpEncode)?;
+                    tx.execute(
+                        "INSERT INTO saved_searches (id, name, definition, created_at, updated_at, hlc)
+                         VALUES (?1,?2,?3,?4,?5,?6)
+                         ON CONFLICT(id) DO UPDATE SET name=excluded.name,
+                           definition=excluded.definition,
+                           updated_at=excluded.updated_at, hlc=excluded.hlc",
+                        params![
+                            search.id,
+                            search.name,
+                            op_json,
+                            search.created_at,
+                            entry.ts,
+                            entry.hlc
+                        ],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+                     VALUES (?1,?2,'saved_searches',?3,?4,?5) ON CONFLICT(hlc) DO NOTHING",
                     params![entry.hlc, entry.node_id, entry.entity_id, op_json, entry.ts],
                 )?;
                 tx.commit()?;
@@ -2335,6 +2652,237 @@ impl LibraryDb {
         Ok(found)
     }
 
+    // ------------------------------------------------------ saved searches
+
+    /// Insert or replace a saved search, appending its op-log row in the
+    /// same transaction so it travels through group sync like collections.
+    pub fn upsert_saved_search(
+        &mut self,
+        search: &SavedSearch,
+        now_millis: i64,
+    ) -> Result<OpLogEntry, DbError> {
+        search
+            .validate()
+            .map_err(|e| DbError::ItemNotFound(e.to_string()))?;
+        let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+        let op_json = serde_json::to_string(search)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO saved_searches (id, name, definition, created_at, updated_at, hlc)
+             VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name,
+               definition=excluded.definition, updated_at=excluded.updated_at,
+               hlc=excluded.hlc",
+            params![
+                search.id,
+                search.name,
+                op_json,
+                search.created_at,
+                now_millis,
+                hlc
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+             VALUES (?1,?2,'saved_searches',?3,?4,?5)",
+            params![hlc, self.node_id, search.id, op_json, ms],
+        )?;
+        tx.commit()?;
+        Ok(OpLogEntry {
+            hlc,
+            node_id: self.node_id.clone(),
+            entity: "saved_searches".to_owned(),
+            entity_id: search.id.clone(),
+            op: serde_json::from_str(&op_json)?,
+            ts: ms,
+        })
+    }
+
+    /// Delete a saved search; the delete op syncs, and its tombstone in
+    /// the op log stops an older upsert resurrecting it on replay.
+    pub fn delete_saved_search(
+        &mut self,
+        id: &str,
+        now_millis: i64,
+    ) -> Result<OpLogEntry, DbError> {
+        let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+        let op_json = serde_json::json!({"op": "delete", "id": id, "at": now_millis}).to_string();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM saved_searches WHERE id = ?1", params![id])?;
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+             VALUES (?1,?2,'saved_searches',?3,?4,?5)",
+            params![hlc, self.node_id, id, op_json, ms],
+        )?;
+        tx.commit()?;
+        Ok(OpLogEntry {
+            hlc,
+            node_id: self.node_id.clone(),
+            entity: "saved_searches".to_owned(),
+            entity_id: id.to_owned(),
+            op: serde_json::from_str(&op_json)?,
+            ts: ms,
+        })
+    }
+
+    /// Every saved search, name order.
+    pub fn list_saved_searches(&self) -> Result<Vec<SavedSearch>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT definition FROM saved_searches ORDER BY name COLLATE NOCASE, id")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
+    }
+
+    /// One saved search by id.
+    pub fn get_saved_search(&self, id: &str) -> Result<Option<SavedSearch>, DbError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT definition FROM saved_searches WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(raw) => Ok(Some(serde_json::from_str(&raw)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Saved searches with live result counts, for the sidebar.
+    pub fn saved_search_summaries(&self) -> Result<Vec<SavedSearchSummary>, DbError> {
+        let mut out = Vec::new();
+        for search in self.list_saved_searches()? {
+            let count = self.saved_search_count(&search)?;
+            out.push(SavedSearchSummary {
+                saved_search: search,
+                count,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Live result count of one saved search.
+    pub fn saved_search_count(&self, search: &SavedSearch) -> Result<i64, DbError> {
+        let (conds, args) = saved_search_sql(search);
+        let sql = format!("SELECT COUNT(*) FROM items i WHERE i.deleted = 0 AND ({conds})");
+        let params_ref: Vec<&dyn rusqlite::ToSql> = args.iter().map(AsRef::as_ref).collect();
+        Ok(self
+            .conn
+            .query_row(&sql, params_ref.as_slice(), |r| r.get(0))?)
+    }
+
+    /// One keyset page of a saved search's live results.
+    pub fn list_saved_search_items(
+        &self,
+        search: &SavedSearch,
+        cursor: Option<&str>,
+        limit: usize,
+        sort: ItemSort,
+    ) -> Result<Page<ItemSummary>, DbError> {
+        let limit = limit.clamp(1, 200);
+        let decoded = decode_cursor(cursor, sort)?;
+        let (cursor_cond, order_by, mut next_idx) = match sort {
+            ItemSort::AddedOldest => ("(?1 IS NULL OR i.id > ?1)".to_owned(), "i.id ASC".to_owned(), 2),
+            ItemSort::AddedNewest => ("(?1 IS NULL OR i.id < ?1)".to_owned(), "i.id DESC".to_owned(), 2),
+            ItemSort::YearNewest => (
+                "(?1 IS NULL OR COALESCE(i.year, 0) < ?1 OR (COALESCE(i.year, 0) = ?1 AND i.id < ?2))"
+                    .to_owned(),
+                "COALESCE(i.year, 0) DESC, i.id DESC".to_owned(),
+                3,
+            ),
+            ItemSort::TitleAz => (
+                "(?1 IS NULL OR i.title COLLATE NOCASE > ?1 OR (i.title COLLATE NOCASE = ?1 AND i.id > ?2))"
+                    .to_owned(),
+                "i.title COLLATE NOCASE ASC, i.id ASC".to_owned(),
+                3,
+            ),
+        };
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        match &decoded {
+            KeyCursor::None => match sort {
+                ItemSort::YearNewest => {
+                    args.push(Box::new(None::<i32>));
+                    args.push(Box::new(None::<String>));
+                }
+                ItemSort::TitleAz => {
+                    args.push(Box::new(None::<String>));
+                    args.push(Box::new(None::<String>));
+                }
+                _ => args.push(Box::new(None::<String>)),
+            },
+            KeyCursor::Id(id) => args.push(Box::new(Some(id.clone()))),
+            KeyCursor::Year(year, id) => {
+                args.push(Box::new(Some(*year)));
+                args.push(Box::new(Some(id.clone())));
+            }
+            KeyCursor::Title(title, id) => {
+                args.push(Box::new(Some(title.clone())));
+                args.push(Box::new(Some(id.clone())));
+            }
+        }
+        let (conds, cond_args) = saved_search_sql_from(search, next_idx);
+        next_idx += cond_args.len();
+        args.extend(cond_args);
+        let sql = format!(
+            "SELECT i.id, i.item_type, i.title, i.year,
+                    COALESCE(GROUP_CONCAT(c.family_name || ', ' || c.given_name, '; ' ORDER BY ic.position), '') AS creators,
+                    i.is_favorite,
+                    COALESCE((SELECT GROUP_CONCAT(t.tag, ', ') FROM item_tags t WHERE t.item_id = i.id), '') AS tags,
+                    i.updated_at, i.container_title
+             FROM items i
+             LEFT JOIN item_creators ic ON ic.item_id = i.id
+             LEFT JOIN creators c ON c.id = ic.creator_id
+             WHERE {cursor_cond} AND i.deleted = 0 AND ({conds})
+             GROUP BY i.id, i.item_type, i.title, i.year, i.is_favorite, i.updated_at, i.container_title
+             ORDER BY {order_by} LIMIT ?{next_idx}"
+        );
+        args.push(Box::new((limit + 1) as i64));
+        let params_ref: Vec<&dyn rusqlite::ToSql> = args.iter().map(AsRef::as_ref).collect();
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_ref.as_slice())?;
+        let mut items = Vec::new();
+        while let Some(r) = rows.next()? {
+            let type_str: String = r.get(1)?;
+            items.push(ItemSummary {
+                id: r.get(0)?,
+                item_type: type_str.parse().expect("ItemType parse is infallible"),
+                title: r.get(2)?,
+                year: r.get(3)?,
+                creators: r.get(4)?,
+                is_favorite: r.get::<_, i64>(5)? != 0,
+                tags: r
+                    .get::<_, String>(6)?
+                    .split(", ")
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                updated_at: r.get(7)?,
+                container_title: r.get(8)?,
+            });
+        }
+        let next_cursor = if items.len() > limit {
+            items.pop();
+            items.last().map(|i| match sort {
+                ItemSort::AddedOldest | ItemSort::AddedNewest => i.id.clone(),
+                ItemSort::YearNewest => format!("{}|{}", i.year.unwrap_or(0), i.id),
+                ItemSort::TitleAz => format!("{}|{}", i.title, i.id),
+            })
+        } else {
+            None
+        };
+        Ok(Page { items, next_cursor })
+    }
+
     /// Live counts for the left sidebar: totals, favourites, unfiled items,
     /// and per-collection / per-tag counts.
     ///
@@ -2631,6 +3179,78 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn saved_searches_are_live_and_sync() {
+        let mut t = TempDb::new();
+        let mut a = sample("Neural Widgets", Some("ml"));
+        a.year = Some(2024);
+        let mut b = sample("Neural Gadgets", Some("ml"));
+        b.year = Some(2019);
+        let mut c = sample("Cooking Widgets", Some("food"));
+        c.year = Some(2024);
+        for it in [&a, &b, &c] {
+            t.db.insert_item(it).unwrap();
+        }
+        let cond = |raw: &str| SearchCondition::parse(raw).unwrap();
+        let recent_ml = SavedSearch::new(
+            "Recent ML",
+            SearchMatchMode::All,
+            vec![cond("tag:is:ml"), cond("year:greater_than:2020")],
+            1_700_000_000_000,
+        )
+        .unwrap();
+        t.db.upsert_saved_search(&recent_ml, 1_700_000_000_001)
+            .unwrap();
+        let summaries = t.db.saved_search_summaries().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].count, 1);
+        let page =
+            t.db.list_saved_search_items(&recent_ml, None, 10, ItemSort::AddedOldest)
+                .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, a.id);
+
+        // Any-mode + a value that looks like SQL injection stays a value.
+        let any = SavedSearch::new(
+            "Any",
+            SearchMatchMode::Any,
+            vec![
+                cond("title:contains:cooking"),
+                cond("title:contains:' OR 1=1 --"),
+            ],
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(t.db.saved_search_count(&any).unwrap(), 1);
+
+        // Live: trashing the match empties the smart collection.
+        t.db.delete_item(&a.id, 1_700_000_000_002).unwrap();
+        assert_eq!(t.db.saved_search_count(&recent_ml).unwrap(), 0);
+        t.db.restore_item(&a.id, 1_700_000_000_003).unwrap();
+        assert_eq!(t.db.saved_search_count(&recent_ml).unwrap(), 1);
+
+        // Sync: ops replay into a fresh library, delete included, and an
+        // older upsert replayed after the delete does not resurrect it.
+        let ops = t.db.read_ops(None, 5000).unwrap();
+        let mut other = TempDb::new();
+        for op in &ops {
+            other.db.replay_op(op).unwrap();
+        }
+        assert_eq!(other.db.list_saved_searches().unwrap().len(), 1);
+        let del =
+            t.db.delete_saved_search(&recent_ml.id, 1_700_000_000_004)
+                .unwrap();
+        assert!(other.db.replay_op(&del).unwrap());
+        assert!(other.db.list_saved_searches().unwrap().is_empty());
+        let stale = ops
+            .iter()
+            .find(|o| o.entity == "saved_searches")
+            .unwrap()
+            .clone();
+        assert!(!other.db.replay_op(&stale).unwrap());
+        assert!(other.db.list_saved_searches().unwrap().is_empty());
     }
 
     #[test]

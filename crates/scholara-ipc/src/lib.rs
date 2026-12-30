@@ -30,7 +30,9 @@ use interprocess::local_socket::{GenericFilePath, ToFsName};
 #[cfg(not(unix))]
 use interprocess::local_socket::{GenericNamespaced, ToNsName};
 use scholara_core::AppEngine;
-use scholara_models::{Annotation, Collection, DomainEvent, Item, ItemFilter, Note};
+use scholara_models::{
+    Annotation, Collection, DomainEvent, Item, ItemFilter, ItemSort, Note, SavedSearch,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -294,6 +296,10 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         "library.note.upsert" => note_upsert_frame(req, engine).await,
         "library.attachment.add" => attachment_add_frame(req, engine).await,
         "library.add_by_identifier" => add_by_identifier_frame(req, engine).await,
+        "library.saved_searches.list"
+        | "library.saved_searches.upsert"
+        | "library.saved_searches.delete"
+        | "library.saved_searches.items" => saved_search_frame(req, engine).await,
         "library.sync.run" => sync_run_frame(req, engine).await,
         _ => Ok(err(
             &req.id,
@@ -670,6 +676,68 @@ async fn add_by_identifier_frame(
             Err(e) => err(&req.id, -32000, e.to_string()),
         },
     )
+}
+
+/// Response frame for the saved-search methods.
+async fn saved_search_frame(
+    req: &RpcRequest,
+    engine: &Arc<AppEngine>,
+) -> Result<Vec<u8>, IpcError> {
+    let eng = Arc::clone(engine);
+    let method = req.method.clone();
+    let params = req.params.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let now = params
+            .get("now_millis")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(now_millis);
+        match method.as_str() {
+            "library.saved_searches.list" => eng
+                .saved_search_summaries()
+                .map(|v| serde_json::json!({"saved_searches": v}))
+                .map_err(|e| e.to_string()),
+            "library.saved_searches.upsert" => {
+                let Some(v) = params.get("saved_search") else {
+                    return Err("need saved_search".into());
+                };
+                let search: SavedSearch =
+                    serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+                eng.upsert_saved_search(&search, now)
+                    .map(|entry| serde_json::json!({"entry": entry, "saved_search": search}))
+                    .map_err(|e| e.to_string())
+            }
+            "library.saved_searches.delete" => {
+                let Some(id) = params.get("id").and_then(Value::as_str) else {
+                    return Err("need id".into());
+                };
+                eng.delete_saved_search(id, now)
+                    .map(|entry| serde_json::json!({"entry": entry, "deleted": id}))
+                    .map_err(|e| e.to_string())
+            }
+            _ => {
+                let Some(id) = params.get("id").and_then(Value::as_str) else {
+                    return Err("need id".into());
+                };
+                let cursor = params.get("cursor").and_then(Value::as_str);
+                let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+                let sort: ItemSort = params
+                    .get("sort")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or_default();
+                eng.saved_search_items(id, cursor, limit, sort)
+                    .map(|page| serde_json::to_value(page).unwrap_or(Value::Null))
+                    .map_err(|e| e.to_string())
+            }
+        }
+    })
+    .await;
+    Ok(match res {
+        Ok(Ok(v)) => ok(&req.id, v),
+        Ok(Err(e)) => err(&req.id, -32000, e),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
 }
 
 /// Response frame for `library.sync.run`.

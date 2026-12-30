@@ -39,7 +39,7 @@ say "Seeding the test library"
   "Attention Is All You Need" --kind preprint --year 2017 \
   --doi 10.48550/arXiv.1706.03762 \
   --author "Vaswani, Ashish" --author "Shazeer, Noam" \
-  --author "Parmar, Niki" --author "Uszkoreit, Jakob" >/dev/null
+  --author "Parmar, Niki" --author "Uszkoreit, Jakob" --tag ml >/dev/null
 "$ROOT/target/release/scholara" --db "$LIB" --standalone add \
   "Attention Is All You Need" --kind preprint --year 2017 \
   --doi 10.48550/arXiv.1706.03762 \
@@ -56,6 +56,9 @@ say "Seeding the test library"
   --author "Kuhn, Thomas S." >/dev/null
 "$ROOT/target/release/scholara" --db "$LIB" --standalone collection \
   "Machine Learning" >/dev/null
+# A saved search with a live count in the sidebar.
+"$ROOT/target/release/scholara" --db "$LIB" --standalone saved-search create \
+  "Recent ML" --condition tag:is:ml --condition year:greater_than:2015 >/dev/null
 # One paper in the trash, so the Trash view shows a real card with its
 # Restore / Delete permanently actions instead of the empty state. The
 # add reply is compact JSON; the id is its first field.

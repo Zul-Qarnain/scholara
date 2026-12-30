@@ -6,6 +6,13 @@ All notable changes to Scholara are documented here, following
 
 ## [Unreleased]
 
+### Added
+- Saved searches (smart collections): named field/operator/value
+  conditions with match-all or match-any, live results and counts in
+  the desktop sidebar, create/edit/delete in the app, and
+  `scholara saved-search list|create|delete|items` on the CLI.
+  Definitions sync through the group op log.
+
 ## [0.1.0-alpha.4] — 2026-12-30
 
 ### Added

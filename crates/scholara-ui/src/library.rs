@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use scholara_db::{DbError, LibraryDb};
 use scholara_models::{
-    Annotation, Attachment, Collection, DuplicateGroup, Item, ItemFilter, ItemSummary, Note, Page,
-    SidebarCounts,
+    Annotation, Attachment, Collection, DuplicateGroup, Item, ItemFilter, ItemSort, ItemSummary,
+    Note, Page, SavedSearchSummary, SidebarCounts,
 };
 
 /// A read-only handle on the library database.
@@ -72,6 +72,27 @@ impl LibraryStore {
         limit: usize,
     ) -> Result<Page<ItemSummary>, DbError> {
         self.with(|db| db.list_trashed_items(cursor, limit))
+    }
+
+    /// Saved searches with live counts, for the sidebar.
+    pub fn saved_searches(&self) -> Result<Vec<SavedSearchSummary>, DbError> {
+        self.with(|db| db.saved_search_summaries())
+    }
+
+    /// One keyset page of a saved search's live results.
+    pub fn saved_search_page(
+        &self,
+        id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        sort: ItemSort,
+    ) -> Result<Page<ItemSummary>, DbError> {
+        self.with(|db| {
+            let search = db
+                .get_saved_search(id)?
+                .ok_or_else(|| DbError::NotFound(format!("saved search {id}")))?;
+            db.list_saved_search_items(&search, cursor, limit, sort)
+        })
     }
 
     /// A full item record, for the inspector.
