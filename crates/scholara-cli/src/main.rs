@@ -255,6 +255,14 @@ enum Cmd {
         #[arg(long)]
         priority: Option<i64>,
     },
+    /// Check CrossRef for retraction/update notices (one paper, or --all).
+    Retractions {
+        id: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
     /// The reading queue: unread/reading papers, priority first.
     Queue {
         #[arg(long, default_value_t = 20)]
@@ -571,6 +579,42 @@ impl Writer {
             Writer::Local(e) => e
                 .set_reading_state(id, status, priority)
                 .map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn check_retractions(
+        &mut self,
+        id: Option<&str>,
+        limit: usize,
+    ) -> Result<serde_json::Value, String> {
+        match self {
+            Writer::Daemon(c) => {
+                if let Some(id) = id {
+                    c.request("library.retraction.check", serde_json::json!({"id": id}))
+                        .await
+                        .map_err(|e| e.to_string())
+                } else {
+                    c.request(
+                        "library.retraction.check_all",
+                        serde_json::json!({"limit": limit}),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+                }
+            }
+            Writer::Local(e) => {
+                if let Some(id) = id {
+                    e.check_retraction(id)
+                        .await
+                        .map(|result| serde_json::json!({"result": result}))
+                        .map_err(|e| e.to_string())
+                } else {
+                    e.check_retractions(limit)
+                        .await
+                        .map(|report| serde_json::json!({"report": report}))
+                        .map_err(|e| e.to_string())
+                }
+            }
         }
     }
 
@@ -1503,6 +1547,20 @@ async fn main() {
                 ),
                 Err(e) => {
                     eprintln!("status: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Retractions { id, all, limit } => {
+            if id.is_none() && !all {
+                eprintln!("retractions: give a paper id or --all");
+                std::process::exit(2);
+            }
+            let mut writer = open_writer(&ctx).await;
+            match writer.check_retractions(id.as_deref(), limit).await {
+                Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
+                Err(e) => {
+                    eprintln!("retractions: {e}");
                     std::process::exit(1);
                 }
             }

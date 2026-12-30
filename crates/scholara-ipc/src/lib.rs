@@ -303,6 +303,9 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         | "library.saved_searches.items" => saved_search_frame(req, engine).await,
         "library.item.update" => item_update_frame(req, engine).await,
         "library.reading.set" | "library.reading.set_page" => reading_frame(req, engine).await,
+        "library.retraction.check" | "library.retraction.check_all" => {
+            retraction_frame(req, engine).await
+        }
         "library.tags.update" | "library.tags.delete" | "library.item.tags.set" => {
             tag_frame(req, engine).await
         }
@@ -787,6 +790,28 @@ async fn reading_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<
         Ok(Ok(())) => ok(&req.id, serde_json::json!({"saved": true})),
         Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
         Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for CrossRef retraction/update checks.
+async fn retraction_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
+    if req.method == "library.retraction.check_all" {
+        let limit = req
+            .params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(100) as usize;
+        return Ok(match engine.check_retractions(limit).await {
+            Ok(report) => ok(&req.id, serde_json::json!({"report": report})),
+            Err(e) => err(&req.id, -32000, e.to_string()),
+        });
+    }
+    let Some(id) = req.params.get("id").and_then(Value::as_str) else {
+        return Ok(bad_params(&req.id, "need id"));
+    };
+    Ok(match engine.check_retraction(id).await {
+        Ok(result) => ok(&req.id, serde_json::json!({"result": result})),
+        Err(e) => err(&req.id, -32000, e.to_string()),
     })
 }
 

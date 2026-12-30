@@ -16,7 +16,8 @@ use scholara_ingest::resolvers::{self, Identifier, MetadataEnricher, ResolverBas
 use scholara_models::{
     AddIdentifierOutcome, Annotation, Attachment, Collection, DomainEvent, FullTextHit,
     IndexReport, Item, ItemFilter, ItemMetadataPatch, ItemSort, ItemSummary, Note, OpLogEntry,
-    Page, PdfStatus, SavedSearch, SavedSearchSummary, TagCount, TagOutcome,
+    Page, PdfStatus, RetractionCheck, RetractionReport, SavedSearch, SavedSearchSummary, TagCount,
+    TagOutcome,
 };
 use scholara_sync::{SyncError, Transport};
 use std::path::{Path, PathBuf};
@@ -716,6 +717,123 @@ impl AppEngine {
             .lock()
             .expect("db mutex poisoned")
             .reading_state(id)?)
+    }
+
+    /// Check one paper's DOI against CrossRef update notices.
+    /// Offline/404/no-DOI preserves the previously recorded state.
+    pub async fn check_retraction(&self, id: &str) -> Result<RetractionCheck, CoreError> {
+        let item = self
+            .get_item(id)?
+            .ok_or_else(|| CoreError::Identifier(format!("no paper {id}")))?;
+        if item.deleted {
+            return Err(CoreError::Identifier("paper is in the trash".into()));
+        }
+        let prior = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .retraction_state(id)?;
+        let (prior_retracted, prior_note, prior_checked) = prior.unwrap_or((false, None, None));
+        let Some(doi) = item.doi.clone().filter(|d| !d.trim().is_empty()) else {
+            return Ok(RetractionCheck {
+                item_id: id.to_owned(),
+                doi: None,
+                checked: false,
+                retracted: prior_retracted,
+                note: prior_note,
+                notices: Vec::new(),
+                checked_at: prior_checked,
+            });
+        };
+        let notices = match self.enricher.retraction_notices(&doi).await {
+            Ok(notices) => notices,
+            Err(_) => {
+                return Ok(RetractionCheck {
+                    item_id: id.to_owned(),
+                    doi: Some(doi),
+                    checked: false,
+                    retracted: prior_retracted,
+                    note: prior_note,
+                    notices: Vec::new(),
+                    checked_at: prior_checked,
+                });
+            }
+        };
+        let retracted = notices
+            .iter()
+            .any(|n| matches!(n.kind.as_str(), "retraction" | "withdrawal"));
+        let note = if notices.is_empty() {
+            None
+        } else {
+            Some(
+                notices
+                    .iter()
+                    .map(|n| {
+                        let mut text = n.kind.replace('_', " ");
+                        if let Some(date) = &n.date {
+                            text.push_str(&format!(" {date}"));
+                        }
+                        if let Some(doi) = &n.notice_doi {
+                            text.push_str(&format!(" (notice DOI {doi})"));
+                        }
+                        if let Some(source) = &n.source {
+                            text.push_str(&format!(" via {source}"));
+                        }
+                        text
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+        };
+        let checked_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        self.db
+            .lock()
+            .expect("db mutex poisoned")
+            .set_retraction_state(id, retracted, note.as_deref(), checked_at)?;
+        let _ = self.events.send(DomainEvent {
+            kind: "item.retraction.updated".into(),
+            entity_id: id.to_owned(),
+            hlc: String::new(),
+        });
+        Ok(RetractionCheck {
+            item_id: id.to_owned(),
+            doi: Some(doi),
+            checked: true,
+            retracted,
+            note,
+            notices,
+            checked_at: Some(checked_at),
+        })
+    }
+
+    /// Check up to `limit` DOI papers, oldest check first.
+    pub async fn check_retractions(&self, limit: usize) -> Result<RetractionReport, CoreError> {
+        let targets = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .list_doi_items(limit)?;
+        let mut report = RetractionReport::default();
+        for (id, _title, _doi) in targets {
+            match self.check_retraction(&id).await {
+                Ok(result) => {
+                    if result.checked {
+                        report.checked += 1;
+                    } else {
+                        report.skipped += 1;
+                    }
+                    if result.retracted {
+                        report.retracted += 1;
+                    }
+                    report.results.push(result);
+                }
+                Err(e) => report.errors.push(format!("{id}: {e}")),
+            }
+        }
+        Ok(report)
     }
 
     /// Exact trash count.

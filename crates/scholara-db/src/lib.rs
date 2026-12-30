@@ -73,6 +73,9 @@ struct HlcState {
 /// on readers is the compile-time single-writer signal (`open_ro` additionally
 /// enforces `query_only`, so a reader fails loudly instead of writing).
 /// One chunk row ready to store: `(idx, text, bbox_json, page, embedding)`.
+/// `(retracted, note, checked_at)` for one paper.
+pub type RetractionState = (bool, Option<String>, Option<i64>);
+
 pub type ChunkRow = (i64, String, String, Option<i32>, Option<[i8; 384]>);
 
 pub struct LibraryDb {
@@ -898,6 +901,7 @@ impl LibraryDb {
             "ALTER TABLE items ADD COLUMN last_read_page INTEGER",
             "ALTER TABLE items ADD COLUMN retracted INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE items ADD COLUMN retraction_note TEXT",
+            "ALTER TABLE items ADD COLUMN retraction_checked_at INTEGER",
         ] {
             add_column(&conn, ddl)?;
         }
@@ -3340,6 +3344,47 @@ impl LibraryDb {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?)
+    }
+
+    /// Record a retraction check result (local derived cache, not synced).
+    pub fn set_retraction_state(
+        &mut self,
+        id: &str,
+        retracted: bool,
+        note: Option<&str>,
+        checked_at: i64,
+    ) -> Result<(), DbError> {
+        let changed = self.conn.execute(
+            "UPDATE items SET retracted = ?2, retraction_note = ?3, retraction_checked_at = ?4 WHERE id = ?1 AND deleted = 0",
+            params![id, i64::from(retracted), note, checked_at],
+        )?;
+        if changed == 0 {
+            return Err(DbError::ItemNotFound(id.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// `(retracted, note, checked_at)` for one paper.
+    pub fn retraction_state(&self, id: &str) -> Result<Option<RetractionState>, DbError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT retracted, retraction_note, retraction_checked_at FROM items WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    /// Live papers with DOIs, oldest check first, for retraction sweeps.
+    pub fn list_doi_items(&self, limit: usize) -> Result<Vec<(String, String, String)>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, doi FROM items WHERE deleted = 0 AND doi IS NOT NULL AND doi != '' ORDER BY COALESCE(retraction_checked_at, 0) ASC, id ASC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.clamp(1, 500) as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     /// Every tag in the vocabulary with its colour and live count.

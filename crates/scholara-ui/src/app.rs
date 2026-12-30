@@ -292,6 +292,8 @@ pub struct ScholaraApp {
     favorite_task: Option<Task<()>>,
     /// The in-flight reading-state update.
     reading_task: Option<Task<()>>,
+    /// The in-flight retraction check.
+    retraction_task: Option<Task<()>>,
     /// The in-flight delete.
     delete_task: Option<Task<()>>,
     /// The loaded page(s) of the trash, most recently trashed first.
@@ -560,6 +562,7 @@ impl ScholaraApp {
             note_task: None,
             favorite_task: None,
             reading_task: None,
+            retraction_task: None,
             delete_task: None,
             trash_items: Vec::new(),
             trash_next_cursor: None,
@@ -1752,6 +1755,52 @@ impl ScholaraApp {
             });
         });
         self.reading_task = Some(task);
+    }
+
+    /// Check the selected paper for CrossRef retraction notices.
+    fn check_retraction(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected.clone() else {
+            return;
+        };
+        if item.doi.as_deref().unwrap_or("").trim().is_empty() {
+            self.status_message =
+                "No DOI recorded, so retraction notices cannot be checked.".into();
+            cx.notify();
+            return;
+        }
+        self.status_message = format!("Checking retraction notices for {}…", item.title);
+        cx.notify();
+        let socket = socket_path();
+        let task = cx.spawn(async move |this, cx| {
+            let result = check_retraction(&socket, &item.id).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                Ok(result) if result.checked && result.retracted => {
+                    this.status_message = format!(
+                        "Retraction notice found: {}",
+                        result.note.unwrap_or_default()
+                    );
+                    this.reload(cx);
+                }
+                Ok(result) if result.checked => {
+                    this.status_message = if result.notices.is_empty() {
+                        "No retraction or update notices found on CrossRef.".into()
+                    } else {
+                        format!("Update notices found: {}", result.note.unwrap_or_default())
+                    };
+                    this.reload(cx);
+                }
+                Ok(_) => {
+                    this.status_message =
+                        "Could not reach CrossRef; previous retraction state kept.".into();
+                    cx.notify();
+                }
+                Err(e) => {
+                    this.status_message = format!("Retraction check failed: {e}");
+                    cx.notify();
+                }
+            });
+        });
+        self.retraction_task = Some(task);
     }
 
     /// Delete the selected paper.
@@ -6566,6 +6615,27 @@ impl ScholaraApp {
                     .child("Retraction notice recorded — check the publisher page before citing."),
             );
         }
+
+        {
+            let entity = entity.clone();
+            body = body.child(
+                div()
+                    .id("btn-check-retraction")
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded_md()
+                    .bg(palette::button_bg())
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(palette::text_muted())
+                    .child("Check retraction notices")
+                    .on_click(move |_, _window, cx| {
+                        entity.update(cx, |this, cx| this.check_retraction(cx));
+                    }),
+            );
+        }
         body = body.child(
             div()
                 .text_size(px(10.))
@@ -7166,6 +7236,20 @@ async fn set_reading_state(
     )
     .await
     .map(|_| ())
+}
+
+/// Check one paper for retraction notices through the daemon.
+async fn check_retraction(
+    socket: &Path,
+    id: &str,
+) -> Result<scholara_models::RetractionCheck, String> {
+    let value = daemon_request(
+        socket,
+        "library.retraction.check",
+        serde_json::json!({"id": id}),
+    )
+    .await?;
+    serde_json::from_value(value["result"].clone()).map_err(|e| e.to_string())
 }
 
 /// Delete a paper (move it to the trash).

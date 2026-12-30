@@ -34,6 +34,7 @@
 
 - **Library:** collections, saved searches (smart collections with live results), coloured tags with rename/merge/delete, favorites, notes, attachments, duplicate detection and merge, and a trash with restore and permanent delete
 - **Search:** title, authors, DOI, abstract and tags, plus full-text passage search inside indexed PDFs (page + snippet) in the app, `search --full-text`, and MCP; local similarity ranking with `search --semantic`
+- **Safety:** CrossRef retraction/update checks with a Retracted view and warnings before citing
 - **Reading:** priority reading queue (unread/reading/read + priority 0-3), built-in PDFium reader with zoom, page jump, highlights and remembered last-read page
 - **Citing:** BibLaTeX, BibTeX, RIS, CSL-JSON and CSV export with stable keys, carrying journal/volume/issue/pages/publisher/ISBN/ISSN/edition
 - **Migration:** Zotero import (items, creators, tags, PDFs); BibTeX and RIS import from the CLI
@@ -42,7 +43,7 @@
 - **Automation:** CLI, single-writer daemon, MCP server (9 tools) and a browser extension
 
 What is missing compared with Zotero — citation styles, RSS,
-retraction alerts, related items and more — is
+related items and more — is
 mapped honestly in
 [`docs/FEATURE_GAP.md`](docs/FEATURE_GAP.md), including good first areas
 for contributors.

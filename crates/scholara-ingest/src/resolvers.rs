@@ -11,7 +11,7 @@
 //! that worked offline keeps working offline.
 
 use super::IngestError;
-use scholara_models::{Creator, Item, ItemType};
+use scholara_models::{Creator, Item, ItemType, RetractionNotice};
 use serde_json::Value;
 
 fn creator_id() -> String {
@@ -766,6 +766,14 @@ impl MetadataEnricher {
         find_oa_pdf(&self.client, &self.bases, id, item).await
     }
 
+    /// CrossRef update notices for a DOI (`message.updated-by`).
+    pub async fn retraction_notices(
+        &self,
+        doi: &str,
+    ) -> Result<Vec<RetractionNotice>, IngestError> {
+        fetch_crossref_updates(&self.client, &self.bases.crossref, doi).await
+    }
+
     /// Download and validate a PDF (magic bytes + size cap).
     pub async fn download_pdf(&self, url: &str) -> Result<Vec<u8>, IngestError> {
         download_pdf(&self.client, url, MAX_PDF_BYTES).await
@@ -781,6 +789,114 @@ impl MetadataEnricher {
         merge_missing(item, resolved);
         true
     }
+}
+
+/// Normalise a CrossRef update type.
+fn notice_kind(raw: &str) -> String {
+    match raw
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['-', ' '], "_")
+        .as_str()
+    {
+        "retraction" | "retracted" => "retraction".into(),
+        "withdrawal" | "withdrawn" | "removal" => "withdrawal".into(),
+        "expression_of_concern" | "concern" => "expression_of_concern".into(),
+        "correction" | "corrigendum" | "erratum" => "correction".into(),
+        "reinstatement" | "reinstated" => "reinstatement".into(),
+        other => other.to_owned(),
+    }
+}
+
+/// Parse `message.updated-by` from a CrossRef work record.
+///
+/// This is the field on the *original* paper. `update-to` lives on the
+/// notice and points back, so it is deliberately ignored here.
+/// Duplicate publisher/Retraction-Watch entries for the same notice
+/// collapse by `(kind, notice_doi)`.
+#[must_use]
+pub fn parse_crossref_updates(work: &Value) -> Vec<RetractionNotice> {
+    let message = work.get("message").unwrap_or(work);
+    let Some(entries) = message.get("updated-by").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out: Vec<RetractionNotice> = Vec::new();
+    for entry in entries {
+        let kind = notice_kind(
+            entry
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("update"),
+        );
+        let notice_doi = entry
+            .get("DOI")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .and_then(non_empty);
+        if out
+            .iter()
+            .any(|n| n.kind == kind && n.notice_doi == notice_doi && notice_doi.is_some())
+        {
+            continue;
+        }
+        let date = entry
+            .get("updated")
+            .and_then(|u| u.get("date-parts"))
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_array)
+            .map(|parts| {
+                let nums: Vec<String> = parts
+                    .iter()
+                    .filter_map(Value::as_i64)
+                    .enumerate()
+                    .map(|(i, n)| {
+                        if i == 0 {
+                            format!("{n:04}")
+                        } else {
+                            format!("{n:02}")
+                        }
+                    })
+                    .collect();
+                nums.join("-")
+            })
+            .and_then(non_empty);
+        out.push(RetractionNotice {
+            kind,
+            notice_doi,
+            label: entry
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .and_then(non_empty),
+            source: entry
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .and_then(non_empty),
+            date,
+        });
+    }
+    out
+}
+
+/// Fetch CrossRef update notices for one DOI. A configured
+/// `SCHOLARA_CONTACT_EMAIL` is sent as the polite-pool `mailto`;
+/// it is never invented.
+pub async fn fetch_crossref_updates(
+    client: &reqwest::Client,
+    base: &str,
+    doi: &str,
+) -> Result<Vec<RetractionNotice>, IngestError> {
+    let mut url = format!("{}/works/{}", base.trim_end_matches('/'), pct_encode(doi));
+    if let Ok(email) = std::env::var("SCHOLARA_CONTACT_EMAIL") {
+        let email = email.trim();
+        if email.contains('@') {
+            url.push_str(&format!("?mailto={}", pct_encode(email)));
+        }
+    }
+    let value = get_json(client, &url).await?;
+    Ok(parse_crossref_updates(&value))
 }
 
 /// Copy every field `item` is missing from `resolved`. Submitted values
@@ -1746,5 +1862,29 @@ mod tests {
             .unwrap();
         assert_eq!(arxiv.source, "arXiv");
         assert!(arxiv.url.ends_with("/1706.03762"));
+    }
+    #[test]
+    fn crossref_updated_by_parses_and_dedupes() {
+        let work = serde_json::json!({"message": {
+            "DOI": "10.1000/example",
+            "updated-by": [
+                {"DOI": "10.1000/notice", "type": "retraction", "label": "Retraction", "source": "publisher", "updated": {"date-parts": [[2024, 3, 5]]}},
+                {"DOI": "10.1000/notice", "type": "retraction", "source": "retraction-watch", "updated": {"date-parts": [[2024, 3, 6]]}},
+                {"DOI": "10.1000/fix", "type": "correction", "source": "publisher", "updated": {"date-parts": [[2023, 1]]}}
+            ],
+            "update-to": [{"DOI": "10.1000/other", "type": "retraction"}]
+        }});
+        let notices = parse_crossref_updates(&work);
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[0].kind, "retraction");
+        assert_eq!(notices[0].notice_doi.as_deref(), Some("10.1000/notice"));
+        assert_eq!(notices[0].date.as_deref(), Some("2024-03-05"));
+        assert_eq!(notices[1].kind, "correction");
+        assert!(
+            parse_crossref_updates(
+                &serde_json::json!({"message": {"update-to": [{"type": "retraction"}]}})
+            )
+            .is_empty()
+        );
     }
 }

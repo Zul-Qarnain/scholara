@@ -822,6 +822,46 @@ pub struct IndexReport {
     pub errors: Vec<String>,
 }
 
+/// One CrossRef update notice attached to a paper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetractionNotice {
+    /// Normalised kind: retraction, withdrawal, expression_of_concern,
+    /// correction, reinstatement, or the raw CrossRef type.
+    pub kind: String,
+    /// DOI of the notice itself, when CrossRef records one.
+    pub notice_doi: Option<String>,
+    /// Human label from CrossRef, when present.
+    pub label: Option<String>,
+    /// Source, e.g. publisher or retraction-watch.
+    pub source: Option<String>,
+    /// Notice date as `YYYY-MM-DD` (partial dates keep known parts).
+    pub date: Option<String>,
+}
+
+/// Result of checking one paper for retraction/update notices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetractionCheck {
+    pub item_id: String,
+    pub doi: Option<String>,
+    /// False when there is no DOI or CrossRef could not be reached;
+    /// prior recorded state is preserved in that case.
+    pub checked: bool,
+    pub retracted: bool,
+    pub note: Option<String>,
+    pub notices: Vec<RetractionNotice>,
+    pub checked_at: Option<i64>,
+}
+
+/// Aggregate result of checking many papers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetractionReport {
+    pub checked: usize,
+    pub retracted: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+    pub results: Vec<RetractionCheck>,
+}
+
 /// Live counts for the left sidebar of the library tree.
 ///
 /// Computed in one round trip so the sidebar never shows counts from
