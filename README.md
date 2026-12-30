@@ -373,8 +373,9 @@ screenshots, then packages the AppImage.
 
 ## Contributing
 
-⭐ **Star this repository before your pull request can merge.** The
-Star Requirement check verifies a public star from the PR author; see
+⭐ If this project helps you, a star ⭐ means a lot and helps others
+find it — please star before merging, thank you! The Star Requirement
+check verifies a public star from the PR author; see
 [`CONTRIBUTING.md`](CONTRIBUTING.md) for how the gate works and when it
 turns green. Looking for something to work on?
 [`docs/FEATURE_GAP.md`](docs/FEATURE_GAP.md) maps what is missing

@@ -2,10 +2,10 @@
 
 ## ⭐ Star Requirement (read this first)
 
-Before your pull request can merge, you must **star this repository**:
-[github.com/Zul-Qarnain/scholara](https://github.com/Zul-Qarnain/scholara)
-— one click on the ⭐ Star button at the top of the repo page. It really
-helps the project, and it is the only "payment" we ask for.
+If this project helps you, a star ⭐ means a lot and helps others find
+it — please [star Zul-Qarnain/scholara](https://github.com/Zul-Qarnain/scholara)
+before merging, thank you! One click on the ⭐ Star button at the top
+of the repo page is all it takes.
 
 How the gate works:
 

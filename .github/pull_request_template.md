@@ -1,7 +1,8 @@
 <!--
 Thanks for contributing to Scholara!
 
-Before your PR can merge, you must star this repository (publicly):
+If this project helps you, a star ⭐ means a lot and helps others find
+it — please star before merging, thank you! (Publicly, please:)
 https://github.com/Zul-Qarnain/scholara
 The "Star Requirement" check enforces this — see CONTRIBUTING.md.
 Issues are never gated; only PR merges are.
@@ -54,7 +55,7 @@ fake placeholder data only. Write "N/A — no UI change" otherwise.
 
 ## Checklist
 
-- [ ] I starred the repo (publicly) — required before this PR can merge; see the Star Requirement in `CONTRIBUTING.md`.
+- [ ] If this project helps you, a star ⭐ means a lot and helps others find it — I have starred Zul-Qarnain/scholara (publicly) before merging, thank you! See the Star Requirement in `CONTRIBUTING.md`.
 - [ ] Clean-room: this PR contains no code, text, or assets copied from Zotero, Rotero, or any AGPL-licensed project.
 - [ ] All example/test/screenshot data is fake placeholder data; no real library contents, PDFs, or credentials are included.
 - [ ] Crate boundary respected: only `crates/scholara-ui` depends on `gpui` / `gpui-component`; other crates still build and test headlessly.
