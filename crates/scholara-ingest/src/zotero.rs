@@ -1,6 +1,8 @@
 //! Zotero interchange import (Spec 01 AT1): reads a `zotero.sqlite` EAV
-//! schema + `storage/` dir into normalized `Item`s, ingests PDF blobs
-//! content-addressed with BLAKE3 dedup, and commits one atomic batch.
+//! schema + `storage/` dir into normalized `Item`s — with the
+//! collection tree, child notes and PDF annotations — ingests PDF
+//! blobs content-addressed with BLAKE3 dedup behind real attachment
+//! rows (so they sync), and commits one atomic batch.
 //!
 //! Defensive by design: table/column presence is probed via `sqlite_master`
 //! and `PRAGMA table_info`, so variant Zotero schemas import what they can
@@ -8,7 +10,7 @@
 
 use super::{ImportReport, IngestError, ZoteroImporter};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use scholara_models::{Creator, Item, ItemType};
+use scholara_models::{Annotation, Creator, Item, ItemType, Note};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -78,6 +80,16 @@ const BLOCK_TAGS: [&str; 8] = ["p", "br", "div", "li", "ul", "ol", "h1", "h2"];
 /// `<` or `>` in ordinary prose that happens to look like a tag is dropped
 /// together with the text between the angle brackets.
 fn html_to_text(raw: &str) -> String {
+    html_to_text_inner(raw, false)
+}
+
+/// Note bodies keep their paragraph breaks: block markup becomes a
+/// blank line instead of collapsing into running prose.
+fn note_to_text(raw: &str) -> String {
+    html_to_text_inner(raw, true)
+}
+
+fn html_to_text_inner(raw: &str, preserve_breaks: bool) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(start) = rest.find('<') {
@@ -103,7 +115,7 @@ fn html_to_text(raw: &str) -> String {
             .unwrap_or("")
             .to_ascii_lowercase();
         if BLOCK_TAGS.contains(&name.as_str()) {
-            out.push(' ');
+            out.push(if preserve_breaks { '\n' } else { ' ' });
         }
         rest = &after[end + 1..];
     }
@@ -142,7 +154,16 @@ fn html_to_text(raw: &str) -> String {
     }
     decoded.push_str(rest);
 
-    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+    if preserve_breaks {
+        decoded
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    } else {
+        decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
 }
 
 /// Collect `(itemID, tag)` rows tolerantly (any row failure skips the row).
@@ -165,12 +186,7 @@ impl ZoteroImporter for ZoteroSqliteImporter {
     where
         Self: Sized,
     {
-        let mut report = ImportReport {
-            items_imported: 0,
-            blobs_deduped: 0,
-            skipped: 0,
-            errors: vec![],
-        };
+        let mut report = ImportReport::default();
         let conn =
             Connection::open_with_flags(zotero_sqlite_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(|e| IngestError::Unsupported(format!("open zotero.sqlite: {e}")))?;
@@ -306,28 +322,73 @@ impl ZoteroImporter for ZoteroSqliteImporter {
             }
         }
 
-        // Collections (+ item links resolved through generated ULIDs).
+        // Collections, tree preserved: `parentCollectionID` (when the
+        // schema carries it) becomes `parent_id`. ULIDs are assigned
+        // up front, then collections upsert parents-first because the
+        // store refuses a parent that does not exist yet. A missing
+        // or cyclic parent degrades that collection to a root and is
+        // reported, never fatal.
         let mut item_cols: HashMap<i64, Vec<String>> = HashMap::new();
         if has_table(&conn, "collections") {
-            let mut col_ids: HashMap<i64, String> = HashMap::new();
-            let col_q = "SELECT collectionID, collectionName FROM collections";
-            if let Ok(mut stmt) = conn.prepare(col_q) {
-                let rows: Vec<(i64, String)> = stmt
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            let parent_expr = if has_column(&conn, "collections", "parentCollectionID") {
+                "parentCollectionID"
+            } else {
+                "NULL"
+            };
+            let col_q =
+                format!("SELECT collectionID, collectionName, {parent_expr} FROM collections");
+            let mut rows: Vec<(i64, String, Option<i64>)> = Vec::new();
+            if let Ok(mut stmt) = conn.prepare(&col_q) {
+                rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                     .map(|it| it.filter_map(Result::ok).collect())
                     .unwrap_or_default();
-                for (cid, name) in rows {
-                    let col = scholara_models::Collection {
-                        id: ulid::Ulid::new().to_string(),
-                        name,
-                        parent_id: None, // v0: tree flattening is out of scope
-                    };
-                    let entry = target_db
-                        .upsert_collection(&col, now_ms())
-                        .map_err(IngestError::Db)?;
-                    let _ = entry;
-                    col_ids.insert(cid, col.id.clone());
+            }
+            let col_ids: HashMap<i64, String> = rows
+                .iter()
+                .map(|(cid, _, _)| (*cid, ulid::Ulid::new().to_string()))
+                .collect();
+            let parent_of: HashMap<i64, Option<i64>> = rows
+                .iter()
+                .map(|(cid, _, parent)| (*cid, *parent))
+                .collect();
+            // Depth by walking parents, bounded so a cycle terminates.
+            let depth = |cid: i64| -> usize {
+                let mut depth = 0;
+                let mut cur = cid;
+                let mut seen = HashSet::new();
+                while let Some(Some(parent)) = parent_of.get(&cur) {
+                    if !seen.insert(cur) || !parent_of.contains_key(parent) {
+                        break;
+                    }
+                    depth += 1;
+                    cur = *parent;
                 }
+                depth
+            };
+            let mut ordered = rows.clone();
+            ordered.sort_by_key(|(cid, _, _)| depth(*cid));
+            let mut stored: HashSet<i64> = HashSet::new();
+            for (cid, name, parent) in &ordered {
+                let parent_id = match parent {
+                    Some(parent) if stored.contains(parent) => col_ids.get(parent).cloned(),
+                    Some(parent) => {
+                        report.errors.push(format!(
+                            "collection {name}: parent {parent} missing or cyclic, imported as top-level"
+                        ));
+                        None
+                    }
+                    None => None,
+                };
+                let col = scholara_models::Collection {
+                    id: col_ids[cid].clone(),
+                    name: name.clone(),
+                    parent_id,
+                };
+                target_db
+                    .upsert_collection(&col, now_ms())
+                    .map_err(IngestError::Db)?;
+                stored.insert(*cid);
             }
             if let Some(link) = table_first_present(
                 &conn,
@@ -383,6 +444,91 @@ impl ZoteroImporter for ZoteroSqliteImporter {
             }
         }
 
+        // Child notes: (note itemID, parent itemID, HTML body).
+        // Standalone notes (no parent) have no home in the model yet
+        // and are reported as skipped below.
+        let mut zotero_notes: Vec<(i64, Option<i64>, String)> = Vec::new();
+        if has_table(&conn, "itemNotes") {
+            let parent_expr = if has_column(&conn, "itemNotes", "parentItemID") {
+                "parentItemID"
+            } else {
+                "NULL"
+            };
+            let q = format!("SELECT itemID, {parent_expr}, note FROM itemNotes");
+            if let Ok(mut stmt) = conn.prepare(&q) {
+                zotero_notes = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, Option<i64>>(1)?,
+                            r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        ))
+                    })
+                    .map(|it| it.filter_map(Result::ok).collect())
+                    .unwrap_or_default();
+            }
+        }
+
+        // PDF annotations: (itemID, parent itemID, text, comment,
+        // colour, page label, position JSON). The parent is normally
+        // the attachment item; it resolves to the attachment's own
+        // parent below. Columns are probed so older schemas import
+        // what they carry.
+        type RawAnnotation = (
+            i64,
+            Option<i64>,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let mut zotero_annotations: Vec<RawAnnotation> = Vec::new();
+        if has_table(&conn, "itemAnnotations") {
+            let expr = |col: &str| {
+                if has_column(&conn, "itemAnnotations", col) {
+                    col.to_string()
+                } else {
+                    "NULL".to_string()
+                }
+            };
+            let q = format!(
+                "SELECT itemID, {}, {}, {}, {}, {}, {} FROM itemAnnotations",
+                expr("parentItemID"),
+                expr("text"),
+                expr("comment"),
+                expr("color"),
+                expr("pageLabel"),
+                expr("position"),
+            );
+            if let Ok(mut stmt) = conn.prepare(&q) {
+                zotero_annotations = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, Option<i64>>(1)?,
+                            r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                        ))
+                    })
+                    .map(|it| it.filter_map(Result::ok).collect())
+                    .unwrap_or_default();
+            }
+        }
+
+        // Note/annotation/attachment item rows are handled by their
+        // own tables below, so the item loop must not also count
+        // them as skipped records.
+        let handled: HashSet<i64> = zotero_notes
+            .iter()
+            .map(|(id, _, _)| *id)
+            .chain(zotero_annotations.iter().map(|(id, _, _, _, _, _, _)| *id))
+            .chain(attachments.keys().copied())
+            .collect();
+
         // Build + commit one atomic batch.
         let mut items = Vec::new();
         for (zid, tname) in &item_rows {
@@ -390,8 +536,10 @@ impl ZoteroImporter for ZoteroSqliteImporter {
                 .get(&tname.parse::<i64>().unwrap_or(-1))
                 .cloned()
                 .unwrap_or_else(|| tname.clone());
-            if tname == "attachment" || tname == "note" {
-                report.skipped += 1;
+            if tname == "attachment" || tname == "note" || tname == "annotation" {
+                if !handled.contains(zid) {
+                    report.skipped += 1;
+                }
                 continue;
             }
             let title = field(*zid, "title").unwrap_or_default();
@@ -443,23 +591,36 @@ impl ZoteroImporter for ZoteroSqliteImporter {
             .map_err(IngestError::Db)?;
         report.items_imported = entries.len();
 
-        // Blobs: storage/<parentKey>/<file> for "storage:file" attachment paths.
         let id_of: HashMap<i64, String> = items
             .iter()
             .map(|(zid, it)| (*zid, it.id.clone()))
             .collect();
+
+        // Attachments: the file lives under storage/<attachmentKey>/
+        // (older layouts used the parent item's key; both are tried,
+        // then a scan). Each file becomes a real attachment row —
+        // filename, blob hash, size, mime in the op log, so it syncs
+        // — plus the item_blobs link the reader/indexer use, exactly
+        // like a manual attach. A bare item_blobs link alone would
+        // never reach a peer.
         for (att_id, files) in &attachments {
             for (parent, path) in files {
                 let rel = path.strip_prefix("storage:").unwrap_or(path);
                 let host_item = parent
                     .and_then(|p| id_of.get(&p))
                     .or_else(|| id_of.get(att_id));
-                let Some(item_id) = host_item else { continue };
+                let Some(item_id) = host_item else {
+                    // Standalone attachment: no parent item to hold it.
+                    report.skipped += 1;
+                    continue;
+                };
                 let mut cand = Vec::new();
-                if let Some(p) = parent.and_then(|p| keys.get(&p)) {
-                    cand.push(zotero_storage_dir.join(p).join(rel));
+                for key_owner in [Some(*att_id), *parent].into_iter().flatten() {
+                    if let Some(k) = keys.get(&key_owner) {
+                        cand.push(zotero_storage_dir.join(k).join(rel));
+                    }
                 }
-                if cand.is_empty()
+                if !cand.iter().any(|f| f.is_file())
                     && let Ok(rd) = std::fs::read_dir(zotero_storage_dir)
                 {
                     for e in rd.filter_map(Result::ok) {
@@ -473,10 +634,29 @@ impl ZoteroImporter for ZoteroSqliteImporter {
                     report.skipped += 1;
                     continue;
                 };
+                let filename = Path::new(rel)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| rel.to_string());
                 match target_db.ingest_blob(&src, storage_root) {
                     Ok((hash, is_new)) => {
                         if !is_new {
                             report.blobs_deduped += 1;
+                        }
+                        let already = target_db
+                            .list_attachments(item_id)
+                            .map(|rows| {
+                                rows.iter().any(|row| {
+                                    row.blob_hash.as_deref() == Some(hash.as_str())
+                                        && row.filename == filename
+                                })
+                            })
+                            .unwrap_or(false);
+                        if !already {
+                            match target_db.insert_attachment(item_id, &hash, &filename) {
+                                Ok(_) => report.attachments_imported += 1,
+                                Err(e) => report.errors.push(format!("attachment {filename}: {e}")),
+                            }
                         }
                         if target_db.link_blob(item_id, &hash).is_err() {
                             report.errors.push(format!("link blob for {item_id}"));
@@ -484,6 +664,102 @@ impl ZoteroImporter for ZoteroSqliteImporter {
                     }
                     Err(e) => report.errors.push(format!("blob {rel}: {e}")),
                 }
+            }
+        }
+
+        // Notes onto their parent items. A note whose parent did not
+        // import (standalone, trashed, title-less) is skipped and
+        // counted, with the reason in the report.
+        for (_note_id, parent, body) in &zotero_notes {
+            let Some(item_id) = parent.and_then(|p| id_of.get(&p)) else {
+                report.skipped += 1;
+                report
+                    .errors
+                    .push("note skipped: no imported parent item".to_string());
+                continue;
+            };
+            let text = note_to_text(body);
+            if text.is_empty() {
+                report.skipped += 1;
+                continue;
+            }
+            let now = now_ms();
+            let note = Note {
+                id: ulid::Ulid::new().to_string(),
+                item_id: item_id.clone(),
+                body: text,
+                created_at: now,
+                updated_at: now,
+            };
+            match target_db.upsert_note(&note) {
+                Ok(_) => report.notes_imported += 1,
+                Err(e) => report.errors.push(format!("note: {e}")),
+            }
+        }
+
+        // Annotations onto the item that owns the PDF: the stated
+        // parent is the attachment item, whose own parent is the
+        // paper. Page/rects come from the position JSON when present
+        // (`pageIndex` is already 0-based, rects are PDF points);
+        // a numeric page label is the fallback (label 1 = page 0).
+        let attachment_parent: HashMap<i64, Option<i64>> = attachments
+            .iter()
+            .map(|(att_id, files)| (*att_id, files.first().and_then(|(parent, _)| *parent)))
+            .collect();
+        for (_ann_id, parent, text, comment, color, page_label, position) in &zotero_annotations {
+            let host = parent.and_then(|p| {
+                id_of.get(&p).cloned().or_else(|| {
+                    attachment_parent
+                        .get(&p)
+                        .copied()
+                        .flatten()
+                        .and_then(|grand| id_of.get(&grand).cloned())
+                })
+            });
+            let Some(item_id) = host else {
+                report.skipped += 1;
+                report
+                    .errors
+                    .push("annotation skipped: no imported parent item".to_string());
+                continue;
+            };
+            let (mut page, mut bbox) = (None, "[]".to_string());
+            if let Some(position) = position
+                && let Ok(value) = serde_json::from_str::<serde_json::Value>(position)
+            {
+                page = value
+                    .get("pageIndex")
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(|p| i32::try_from(p).ok());
+                if let Some(rects) = value.get("rects").and_then(serde_json::Value::as_array)
+                    && !rects.is_empty()
+                {
+                    bbox = serde_json::Value::Array(rects.clone()).to_string();
+                }
+            }
+            if page.is_none() {
+                page = page_label
+                    .as_deref()
+                    .and_then(|label| label.trim().parse::<i32>().ok())
+                    .and_then(|label| label.checked_sub(1))
+                    .filter(|p| *p >= 0);
+            }
+            let now = now_ms();
+            let annotation = Annotation {
+                id: ulid::Ulid::new().to_string(),
+                item_id,
+                chunk_id: None,
+                page,
+                bbox,
+                text: text.clone(),
+                note: comment.clone(),
+                color: color.clone().filter(|c| !c.trim().is_empty()),
+                created_at: now,
+                updated_at: now,
+            };
+            match target_db.upsert_annotation(&annotation) {
+                Ok(_) => report.annotations_imported += 1,
+                Err(e) => report.errors.push(format!("annotation: {e}")),
             }
         }
         Ok(report)
@@ -506,20 +782,25 @@ mod tests {
              CREATE TABLE itemCreators(itemID INTEGER, creatorID INTEGER, orderIndex INTEGER);
              CREATE TABLE tags(tagID INTEGER PRIMARY KEY, name TEXT);
              CREATE TABLE itemTags(itemID INTEGER, tagID INTEGER);
-             CREATE TABLE collections(collectionID INTEGER PRIMARY KEY, collectionName TEXT);
+             CREATE TABLE collections(collectionID INTEGER PRIMARY KEY, collectionName TEXT, parentCollectionID INTEGER);
              CREATE TABLE collectionsToItems(collectionID INTEGER, itemID INTEGER);
-             CREATE TABLE itemAttachments(itemID INTEGER PRIMARY KEY, parentItemID INTEGER, path TEXT);",
+             CREATE TABLE itemAttachments(itemID INTEGER PRIMARY KEY, parentItemID INTEGER, path TEXT);
+             CREATE TABLE itemNotes(itemID INTEGER PRIMARY KEY, parentItemID INTEGER, note TEXT, title TEXT);
+             CREATE TABLE itemAnnotations(itemID INTEGER PRIMARY KEY, parentItemID INTEGER, type TEXT, text TEXT, comment TEXT, color TEXT, pageLabel TEXT, position TEXT);",
         )
         .unwrap();
-        conn.execute("INSERT INTO itemTypes VALUES (1, 'journalArticle')", [])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO itemTypes VALUES (1, 'journalArticle'), (2, 'note'), (3, 'attachment'), (4, 'annotation')",
+            [],
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO fields VALUES (1, 'title'), (2, 'date'), (3, 'DOI'), (4, 'abstractNote'), (5, 'publicationTitle'), (6, 'volume'), (7, 'pages'), (8, 'ISSN')",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO items VALUES (10, 1, 'ABC123'), (11, 1, 'DEF456'), (12, 1, 'NOP555')",
+            "INSERT INTO items VALUES (10, 1, 'ABC123'), (11, 1, 'DEF456'), (12, 1, 'NOP555'), (20, 3, 'ATTKEY1'), (21, 3, 'ATTKEY2'), (30, 2, 'NOTEKEY'), (31, 2, 'ORPHANKEY'), (40, 4, 'ANNKEY')",
             [],
         )
         .unwrap();
@@ -537,19 +818,38 @@ mod tests {
             .unwrap();
         conn.execute("INSERT INTO itemTags VALUES (10, 1)", [])
             .unwrap();
-        conn.execute("INSERT INTO collections VALUES (1, 'Thesis')", [])
+        conn.execute(
+            "INSERT INTO collections VALUES (1, 'Thesis', NULL), (2, 'Chapter 1', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO collectionsToItems VALUES (1, 10), (2, 11)", [])
             .unwrap();
-        conn.execute("INSERT INTO collectionsToItems VALUES (1, 10)", [])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO itemNotes VALUES (30, 10, '<p>First para</p><p>Second &amp; more</p>', NULL), (31, NULL, '<p>Standalone</p>', NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO itemAnnotations VALUES (40, 20, 'highlight', 'highlighted text', 'my comment', '#ffd400', '3', '{\"pageIndex\":2,\"rects\":[[10,20,110,32]]}')",
+            [],
+        )
+        .unwrap();
         // Item 11's PDF is byte-identical to item 10's -> dedup hit.
         conn.execute(
             "INSERT INTO itemAttachments VALUES (20, 10, 'storage:paper.pdf'), (21, 11, 'storage:paper.pdf')",
             [],
         )
         .unwrap();
-        std::fs::create_dir_all(storage.join("ABC123")).unwrap();
+        // Item 10's file sits under the attachment's own key (the
+        // real layout); item 11's under the parent item's key.
+        std::fs::create_dir_all(storage.join("ATTKEY1")).unwrap();
         std::fs::create_dir_all(storage.join("DEF456")).unwrap();
-        std::fs::write(storage.join("ABC123").join("paper.pdf"), b"%PDF-same-bytes").unwrap();
+        std::fs::write(
+            storage.join("ATTKEY1").join("paper.pdf"),
+            b"%PDF-same-bytes",
+        )
+        .unwrap();
         std::fs::write(storage.join("DEF456").join("paper.pdf"), b"%PDF-same-bytes").unwrap();
         // Item 12 has no title row -> skipped.
     }
@@ -571,7 +871,9 @@ mod tests {
         // 2 items imported (12 title-less skipped), 1 blob stored + 1 dedup hit.
         assert_eq!(report.items_imported, 2);
         assert_eq!(report.blobs_deduped, 1);
-        assert!(report.errors.is_empty());
+        // The standalone note is the only thing that cannot come across.
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(report.errors[0].contains("note skipped"));
 
         let f = scholara_models::ItemFilter::default();
         let page = db.list_items_keyset(None, 10, &f).unwrap();
@@ -632,6 +934,80 @@ mod tests {
             .expect("Cooking Basics imported");
         let full = db.get_item(&cooking.id).unwrap().unwrap();
         assert_eq!(full.abstract_text, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imports_tree_notes_annotations_and_attachment_rows() {
+        let dir = std::env::temp_dir().join(format!("scholara-zotero-{}", ulid::Ulid::new()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zdb = dir.join("zotero.sqlite");
+        let storage = dir.join("storage");
+        fixture(&zdb, &storage);
+
+        let target = dir.join("library.sqlite");
+        let blobs = dir.join("blobs");
+        let mut db = scholara_db::LibraryDb::open_rw(&target).unwrap();
+        let report = ZoteroSqliteImporter::import(&zdb, &storage, &mut db, &blobs).unwrap();
+        assert_eq!(report.notes_imported, 1);
+        assert_eq!(report.annotations_imported, 1);
+        assert_eq!(report.attachments_imported, 2);
+
+        // Collection tree: "Chapter 1" sits under "Thesis".
+        let collections = db.list_collections().unwrap();
+        assert_eq!(collections.len(), 2);
+        let thesis = collections.iter().find(|c| c.name == "Thesis").unwrap();
+        let chapter = collections.iter().find(|c| c.name == "Chapter 1").unwrap();
+        assert_eq!(thesis.parent_id, None);
+        assert_eq!(chapter.parent_id.as_deref(), Some(thesis.id.as_str()));
+
+        let f = scholara_models::ItemFilter::default();
+        let page = db.list_items_keyset(None, 10, &f).unwrap();
+        let dl = page
+            .items
+            .iter()
+            .find(|s| s.title == "Deep Learning")
+            .expect("Deep Learning imported");
+        let cooking = page
+            .items
+            .iter()
+            .find(|s| s.title == "Cooking Basics")
+            .expect("Cooking Basics imported");
+        // Item membership follows the tree links.
+        assert_eq!(
+            db.get_item(&dl.id).unwrap().unwrap().collections,
+            vec![thesis.id.clone()]
+        );
+        assert_eq!(
+            db.get_item(&cooking.id).unwrap().unwrap().collections,
+            vec![chapter.id.clone()]
+        );
+
+        // Child note: HTML stripped, paragraph break kept.
+        let notes = db.list_notes(&dl.id).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].body, "First para\n\nSecond & more");
+
+        // Annotation resolved through its attachment to the paper,
+        // with page (0-based), text, comment, colour and rects.
+        let annotations = db.list_annotations(&dl.id).unwrap();
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0].page, Some(2));
+        assert_eq!(annotations[0].text, "highlighted text");
+        assert_eq!(annotations[0].note, "my comment");
+        assert_eq!(annotations[0].color.as_deref(), Some("#ffd400"));
+        assert_eq!(annotations[0].bbox, "[[10,20,110,32]]");
+
+        // Attachment rows (syncable), not just blob links.
+        for item in [dl, cooking] {
+            let rows = db.list_attachments(&item.id).unwrap();
+            assert_eq!(rows.len(), 1, "attachment row for {}", item.title);
+            assert_eq!(rows[0].filename, "paper.pdf");
+            assert!(rows[0].blob_hash.is_some());
+            assert_eq!(rows[0].blob_size, Some(15));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

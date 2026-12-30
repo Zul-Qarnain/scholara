@@ -7,6 +7,29 @@ All notable changes to Scholara are documented here, following
 ## [Unreleased]
 
 ### Added
+- **CSL-JSON and CSV import; Zotero import keeps the tree, notes and
+  annotations.** `scholara import file.json` / `file.csv` (auto-detected,
+  or `--format csl-json|csv`) round-trips Scholara's own CSL-JSON/CSV
+  exports and reads common variants (CSL type/author/editor/issued
+  date-parts/container/volume/issue/page/publisher/ISBN/ISSN/DOI/URL/
+  abstract/keyword; CSV header aliases, quoted fields, `;`/`|`/`and`
+  creators, tag splitting). Malformed CSV rows and title-less CSL
+  records are reported and skipped, never fatal; duplicates — within
+  the file or already in the library, by DOI, then ISBN, then
+  normalised title — are skipped for every import format, so
+  re-importing a file is a no-op. CSV collection ids this library
+  does not know are dropped and counted. The Zotero importer now
+  preserves the collection tree (`parentCollectionID` → `parent_id`,
+  parents first; a missing/cyclic parent degrades to top-level with a
+  report line), imports child notes (HTML to text, paragraph breaks
+  kept; standalone notes are reported as skipped) and PDF annotations
+  (text, comment, colour, 0-based page and rects from the position
+  JSON, resolved through their attachment to the paper), and creates
+  real attachment rows — filename/hash/size/mime in the op log, so
+  imported files sync — instead of bare blob links. Attachment files
+  are looked up under the attachment's own storage key first, then
+  the parent item's. The import report counts notes, annotations and
+  attachment rows brought across.
 - **PDF reader depth (issues #8, #9, #22).** Highlights are real
   end to end: click/drag extracted lines (Shift-click extends) to
   select a passage, pick one of five colours, and Highlight saves

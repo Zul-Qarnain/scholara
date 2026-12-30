@@ -262,14 +262,19 @@ enum Cmd {
         /// Paper ids to include (default: the whole library).
         ids: Vec<String>,
     },
-    /// Import items from a BibTeX (.bib) or RIS (.ris) file.
+    /// Import items from a BibTeX (.bib), RIS (.ris), CSL-JSON
+    /// (.json) or CSV (.csv) file.
     ///
-    /// Mutations route through the daemon like `add` does; pass
-    /// `--standalone` only when no daemon is running.
+    /// Records the library already holds (matched by DOI, then ISBN,
+    /// then normalised title) are skipped, not duplicated; malformed
+    /// CSV rows / CSL records are reported and skipped. Mutations
+    /// route through the daemon like `add` does; pass `--standalone`
+    /// only when no daemon is running.
     Import {
-        /// The .bib or .ris file to import.
+        /// The .bib, .ris, .json or .csv file to import.
         file: PathBuf,
-        /// `bibtex` or `ris`; default: guessed from the file extension.
+        /// `bibtex`, `ris`, `csl-json` or `csv`; default: guessed
+        /// from the file extension.
         #[arg(long)]
         format: Option<String>,
     },
@@ -422,6 +427,47 @@ impl Writer {
                 serde_json::from_value(v).map_err(|e| e.to_string())
             }
             Writer::Local(e) => e.upsert_item(item).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// The record this library already holds for `item`, if any:
+    /// `(id, title, matched_on)` by DOI/ISBN/arXiv/PMID/title.
+    async fn find_duplicate(
+        &mut self,
+        item: &Item,
+    ) -> Result<Option<(String, String, String)>, String> {
+        match self {
+            Writer::Daemon(c) => {
+                let v = c
+                    .request(
+                        "library.duplicates.check",
+                        serde_json::json!({ "item": item }),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                match v.get("duplicate") {
+                    Some(serde_json::Value::Null) | None => Ok(None),
+                    Some(hit) => Ok(Some((
+                        hit["id"].as_str().unwrap_or_default().to_string(),
+                        hit["title"].as_str().unwrap_or_default().to_string(),
+                        hit["matched_on"].as_str().unwrap_or_default().to_string(),
+                    ))),
+                }
+            }
+            Writer::Local(e) => e.find_existing_duplicate(item).map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn list_collections(&mut self) -> Result<Vec<Collection>, String> {
+        match self {
+            Writer::Daemon(c) => {
+                let v = c
+                    .request("library.collections.list", serde_json::json!({}))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_value(v["collections"].clone()).map_err(|e| e.to_string())
+            }
+            Writer::Local(e) => e.list_collections().map_err(|e| e.to_string()),
         }
     }
 
@@ -1710,49 +1756,102 @@ async fn main() {
         // uses (daemon IPC, or this process under `--standalone`).
         Cmd::Import { file, format } => {
             let format = match format {
+                // `json` is accepted as a spelling of csl-json.
+                Some(f) if f == "json" => "csl-json".to_string(),
                 Some(f) => f,
-                None => match file.extension().and_then(|e| e.to_str()) {
+                None => match file
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
                     Some("bib" | "bibtex") => "bibtex".to_string(),
                     Some("ris") => "ris".to_string(),
+                    Some("json") => "csl-json".to_string(),
+                    Some("csv") => "csv".to_string(),
                     _ => {
                         eprintln!(
-                            "cannot guess the format of {}: pass --format bibtex or --format ris",
+                            "cannot guess the format of {}: pass --format bibtex|ris|csl-json|csv",
                             file.display()
                         );
                         std::process::exit(2);
                     }
                 },
             };
-            if !matches!(format.as_str(), "bibtex" | "ris") {
-                eprintln!("unknown format {format}: use bibtex or ris");
+            if !matches!(format.as_str(), "bibtex" | "ris" | "csl-json" | "csv") {
+                eprintln!("unknown format {format}: use bibtex, ris, csl-json or csv");
                 std::process::exit(2);
             }
             let text = std::fs::read_to_string(&file).unwrap_or_else(|e| {
                 eprintln!("import: read {}: {e}", file.display());
                 std::process::exit(1);
             });
-            let items = import_items(&format, &text, now_ms()).unwrap_or_else(|e| {
+            let outcome = import_items(&format, &text, now_ms()).unwrap_or_else(|e| {
                 eprintln!("import: {e}");
                 std::process::exit(1);
             });
+            for error in &outcome.errors {
+                eprintln!("import: skipped {error}");
+            }
             let mut writer = open_writer(&ctx).await;
-            let mut ids = Vec::with_capacity(items.len());
-            for item in &items {
-                match writer.upsert_item(item).await {
+            // A CSV export carries collection ids from the library it
+            // came from; ids this library does not know cannot be
+            // filed (foreign key) and are dropped, counted, reported.
+            let known_collections: std::collections::HashSet<String> =
+                if outcome.items.iter().any(|i| !i.collections.is_empty()) {
+                    match writer.list_collections().await {
+                        Ok(cols) => cols.into_iter().map(|c| c.id).collect(),
+                        Err(e) => {
+                            eprintln!("import: list collections: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                } else {
+                    std::collections::HashSet::new()
+                };
+            let total = outcome.items.len();
+            let mut ids = Vec::with_capacity(total);
+            let mut duplicate_ids = Vec::new();
+            let mut collections_dropped = 0usize;
+            for item in &outcome.items {
+                let mut item = item.clone();
+                let before = item.collections.len();
+                item.collections.retain(|id| known_collections.contains(id));
+                collections_dropped += before - item.collections.len();
+                // Skip records the library already holds (DOI, then
+                // ISBN, then title): re-importing a file is a no-op,
+                // never a second copy. The check runs per item, so
+                // duplicates later in the same file are caught too.
+                match writer.find_duplicate(&item).await {
+                    Ok(Some((existing_id, _, _))) => {
+                        duplicate_ids.push(existing_id);
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!("import: duplicate check: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                match writer.upsert_item(&item).await {
                     Ok(_) => ids.push(item.id.clone()),
                     Err(e) => {
-                        eprintln!(
-                            "import: {} of {} imported, then: {e}",
-                            ids.len(),
-                            items.len()
-                        );
+                        eprintln!("import: {} of {total} imported, then: {e}", ids.len());
                         std::process::exit(1);
                     }
                 }
             }
             println!(
                 "{}",
-                serde_json::json!({"format": format, "imported": ids.len(), "ids": ids})
+                serde_json::json!({
+                    "format": format,
+                    "imported": ids.len(),
+                    "ids": ids,
+                    "duplicates": duplicate_ids.len() + outcome.duplicates_skipped,
+                    "duplicate_ids": duplicate_ids,
+                    "errors": outcome.errors,
+                    "collections_dropped": collections_dropped,
+                })
             );
         }
         Cmd::Collection {
@@ -2605,11 +2704,29 @@ fn export_items(format: &str, items: &[Item]) -> Result<String, String> {
     rendered.map_err(|e| e.to_string())
 }
 
-/// Parse an import file in one of the import formats.
-fn import_items(format: &str, text: &str, now_millis: i64) -> Result<Vec<Item>, String> {
+/// Parse an import file in one of the import formats. BibTeX/RIS are
+/// all-or-nothing; CSL-JSON/CSV report malformed records in the
+/// outcome and import the rest.
+fn import_items(
+    format: &str,
+    text: &str,
+    now_millis: i64,
+) -> Result<scholara_bib::ImportOutcome, String> {
     let parsed = match format {
-        "bibtex" => scholara_bib::import_bibtex(text, now_millis),
-        "ris" => scholara_bib::import_ris(text, now_millis),
+        "bibtex" => {
+            scholara_bib::import_bibtex(text, now_millis).map(|items| scholara_bib::ImportOutcome {
+                items,
+                ..Default::default()
+            })
+        }
+        "ris" => {
+            scholara_bib::import_ris(text, now_millis).map(|items| scholara_bib::ImportOutcome {
+                items,
+                ..Default::default()
+            })
+        }
+        "csl-json" => scholara_bib::import_csl_json(text, now_millis),
+        "csv" => scholara_bib::import_csv(text, now_millis),
         other => return Err(format!("unknown format {other}")),
     };
     parsed.map_err(|e| e.to_string())

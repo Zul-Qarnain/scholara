@@ -121,7 +121,7 @@ the [changelog](../CHANGELOG.md).
 
 1. **The library core is real**: collections, tags, favorites, unfiled,
    a duplicates view, notes, a PDF reader with highlights, Zotero import,
-   BibLaTeX/BibTeX/RIS/CSL-JSON/CSV export, BibTeX/RIS import, trash with
+   BibLaTeX/BibTeX/RIS/CSL-JSON/CSV export, BibTeX/RIS/CSL-JSON/CSV import, trash with
    restore, group sync over file/folder/Git/WebDAV, an MCP server
    (10 tools), APA/MLA/Chicago/IEEE/Vancouver citation rendering, a
    browser extension with DOI/arXiv enrichment, a small
@@ -144,7 +144,7 @@ the [changelog](../CHANGELOG.md).
 4. **Metadata is now editable** in the inspector and CLI, tags can be
    added/removed/renamed/merged/coloured, and related papers can be
    linked. Collections render as a subcollection tree with rollup
-   counts; only the Zotero importer still flattens the tree.
+   counts, and the Zotero importer preserves the tree.
 
 ## Better than Zotero (verified today)
 
@@ -175,7 +175,7 @@ next-step guidance; the contributor list below orders the work.
 | Zotero feature | Scholara status | Evidence | Impact | Effort |
 |---|---|---|---|---|
 | Collections (multi-membership, rename/delete, counts) | done | `item_collections` many-to-many; sidebar create/rename/delete with counts (`scholara-ui`, `scholara-db`) | — | — |
-| Subcollections (tree UI, create under parent, recursive view) | done (importer flattens) | Indented expand/collapse sidebar tree with create-child, rollup/own counts, recursive list + saved-search collection conditions, cycle/missing-parent refusal, delete reparents children, op-log sync; CLI `collection create --parent`, `list|rename|delete`. Zotero importer still flattens the tree | — | — |
+| Subcollections (tree UI, create under parent, recursive view) | done | Indented expand/collapse sidebar tree with create-child, rollup/own counts, recursive list + saved-search collection conditions, cycle/missing-parent refusal, delete reparents children, op-log sync; CLI `collection create --parent`, `list|rename|delete`; Zotero importer preserves the tree | — | — |
 | Tags (add/remove/rename/delete, multi-tag filter, auto-tags) | partial | Add/remove in inspector + `scholara tag add|remove`, rename/merge/delete with op-log sync, saved-search conditions follow renames; multi-tag filter in sidebar (all/any + clear) and CLI (`list --tag a --tag b [--tag-mode any]`); no auto-tags | M | M |
 | Coloured tags (assign colour, number-key toggle, dots in list) | done (no number keys) | Colour swatches in tag dialog + `scholara tag color`; coloured dots in sidebar, coloured chips in list/inspector | — | — |
 | Saved searches (smart collections) | done | `saved_searches` table + op-log sync, sidebar section with live counts/results, create/edit/delete dialog, `scholara saved-search` CLI (`scholara-db`, `scholara-ui`) | — | — |
@@ -217,10 +217,10 @@ next-step guidance; the contributor list below orders the work.
 | Reading status (to-read/read, read position) | done | Unread/reading/read + priority 0-3, priority-ordered Reading Queue sidebar/CLI, card badges, inspector controls, remembered PDF page; status+priority sync as one LWW pair, last-read page stays device-local by design | — | — |
 | Attachments: stored files | done | BLAKE3 content-addressed blob store with deduplication, attach via UI/IPC, open in the reader | — | — |
 | Attachments: linked files / linked URLs, rename-from-metadata, show in folder | missing | Attachments hold only a blob hash and filename; no path or link column | M | S–M |
-| Import from Zotero | partial | Items, creators, tags, collections (flattened), PDF blobs, and rich fields (journal, volume, pages, publisher, ISBN/ISSN, edition) come across; notes and annotations are skipped | H | M |
+| Import from Zotero | done (standalone notes/attachments skipped) | Items, creators, tags, the collection tree, child notes, PDF annotations (text/comment/colour/page/rects), attachment rows + files (syncable), and rich fields (journal, volume, pages, publisher, ISBN/ISSN, edition) come across; standalone notes and parent-less attachments have no home in the model and are reported as skipped | — | — |
 | Import BibTeX/BibLaTeX | done | `import_bibtex` in `scholara-bib`, CLI `scholara import file.bib`; rich fields kept | — | — |
 | Import RIS | done | `import_ris` in `scholara-bib`, CLI `scholara import file.ris`; rich fields kept (SN carries ISBN or ISSN, not both) | — | — |
-| Import other (Mendeley/EndNote/CSL-JSON/CSV) | missing | No importers for these yet; CSL-JSON and CSV are export-only today | L | M |
+| Import CSL-JSON / CSV | done | `import_csl_json` / `import_csv` in `scholara-bib`, CLI `scholara import file.json\|file.csv`; round-trips own exports, header/field variants, malformed rows reported not fatal, duplicates skipped by DOI/ISBN/title. No Mendeley/EndNote-native importers | — | — |
 | Rich item fields (journal, volume, pages, publisher, ISBN, ISSN, edition…) | done | Model + migrated schema + inspector DETAILS + Edit form/`scholara edit` with validation + all importers/exporters + Zotero import | — | — |
 | API (web API / local HTTP API) | partial | Local connector HTTP API (save with embedded-metadata capture + PDF attach, collections/tags picker reads, search/get/delete/export/events) with bearer auth; no notes endpoints and no hosted API | M | M |
 | MCP server | done (beyond Zotero) | 10 tools over stdio on `rmcp` 2.1 (MCP `2025-11-25`), including real chunks + `search_full_text`; caveats: `get_citation_graph` returns no edges yet, `add_paper` is a title stub, no Streamable HTTP transport | — | — |
@@ -262,15 +262,10 @@ including the star requirement for merging.
 
 ### Good first areas (small, self-contained)
 
-- **Zotero import keeps the collection tree** (M, S): subcollections
-  exist everywhere else; the importer still flattens them.
 - **Notes from annotations** (M, S–M): turn a paper's highlights into a
   note. The annotation list already exists in the PDF pane.
 - **Standalone notes** (L, S–M): allow notes that are not attached to
   an item.
-- **CSL-JSON / CSV import** (L, M): export exists for both; importers
-  would round-trip the interchange story. Pure functions over the item
-  model, easy to test with clearly fake example data.
 
 ### Bigger, high-impact work
 

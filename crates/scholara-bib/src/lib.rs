@@ -2,7 +2,7 @@
 //! reference managers speak.
 //!
 //! Export: BibLaTeX ([`export_biblatex`]), BibTeX, RIS, CSL-JSON and CSV.
-//! Import: BibTeX and RIS. Every format carries what the `Item` model
+//! Import: BibTeX, RIS, CSL-JSON and CSV. Every format carries what the `Item` model
 //! holds, including container, volume/issue/pages, publisher,
 //! ISBN/ISSN/edition and arXiv/PMID identifiers.
 //!
@@ -20,7 +20,7 @@ pub use cite::{
     format_citation_numbered_html,
 };
 pub use export::{export_bibtex, export_csl_json, export_csv, export_ris};
-pub use import::{import_bibtex, import_ris};
+pub use import::{ImportOutcome, import_bibtex, import_csl_json, import_csv, import_ris};
 
 use biblatex::{Bibliography, Entry, EntryType, Person};
 use scholara_models::{Item, ItemType};
@@ -408,6 +408,125 @@ mod tests {
         assert_eq!(items[1].item_type, ItemType::Book);
         assert_eq!(items[1].title, "The Widget Book");
         assert_eq!(items[1].year, Some(2020));
+    }
+
+    #[test]
+    fn csl_json_round_trip() {
+        let mut item = full_sample();
+        item.creators.push(Creator {
+            id: "ed".into(),
+            given_name: "Edith".into(),
+            family_name: "Editor".into(),
+            role: "editor".into(),
+        });
+        let text = export_csl_json(std::slice::from_ref(&item)).unwrap();
+        let outcome = import_csl_json(&text, 0).unwrap();
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(outcome.duplicates_skipped, 0);
+        assert_eq!(outcome.items.len(), 1);
+        let back = &outcome.items[0];
+        assert_same_core(&item, back);
+        assert_eq!(back.item_type, ItemType::JournalArticle);
+        assert_eq!(back.date.as_deref(), Some("2024-03-15"));
+        assert_eq!(back.isbn, item.isbn);
+        assert_eq!(back.issn, item.issn);
+        assert_eq!(back.arxiv_id, item.arxiv_id);
+        assert_eq!(back.tags, item.tags);
+        assert_eq!(back.creators.len(), 3);
+        assert_eq!(back.creators[2].role, "editor");
+        assert_eq!(back.creators[2].family_name, "Editor");
+    }
+
+    #[test]
+    fn csl_json_shapes_and_dedupe() {
+        // Fake records: numeric volume, literal creator, literal date,
+        // keyword list, a duplicate DOI, and a title-less record.
+        let text = r#"[
+          {"type":"paper-conference","title":"On Widgets",
+           "author":[{"family":"Doe","given":"Jane"},{"literal":"Plato"}],
+           "issued":{"date-parts":[[2021,5]]},
+           "container-title":"Proc. Widgets","volume":7,"page":"1-9",
+           "DOI":"10.1000/conf.1","keyword":["widgets","gadgets"]},
+          {"type":"book","title":"On Widgets (again)","DOI":"https://doi.org/10.1000/CONF.1"},
+          {"type":"thesis","title":"Widget Thesis","issued":{"literal":"March 2020"}},
+          {"type":"book","author":[{"family":"NoTitle"}]}
+        ]"#;
+        let outcome = import_csl_json(text, 0).unwrap();
+        assert_eq!(outcome.items.len(), 2);
+        assert_eq!(outcome.duplicates_skipped, 1);
+        assert_eq!(outcome.errors.len(), 1);
+        assert!(
+            outcome.errors[0].contains("record 4"),
+            "{:?}",
+            outcome.errors
+        );
+        let first = &outcome.items[0];
+        assert_eq!(first.item_type, ItemType::ConferencePaper);
+        assert_eq!(first.volume.as_deref(), Some("7"));
+        assert_eq!(first.date.as_deref(), Some("2021-05"));
+        assert_eq!(first.year, Some(2021));
+        assert_eq!(first.creators[1].family_name, "Plato");
+        assert_eq!(first.tags, vec!["widgets".to_owned(), "gadgets".to_owned()]);
+        assert_eq!(outcome.items[1].year, Some(2020));
+        assert_eq!(outcome.items[1].date, None);
+        // Not an array / not JSON: fatal, like malformed BibTeX.
+        assert!(import_csl_json("{\"title\":\"x\"}", 0).is_err());
+        assert!(import_csl_json("not json", 0).is_err());
+        assert!(import_csl_json("", 0).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn csv_round_trip() {
+        let mut item = full_sample();
+        item.collections = vec!["col-1".into(), "col-2".into()];
+        let text = export_csv(std::slice::from_ref(&item)).unwrap();
+        let outcome = import_csv(&text, 0).unwrap();
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(outcome.items.len(), 1);
+        let back = &outcome.items[0];
+        assert_same_core(&item, back);
+        assert_eq!(back.item_type, ItemType::JournalArticle);
+        assert_eq!(back.date, item.date);
+        assert_eq!(back.abstract_text, item.abstract_text);
+        assert_eq!(back.isbn, item.isbn);
+        assert_eq!(back.issn, item.issn);
+        assert_eq!(back.arxiv_id, item.arxiv_id);
+        assert_eq!(back.tags, item.tags);
+        assert_eq!(back.collections, item.collections);
+        // Fresh id: the exported id column is not reused.
+        assert_ne!(back.id, item.id);
+    }
+
+    #[test]
+    fn csv_variants_and_malformed_rows() {
+        // Variant headers, quoted commas/quotes, `and`-joined authors,
+        // first/last page, a short row, a title-less row, a duplicate
+        // title, and an unterminated quote at the end: good rows
+        // import, bad rows are reported, nothing is fatal.
+        let text = "Title,Author,Publication Year,Journal,First Page,Last Page,Keywords,DOI\n\
+                    \"Widgets, Revisited\",\"Doe, Jane and John Q. Smith\",2024,Journal of Examples,10,20,\"widgets; gadgets\",10.1000/w.1\n\
+                    Short Row,Doe Jane,2024\n\
+                    ,Doe Jane,2024,Journal of Examples,1,2,,\n\
+                    widgets revisited,Doe Jane,2025,Journal of Examples,30,40,,\n\
+                    \"Unterminated,Doe Jane,2024\n";
+        let outcome = import_csv(text, 0).unwrap();
+        assert_eq!(outcome.items.len(), 1, "{:?}", outcome.errors);
+        assert_eq!(outcome.duplicates_skipped, 1);
+        assert_eq!(outcome.errors.len(), 3, "{:?}", outcome.errors);
+        assert!(outcome.errors.iter().any(|e| e.contains("record 3")));
+        assert!(outcome.errors.iter().any(|e| e.contains("record 4")));
+        assert!(outcome.errors.iter().any(|e| e.contains("unterminated")));
+        let item = &outcome.items[0];
+        assert_eq!(item.title, "Widgets, Revisited");
+        assert_eq!(item.creators.len(), 2);
+        assert_eq!(item.creators[1].family_name, "Smith");
+        assert_eq!(item.year, Some(2024));
+        assert_eq!(item.container_title.as_deref(), Some("Journal of Examples"));
+        assert_eq!(item.pages.as_deref(), Some("10-20"));
+        assert_eq!(item.tags, vec!["widgets".to_owned(), "gadgets".to_owned()]);
+        // No title column at all is fatal; empty input is not.
+        assert!(import_csv("name,year\nWidgets,2024\n", 0).is_err());
+        assert!(import_csv("", 0).unwrap().items.is_empty());
     }
 
     #[test]

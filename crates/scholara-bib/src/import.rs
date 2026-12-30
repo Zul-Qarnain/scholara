@@ -1,6 +1,6 @@
-//! Importers for BibTeX and RIS.
+//! Importers for BibTeX, RIS, CSL-JSON and CSV.
 //!
-//! Both parsers are hand-written, tolerant of the shapes real exporters
+//! The BibTeX/RIS/CSV parsers are hand-written, tolerant of the shapes real exporters
 //! produce (nested braces, quoted values, `and`-joined authors, RIS
 //! continuation lines) and strict about structure: malformed input is a
 //! [`BibError::Parse`], never a panic and never a half-built item. The
@@ -682,4 +682,571 @@ pub fn import_ris(input: &str, now_millis: i64) -> Result<Vec<Item>, BibError> {
         return Err(parse_err("no RIS records found"));
     }
     Ok(items)
+}
+
+// ------------------------------------------------- shared import outcome
+
+/// Result of a CSL-JSON or CSV import: the items that parsed, one
+/// message per malformed record that was skipped (a bad row never
+/// sinks the whole file), and how many records were dropped as
+/// duplicates of an earlier record in the same file.
+#[derive(Debug, Default)]
+pub struct ImportOutcome {
+    pub items: Vec<Item>,
+    pub errors: Vec<String>,
+    pub duplicates_skipped: usize,
+}
+
+fn normalise_doi(doi: &str) -> String {
+    let mut out = doi.trim().to_ascii_lowercase();
+    for prefix in [
+        "https://doi.org/",
+        "http://doi.org/",
+        "https://dx.doi.org/",
+        "doi:",
+    ] {
+        if let Some(rest) = out.strip_prefix(prefix) {
+            out = rest.to_string();
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn normalise_isbn(isbn: &str) -> String {
+    isbn.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+fn normalise_title(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut pending_space = false;
+    for ch in title.chars() {
+        if ch.is_alphanumeric() {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.extend(ch.to_lowercase());
+        } else {
+            pending_space = true;
+        }
+    }
+    out
+}
+
+/// Drop later records that duplicate an earlier one in the same file,
+/// matched by DOI, then ISBN, then normalised title — the same keys
+/// (and the same skip-the-copy behaviour) the library-wide duplicate
+/// check uses, so importing a file twice, or a file that lists a
+/// paper twice, never creates a second copy.
+fn dedupe_within_file(items: Vec<Item>) -> (Vec<Item>, usize) {
+    let mut seen_doi = std::collections::HashSet::new();
+    let mut seen_isbn = std::collections::HashSet::new();
+    let mut seen_title = std::collections::HashSet::new();
+    let mut kept = Vec::with_capacity(items.len());
+    let mut skipped = 0;
+    for item in items {
+        let doi = item.doi.as_deref().map(normalise_doi).unwrap_or_default();
+        let isbn = item.isbn.as_deref().map(normalise_isbn).unwrap_or_default();
+        let title = normalise_title(&item.title);
+        let duplicate = (!doi.is_empty() && seen_doi.contains(&doi))
+            || (!isbn.is_empty() && seen_isbn.contains(&isbn))
+            || (!title.is_empty() && seen_title.contains(&title));
+        if duplicate {
+            skipped += 1;
+            continue;
+        }
+        if !doi.is_empty() {
+            seen_doi.insert(doi);
+        }
+        if !isbn.is_empty() {
+            seen_isbn.insert(isbn);
+        }
+        if !title.is_empty() {
+            seen_title.insert(title);
+        }
+        kept.push(item);
+    }
+    (kept, skipped)
+}
+
+fn split_tags(raw: &str) -> Vec<String> {
+    // Our own exports join tags with "; " (CSV) or ", " (CSL keyword).
+    // Prefer ';' / '|' when present so a tag may itself contain a comma.
+    let separators: &[char] = if raw.contains([';', '|']) {
+        &[';', '|']
+    } else {
+        &[',']
+    };
+    let mut tags: Vec<String> = Vec::new();
+    for tag in raw.split(separators) {
+        let tag = tag.trim().to_string();
+        if !tag.is_empty() && !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    tags
+}
+
+// -------------------------------------------------------------- CSL-JSON
+
+fn csl_item_type(t: &str) -> ItemType {
+    match t.trim().to_ascii_lowercase().as_str() {
+        "article-journal" | "article-magazine" | "article-newspaper" => ItemType::JournalArticle,
+        "paper-conference" => ItemType::ConferencePaper,
+        "book" => ItemType::Book,
+        "chapter" => ItemType::BookSection,
+        "thesis" => ItemType::Thesis,
+        "report" => ItemType::Report,
+        "webpage" | "post" | "post-weblog" => ItemType::WebPage,
+        // Our own export writes preprints as plain "article".
+        "article" => ItemType::Preprint,
+        other => ItemType::Other(other.to_string()),
+    }
+}
+
+/// A CSL field that may be a string or a number (`"volume": 12`).
+fn csl_text(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
+    match obj.get(key) {
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn csl_creators(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    role: &str,
+    item_id: &str,
+    start: usize,
+) -> Vec<Creator> {
+    let Some(people) = obj.get(key).and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for person in people {
+        let Some(person) = person.as_object() else {
+            continue;
+        };
+        let family = csl_text(person, "family").unwrap_or_default();
+        let given = csl_text(person, "given").unwrap_or_default();
+        let creator = if !family.is_empty() || !given.is_empty() {
+            Some(Creator {
+                id: format!("{item_id}-c{}", start + out.len()),
+                given_name: given,
+                family_name: family,
+                role: role.to_string(),
+            })
+        } else if let Some(literal) =
+            csl_text(person, "literal").or_else(|| csl_text(person, "name"))
+        {
+            parse_creator(&literal, role, format!("{item_id}-c{}", start + out.len()))
+        } else {
+            None
+        };
+        if let Some(creator) = creator {
+            out.push(creator);
+        }
+    }
+    out
+}
+
+/// `(year, date)` from a CSL `issued` value: `date-parts` first
+/// (`[[2024, 3, 15]]` -> `2024-03-15`; a bare year keeps no date
+/// string, matching our export), then a `literal`/`raw` string.
+fn csl_issued(obj: &serde_json::Map<String, serde_json::Value>) -> (Option<i32>, Option<String>) {
+    if let Some(issued) = obj.get("issued").and_then(serde_json::Value::as_object) {
+        if let Some(first) = issued
+            .get("date-parts")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|ranges| ranges.first())
+            .and_then(serde_json::Value::as_array)
+        {
+            let parts: Vec<i64> = first
+                .iter()
+                .filter_map(|p| {
+                    p.as_i64()
+                        .or_else(|| p.as_str().and_then(|s| s.trim().parse().ok()))
+                })
+                .collect();
+            if let Some(&year) = parts.first() {
+                let date = match parts.as_slice() {
+                    [y, m, d, ..] if (1..=12).contains(m) && (1..=31).contains(d) => {
+                        Some(format!("{y:04}-{m:02}-{d:02}"))
+                    }
+                    [y, m] if (1..=12).contains(m) => Some(format!("{y:04}-{m:02}")),
+                    _ => None,
+                };
+                return (i32::try_from(year).ok(), date);
+            }
+        }
+        for key in ["literal", "raw"] {
+            if let Some(raw) = csl_text(issued, key) {
+                let year = extract_year(&raw);
+                // Keep an ISO-looking literal as the date; prose like
+                // "March 2024" contributes only its year.
+                let date = raw
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+                    .then_some(raw);
+                return (year, date);
+            }
+        }
+    }
+    // Some producers emit a bare top-level year instead.
+    let year = csl_text(obj, "year").as_deref().and_then(extract_year);
+    (year, None)
+}
+
+/// Parse a CSL-JSON document (an array of CSL items, as our own
+/// exporter and other reference managers write) into items.
+///
+/// A document that is not a JSON array is an error; a record with no
+/// title is reported in [`ImportOutcome::errors`] and skipped, and
+/// duplicates within the file are skipped by DOI/ISBN/title.
+pub fn import_csl_json(input: &str, now_millis: i64) -> Result<ImportOutcome, BibError> {
+    if input.trim().is_empty() {
+        return Ok(ImportOutcome::default());
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(input).map_err(|e| parse_err(format!("CSL-JSON: {e}")))?;
+    let records = value
+        .as_array()
+        .ok_or_else(|| parse_err("CSL-JSON: expected an array of items"))?;
+    let mut outcome = ImportOutcome::default();
+    let mut items = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        let Some(obj) = record.as_object() else {
+            outcome
+                .errors
+                .push(format!("record {}: not a CSL item object", index + 1));
+            continue;
+        };
+        let title = csl_text(obj, "title").unwrap_or_default();
+        if title.is_empty() {
+            outcome
+                .errors
+                .push(format!("record {}: no title", index + 1));
+            continue;
+        }
+        let (year, date) = csl_issued(obj);
+        let tags = match obj.get("keyword") {
+            Some(serde_json::Value::String(s)) => split_tags(s),
+            Some(serde_json::Value::Array(list)) => list
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .flat_map(split_tags)
+                .collect(),
+            _ => Vec::new(),
+        };
+        // Our export carries arXiv as archive + archive_location.
+        let arxiv_id = csl_text(obj, "archive_location").filter(|_| {
+            csl_text(obj, "archive").is_none_or(|a| a.to_ascii_lowercase().contains("arxiv"))
+        });
+        let mut item = build_item(
+            csl_item_type(&csl_text(obj, "type").unwrap_or_default()),
+            &title,
+            &[],
+            &[],
+            year,
+            date,
+            csl_text(obj, "DOI").or_else(|| csl_text(obj, "doi")),
+            csl_text(obj, "URL").or_else(|| csl_text(obj, "url")),
+            csl_text(obj, "abstract"),
+            tags,
+            Rich {
+                container_title: csl_text(obj, "container-title")
+                    .or_else(|| csl_text(obj, "collection-title")),
+                volume: csl_text(obj, "volume"),
+                issue: csl_text(obj, "issue"),
+                pages: csl_text(obj, "page").or_else(|| csl_text(obj, "pages")),
+                publisher: csl_text(obj, "publisher"),
+                isbn: csl_text(obj, "ISBN").or_else(|| csl_text(obj, "isbn")),
+                issn: csl_text(obj, "ISSN").or_else(|| csl_text(obj, "issn")),
+                edition: csl_text(obj, "edition"),
+                arxiv_id,
+                pmid: csl_text(obj, "PMID").or_else(|| csl_text(obj, "pmid")),
+            },
+            now_millis,
+        )?;
+        item.creators = csl_creators(obj, "author", "author", &item.id.clone(), 0);
+        let editors = csl_creators(
+            obj,
+            "editor",
+            "editor",
+            &item.id.clone(),
+            item.creators.len(),
+        );
+        item.creators.extend(editors);
+        items.push(item);
+    }
+    let (items, duplicates_skipped) = dedupe_within_file(items);
+    outcome.items = items;
+    outcome.duplicates_skipped = duplicates_skipped;
+    Ok(outcome)
+}
+
+// ------------------------------------------------------------------- CSV
+
+/// Split a CSV document into records of fields (RFC 4180: quoted
+/// fields may hold commas, doubled quotes and newlines; CRLF or LF
+/// endings; a UTF-8 BOM is tolerated). An unterminated quoted field
+/// is an error naming the record it started in — everything before
+/// it still parses, so the caller can import the good rows.
+fn parse_csv_records(input: &str) -> (Vec<Vec<String>>, Option<String>) {
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let chars: Vec<char> = input.chars().collect();
+    let mut records = Vec::new();
+    let mut record: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut quoted_field = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_quotes {
+            if c == '"' {
+                if chars.get(i + 1) == Some(&'"') {
+                    field.push('"');
+                    i += 2;
+                } else {
+                    in_quotes = false;
+                    i += 1;
+                }
+            } else {
+                field.push(c);
+                i += 1;
+            }
+            continue;
+        }
+        match c {
+            '"' if field.is_empty() && !quoted_field => {
+                in_quotes = true;
+                quoted_field = true;
+                i += 1;
+            }
+            ',' => {
+                record.push(std::mem::take(&mut field));
+                quoted_field = false;
+                i += 1;
+            }
+            '\r' | '\n' => {
+                if c == '\r' && chars.get(i + 1) == Some(&'\n') {
+                    i += 1;
+                }
+                i += 1;
+                record.push(std::mem::take(&mut field));
+                quoted_field = false;
+                records.push(std::mem::take(&mut record));
+            }
+            _ => {
+                field.push(c);
+                i += 1;
+            }
+        }
+    }
+    if in_quotes {
+        let record_no = records.len() + 1;
+        return (
+            records,
+            Some(format!("record {record_no}: unterminated quoted field")),
+        );
+    }
+    if !field.is_empty() || !record.is_empty() || quoted_field {
+        record.push(field);
+        records.push(record);
+    }
+    (records, None)
+}
+
+/// Header name -> canonical field. Our own export headers map to
+/// themselves; common variants from other tools map onto them.
+fn csv_canonical_header(raw: &str) -> Option<&'static str> {
+    let name: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
+    let name = name.trim_matches('_');
+    Some(match name {
+        "type" | "item_type" | "publication_type" | "reference_type" => "type",
+        "title" | "item_title" => "title",
+        "authors" | "author" | "creators" | "creator" | "author_names" => "authors",
+        "editors" | "editor" => "editors",
+        "year" | "publication_year" | "published_year" => "year",
+        "date" | "publication_date" | "published" | "issued" => "date",
+        "container_title" | "journal" | "journal_title" | "publication" | "publication_title"
+        | "book_title" | "proceedings" | "proceedings_title" | "series" => "container_title",
+        "volume" => "volume",
+        "issue" | "number" => "issue",
+        "pages" | "page" | "page_range" => "pages",
+        "first_page" | "start_page" => "first_page",
+        "last_page" | "end_page" => "last_page",
+        "publisher" => "publisher",
+        "isbn" => "isbn",
+        "issn" => "issn",
+        "edition" => "edition",
+        "doi" => "doi",
+        "arxiv_id" | "arxiv" | "eprint" => "arxiv_id",
+        "pmid" | "pubmed_id" => "pmid",
+        "url" | "link" => "url",
+        "abstract" | "abstract_text" | "abstract_note" | "summary" => "abstract",
+        "tags" | "tag" | "keywords" | "keyword" => "tags",
+        "collections" | "collection" | "collection_ids" => "collections",
+        // "id" (our export's item ULID) and anything unknown are
+        // ignored: imported items always get fresh ids.
+        _ => return None,
+    })
+}
+
+fn csv_item_type(t: &str) -> ItemType {
+    let key = t.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+    match key.as_str() {
+        // Our own export writes ItemType::as_str().
+        "journal_article" | "article_journal" | "article" => ItemType::JournalArticle,
+        "conference_paper" | "paper_conference" | "inproceedings" | "conference" => {
+            ItemType::ConferencePaper
+        }
+        "book" => ItemType::Book,
+        "book_section" | "chapter" | "inbook" | "incollection" => ItemType::BookSection,
+        "thesis" | "phdthesis" | "mastersthesis" => ItemType::Thesis,
+        "report" | "techreport" => ItemType::Report,
+        "web_page" | "webpage" | "website" => ItemType::WebPage,
+        "preprint" => ItemType::Preprint,
+        "attachment" => ItemType::Attachment,
+        "note" => ItemType::Note,
+        "" => ItemType::Other("document".to_string()),
+        other => ItemType::Other(other.strip_prefix("other:").unwrap_or(other).to_string()),
+    }
+}
+
+/// Creator list from one CSV cell: our export joins `Family, Given`
+/// with `; `; other tools use `|` or BibTeX-style ` and `.
+fn split_creators(raw: &str) -> Vec<String> {
+    let parts: Vec<&str> = if raw.contains(';') {
+        raw.split(';').collect()
+    } else if raw.contains('|') {
+        raw.split('|').collect()
+    } else if raw.to_ascii_lowercase().contains(" and ") {
+        // Split case-insensitively on " and " without allocating a
+        // lowercased copy of the whole cell per split point.
+        let lower = raw.to_ascii_lowercase();
+        let mut out = Vec::new();
+        let mut start = 0;
+        while let Some(at) = lower[start..].find(" and ") {
+            out.push(&raw[start..start + at]);
+            start += at + 5;
+        }
+        out.push(&raw[start..]);
+        out
+    } else {
+        vec![raw]
+    };
+    parts
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// Parse a CSV document into items. The header row must name a
+/// `title` column (aliases above); our own export round-trips.
+/// Malformed rows (wrong field count, no title) are reported in
+/// [`ImportOutcome::errors`] with their record number and skipped —
+/// never fatal. Duplicates within the file are skipped by
+/// DOI/ISBN/title. The `collections` column is carried as collection
+/// ids; the caller drops ids its library does not know.
+pub fn import_csv(input: &str, now_millis: i64) -> Result<ImportOutcome, BibError> {
+    if input.trim().is_empty() {
+        return Ok(ImportOutcome::default());
+    }
+    let (records, tail_error) = parse_csv_records(input);
+    let mut outcome = ImportOutcome::default();
+    if let Some(error) = tail_error {
+        outcome.errors.push(error);
+    }
+    let Some((header, rows)) = records.split_first() else {
+        return Ok(outcome);
+    };
+    let columns: Vec<Option<&'static str>> =
+        header.iter().map(|h| csv_canonical_header(h)).collect();
+    if !columns.contains(&Some("title")) {
+        return Err(parse_err("CSV: no title column in the header row"));
+    }
+    let mut items = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let record_no = index + 2; // header is record 1
+        if row.iter().all(|f| f.trim().is_empty()) {
+            continue;
+        }
+        if row.len() != header.len() {
+            outcome.errors.push(format!(
+                "record {record_no}: {} fields, expected {}",
+                row.len(),
+                header.len()
+            ));
+            continue;
+        }
+        let get = |name: &str| -> Option<String> {
+            columns
+                .iter()
+                .position(|c| *c == Some(name))
+                .map(|at| row[at].trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let title = get("title").unwrap_or_default();
+        if title.is_empty() {
+            outcome.errors.push(format!("record {record_no}: no title"));
+            continue;
+        }
+        let pages = get("pages").or_else(|| match (get("first_page"), get("last_page")) {
+            (Some(first), Some(last)) => Some(format!("{first}-{last}")),
+            (Some(first), None) => Some(first),
+            (None, Some(last)) => Some(last),
+            (None, None) => None,
+        });
+        let mut item = build_item(
+            csv_item_type(&get("type").unwrap_or_default()),
+            &title,
+            &split_creators(&get("authors").unwrap_or_default()),
+            &split_creators(&get("editors").unwrap_or_default()),
+            get("year").as_deref().and_then(extract_year),
+            get("date"),
+            get("doi"),
+            get("url"),
+            get("abstract"),
+            get("tags").map(|t| split_tags(&t)).unwrap_or_default(),
+            Rich {
+                container_title: get("container_title"),
+                volume: get("volume"),
+                issue: get("issue"),
+                pages,
+                publisher: get("publisher"),
+                isbn: get("isbn"),
+                issn: get("issn"),
+                edition: get("edition"),
+                arxiv_id: get("arxiv_id"),
+                pmid: get("pmid"),
+            },
+            now_millis,
+        )?;
+        if let Some(collections) = get("collections") {
+            item.collections = collections
+                .split([';', '|'])
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect();
+        }
+        items.push(item);
+    }
+    let (items, duplicates_skipped) = dedupe_within_file(items);
+    outcome.items = items;
+    outcome.duplicates_skipped = duplicates_skipped;
+    Ok(outcome)
 }

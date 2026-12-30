@@ -383,6 +383,16 @@ pub struct ImportReport {
     pub items_imported: usize,
     /// How many attachments were already in the blob store.
     pub blobs_deduped: usize,
+    /// How many child notes were brought across.
+    #[serde(default)]
+    pub notes_imported: usize,
+    /// How many PDF annotations were brought across.
+    #[serde(default)]
+    pub annotations_imported: usize,
+    /// How many attachment rows were created (these sync; the blob
+    /// bytes travel beside the op log).
+    #[serde(default)]
+    pub attachments_imported: usize,
     /// How many records were skipped.
     pub skipped: usize,
     /// What could not be imported, and why.
