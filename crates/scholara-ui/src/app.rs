@@ -410,6 +410,8 @@ pub struct ScholaraApp {
     /// `save_update_prefs` keeps it in step with the file; the render
     /// path reads this instead of hitting disk per frame.
     update_prefs: settings::UpdateSettings,
+    /// The citation style picked in the inspector (APA by default).
+    citation_style: scholara_bib::Style,
 }
 
 /// What the collection dialog is for.
@@ -650,6 +652,7 @@ impl ScholaraApp {
             update_task: None,
             update_state: crate::updater::UpdateState::Idle,
             update_prefs: settings::load().updates,
+            citation_style: scholara_bib::Style::Apa,
         };
 
         // The theme the user picked last time. It is applied before the
@@ -7162,6 +7165,93 @@ impl ScholaraApp {
                 .text_color(palette::text_faint())
                 .mt(px(6.))
                 .child("CITATION"),
+        );
+
+        // Style picker: the five hand-written styles in scholara-bib.
+        // The chips set `citation_style`, which is what the formatted
+        // text and both copy buttons below read, so they cannot drift.
+        body = body.child(div().flex().flex_row().flex_wrap().gap(px(4.)).children(
+            scholara_bib::Style::ALL.iter().map(|style| {
+                let entity = entity.clone();
+                let style = *style;
+                let active = self.citation_style == style;
+                div()
+                    .id(SharedString::from(format!("cite-style-{}", style.as_str())))
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded_sm()
+                    .bg(if active {
+                        palette::button_hover_bg()
+                    } else {
+                        palette::button_bg()
+                    })
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(if active {
+                        palette::text()
+                    } else {
+                        palette::text_muted()
+                    })
+                    .child(style.label())
+                    .on_click(move |_, _window, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.citation_style = style;
+                            cx.notify();
+                        });
+                    })
+            }),
+        ));
+
+        let in_text = scholara_bib::format_citation(item, self.citation_style);
+        let bibliography_entry = scholara_bib::format_bibliography_entry(item, self.citation_style);
+        body = body.child(
+            div()
+                .w_full()
+                .p(px(8.))
+                .rounded_md()
+                .bg(palette::code_bg())
+                .border_1()
+                .border_color(palette::border())
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(palette::text())
+                        .child(in_text.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(palette::text_muted())
+                        .child(bibliography_entry.clone()),
+                ),
+        );
+
+        // Copy buttons put the in-text citation / bibliography entry
+        // for the picked style on the clipboard (cite-while-you-write
+        // by paste; there is no word-processor plugin yet).
+        body = body.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .justify_center()
+                .gap(px(6.))
+                .child(
+                    Clipboard::new("copy-citation")
+                        .label("Copy citation")
+                        .value(in_text),
+                )
+                .child(
+                    Clipboard::new("copy-bibliography")
+                        .label("Copy bibliography")
+                        .value(bibliography_entry),
+                ),
         );
 
         body = body.child(

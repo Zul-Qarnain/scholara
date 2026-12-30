@@ -36,15 +36,15 @@
 - **Search:** title, authors, DOI, abstract and tags, plus full-text passage search inside indexed PDFs (page + snippet) in the app, `search --full-text`, and MCP; local similarity ranking with `search --semantic`
 - **Safety:** CrossRef retraction/update checks with a Retracted view and warnings before citing
 - **Reading:** priority reading queue (unread/reading/read + priority 0-3), built-in PDFium reader with zoom, page jump, highlights and remembered last-read page
-- **Citing:** BibLaTeX, BibTeX, RIS, CSL-JSON and CSV export with stable keys, carrying journal/volume/issue/pages/publisher/ISBN/ISSN/edition
+- **Citing:** APA 7, MLA 9, Chicago author-date, IEEE and Vancouver citations and bibliographies (inspector style picker with copy buttons, `scholara cite` / `scholara bibliography`, MCP `format_citation`; plain text and HTML), plus BibLaTeX, BibTeX, RIS, CSL-JSON and CSV export with stable keys, carrying journal/volume/issue/pages/publisher/ISBN/ISSN/edition
 - **Migration:** Zotero import (items, creators, tags, PDFs); BibTeX and RIS import from the CLI
 - **Feeds:** RSS/Atom subscriptions refreshed manually into a collection as unread papers
 - **Capture:** add by identifier — paste a DOI, arXiv ID, ISBN or PMID in the desktop `+ Add` dialog or `scholara add --identifier <id>` and the metadata (plus the legal open-access PDF, when one exists) is fetched automatically; browser extension save enriched from CrossRef/arXiv, with an offline fallback that still saves the page
 - **Group sync:** shared file, folder, Git repository or WebDAV
-- **Automation:** CLI, single-writer daemon, MCP server (9 tools) and a browser extension
+- **Automation:** CLI, single-writer daemon, MCP server (10 tools) and a browser extension
 
-What is missing compared with Zotero — citation styles,
-more — is
+What is missing compared with Zotero — the thousands of other CSL
+styles, a Word/LibreOffice cite-while-you-write plugin, more — is
 mapped honestly in
 [`docs/FEATURE_GAP.md`](docs/FEATURE_GAP.md), including good first areas
 for contributors.
@@ -55,7 +55,7 @@ for contributors.
 | Windows x86-64 | Not yet | Yes |
 | macOS (Apple Silicon) | Not yet | Yes |
 
-MCP tools: `search_library`, `get_item`, `add_paper`, `get_citation_graph` (in-process graph only), `export_bibliography`, `compare_papers`, `get_paper_chunks`, `create_annotation`.
+MCP tools: `search_library`, `search_full_text`, `get_item`, `add_paper`, `get_citation_graph` (in-process graph only), `export_bibliography`, `compare_papers`, `get_paper_chunks`, `create_annotation`, `format_citation`.
 
 ---
 
@@ -260,6 +260,8 @@ or `$SCHOLARA_DB`.
 | `scholara list [--query Q] [--limit N]` | Lists papers as JSON (keyset pages) |
 | `scholara delete <id>` | Moves a paper to the trash (tombstone + op-log; restorable) |
 | `scholara export [--format biblatex\|bibtex\|ris\|csl-json\|csv] [--output FILE]` | Exports the library in an interchange format |
+| `scholara cite --style apa\|mla\|chicago-author-date\|ieee\|vancouver [--html] [--bibliography] <ids...>` | Prints in-text citations (or bibliography entries) for papers |
+| `scholara bibliography --style ieee [--html] [ids...]` | Prints a formatted bibliography (whole library when no ids) |
 | `scholara import <file.bib\|file.ris> [--format bibtex\|ris]` | Imports items from a BibTeX or RIS file |
 | `scholara collection "NAME" [--parent ID]` | Creates or updates a collection |
 | `scholara serve [--socket PATH]` | Runs the IPC daemon in the foreground |

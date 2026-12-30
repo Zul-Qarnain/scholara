@@ -104,10 +104,14 @@ the [changelog](../CHANGELOG.md).
    a duplicates view, notes, a PDF reader with highlights, Zotero import,
    BibLaTeX/BibTeX/RIS/CSL-JSON/CSV export, BibTeX/RIS import, trash with
    restore, group sync over file/folder/Git/WebDAV, an MCP server
-   (9 tools), a browser extension with DOI/arXiv enrichment, a small
+   (10 tools), APA/MLA/Chicago/IEEE/Vancouver citation rendering, a
+   browser extension with DOI/arXiv enrichment, a small
    local web shell, a command palette, and themes.
-2. **The biggest remaining gaps are writing and capture**: no CSL
-   citation-style rendering or cite-while-you-write, no clean-room site
+2. **The biggest remaining gaps are writing and capture**: five
+   common citation styles render (APA 7, MLA 9, Chicago author-date,
+   IEEE, Vancouver) but there is no general CSL engine for the
+   thousands of other styles and no Word/LibreOffice/Google Docs
+   cite-while-you-write plugin, no clean-room site
    translators beyond citation meta tags, no PDF identification from a
    dropped file, and only basic PDF annotation tools.
 3. **Sync is broader than before but still incomplete.** Items,
@@ -176,9 +180,9 @@ next-step guidance; the contributor list below orders the work.
 | Export RIS | done | `export_ris` in `scholara-bib`, CLI `scholara export --format ris`; carries the rich fields | — | — |
 | Export CSL-JSON | done | `export_csl_json` in `scholara-bib`, CLI `scholara export --format csl-json`; carries the rich fields. This is data export, not citation-style rendering | — | — |
 | Export CSV | done | `export_csv` in `scholara-bib`, CLI `scholara export --format csv`; carries the rich fields | — | — |
-| Citation styles / CSL rendering (thousands of styles, bibliography generation) | missing | No style engine; exporting CSL-JSON data is not the same as rendering a formatted bibliography in APA, Chicago, etc. | H | L |
-| Cite-while-you-write (Word/LibreOffice/Google Docs plugins, live citations) | missing | No word-processor add-in. Copy BibLaTeX, the export formats, and the MCP export tool are the current substitutes | H | L |
-| Quick Copy / drag citations, formatted bibliography copy | partial | Copy BibLaTeX button in the inspector only; no formatted (APA etc.) copy, which needs the CSL row above | M | M |
+| Citation styles / CSL rendering (thousands of styles, bibliography generation) | partial (common styles done) | Hand-written APA 7, MLA 9, Chicago author-date, IEEE and Vancouver formatters in `scholara-bib` (`cite.rs`, no vendored CSL corpus): in-text + bibliography, plain text and HTML, alphabetical vs numbered ordering. No general CSL engine, so the thousands of other styles (and journal-specific variants) are still missing | M | L |
+| Cite-while-you-write (Word/LibreOffice/Google Docs plugins, live citations) | missing | No word-processor add-in and no live/refreshable citations. Substitutes: inspector Copy citation / Copy bibliography (five styles), `scholara cite` / `scholara bibliography`, MCP `format_citation`, Copy BibLaTeX and the export formats | H | L |
+| Quick Copy / drag citations, formatted bibliography copy | partial | Inspector style picker (APA/MLA/Chicago/IEEE/Vancouver) with Copy citation and Copy bibliography buttons, plus Copy BibLaTeX; no drag-out citations or multi-select quick copy yet | M | M |
 | Sync: own account/cloud | missing (by design) | Local-first; there is no hosted service or account | M | L |
 | Sync: WebDAV | done (op-log) | WebDAV transport with https-only remotes and environment-variable credentials (`scholara-sync`) — carries the op log (items/collections/saved searches/tags/relations), no attachment bytes | — | — |
 | Sync: S3/R2 object storage | missing | The transport trait is ready for it; no implementation yet | M | M |
@@ -197,7 +201,7 @@ next-step guidance; the contributor list below orders the work.
 | Import other (Mendeley/EndNote/CSL-JSON/CSV) | missing | No importers for these yet; CSL-JSON and CSV are export-only today | L | M |
 | Rich item fields (journal, volume, pages, publisher, ISBN, ISSN, edition…) | done | Model + migrated schema + inspector DETAILS + Edit form/`scholara edit` with validation + all importers/exporters + Zotero import | — | — |
 | API (web API / local HTTP API) | partial | Local connector HTTP API (save/search/get/delete/export/events) with bearer auth; no collections/tags/notes endpoints and no hosted API | M | M |
-| MCP server | done (beyond Zotero) | 9 tools over stdio on `rmcp` 2.1 (MCP `2025-11-25`), including real chunks + `search_full_text`; caveats: `get_citation_graph` returns no edges yet, `add_paper` is a title stub, no Streamable HTTP transport | — | — |
+| MCP server | done (beyond Zotero) | 10 tools over stdio on `rmcp` 2.1 (MCP `2025-11-25`), including real chunks + `search_full_text`; caveats: `get_citation_graph` returns no edges yet, `add_paper` is a title stub, no Streamable HTTP transport | — | — |
 | Plugins/extensions | missing | No plugin API or loader | M | L |
 | Mobile apps (iOS/Android) | missing | Desktop Linux AppImage; CLI/daemon/MCP on Windows/macOS; no mobile | H | L |
 | Web library | partial | The connector serves a small local web shell (list/search/tags/add); it is not a hosted library and has no PDF, notes, or collections UI | M | M |
@@ -253,9 +257,11 @@ including the star requirement for merging.
 - **Notes/annotations/favorites/attachment sync** (H, M–L): new op-log
   entities and, for attachments, blob transport. Needs a design
   discussion first, especially around privacy of annotations in groups.
-- **Citation styles (CSL rendering) and cite-while-you-write** (H, L):
-  the largest missing piece for day-to-day writing. Likely starts with
-  evaluating an existing Rust CSL engine.
+- **General CSL rendering and cite-while-you-write** (H, L): the
+  five common styles are hand-written in `scholara-bib`; the
+  remaining piece is a general CSL engine for the thousands of other
+  styles (likely evaluating an existing Rust CSL engine) and a
+  Word/LibreOffice/Google Docs plugin with live citations.
 - **Site translators,
   plugins, mobile, localisation** (M–H, M–L each): all genuinely
   missing. Translators must be clean-room extractors built on embedded

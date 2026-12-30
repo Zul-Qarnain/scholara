@@ -6,6 +6,18 @@ All notable changes to Scholara are documented here, following
 
 ## [Unreleased]
 
+### Added
+- Citation styles: hand-written APA 7, MLA 9, Chicago author-date,
+  IEEE and Vancouver formatters in `scholara-bib` (in-text citations
+  and bibliographies, plain text and HTML with italic containers and
+  linked DOIs; no vendored CSL corpus). The inspector gains a style
+  picker with Copy citation / Copy bibliography buttons, the CLI
+  gains `scholara cite --style apa [--html] [--bibliography] <ids...>`
+  and `scholara bibliography --style ieee [--html] [ids...]`, and MCP
+  gains a `format_citation` tool (10 tools). There is still no
+  Word/LibreOffice/Google Docs cite-while-you-write plugin — copying
+  from the app, CLI or MCP is the route.
+
 ## [0.1.0-alpha.5] — 2026-12-30
 
 ### Added

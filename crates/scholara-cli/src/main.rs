@@ -194,6 +194,53 @@ enum Cmd {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Print in-text citations for papers, in a citation style.
+    /// Read-only.
+    ///
+    /// Styles: `apa` (APA 7), `mla` (MLA 9), `chicago-author-date`,
+    /// `ieee` and `vancouver`. Numbered styles (IEEE, Vancouver)
+    /// number the papers in the order given. `--bibliography`
+    /// prints full bibliography entries instead of in-text
+    /// citations; `--html` prints HTML with italic containers and
+    /// linked DOIs; `--json` wraps the result as JSON.
+    Cite {
+        /// Citation style: apa, mla, chicago-author-date, ieee or
+        /// vancouver.
+        #[arg(long, default_value = "apa")]
+        style: String,
+        /// Print HTML instead of plain text.
+        #[arg(long)]
+        html: bool,
+        /// Print bibliography entries instead of in-text citations.
+        #[arg(long)]
+        bibliography: bool,
+        /// Print JSON instead of plain text.
+        #[arg(long)]
+        json: bool,
+        /// Paper ids to cite (at least one).
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// Print a formatted bibliography. Read-only.
+    ///
+    /// With no ids, every paper in the library is included.
+    /// APA/MLA/Chicago sort alphabetically; IEEE/Vancouver keep the
+    /// order given (library order when no ids are given) and number
+    /// the entries.
+    Bibliography {
+        /// Citation style: apa, mla, chicago-author-date, ieee or
+        /// vancouver.
+        #[arg(long, default_value = "apa")]
+        style: String,
+        /// Print HTML (`<p>` per entry) instead of plain text.
+        #[arg(long)]
+        html: bool,
+        /// Print JSON instead of plain text.
+        #[arg(long)]
+        json: bool,
+        /// Paper ids to include (default: the whole library).
+        ids: Vec<String>,
+    },
     /// Import items from a BibTeX (.bib) or RIS (.ris) file.
     ///
     /// Mutations route through the daemon like `add` does; pass
@@ -1416,6 +1463,107 @@ async fn main() {
                 None => print!("{text}"),
             }
         }
+        // Citations are reads: the read-only connection, like `export`.
+        Cmd::Cite {
+            style,
+            html,
+            bibliography,
+            json,
+            ids,
+        } => {
+            let style = parse_style_or_exit(&style);
+            let engine = open_ro_or_exit(&ctx);
+            let items = resolve_items_or_exit(&engine, &ids, "cite");
+            if json {
+                let rows: Vec<serde_json::Value> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| {
+                        serde_json::json!({
+                            "id": item.id,
+                            "citation": if html {
+                                scholara_bib::format_citation_numbered_html(item, style, i + 1)
+                            } else {
+                                scholara_bib::format_citation_numbered(item, style, i + 1)
+                            },
+                            "bibliography_entry": if html {
+                                scholara_bib::format_bibliography_entry_html(item, style)
+                            } else {
+                                scholara_bib::format_bibliography_entry(item, style)
+                            },
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "style": style.as_str(),
+                        "html": html,
+                        "citations": rows,
+                    }))
+                    .unwrap()
+                );
+            } else if bibliography {
+                let text = if html {
+                    scholara_bib::format_bibliography_html(&items, style)
+                } else {
+                    scholara_bib::format_bibliography(&items, style)
+                };
+                if !text.is_empty() {
+                    println!("{text}");
+                }
+            } else {
+                for (i, item) in items.iter().enumerate() {
+                    if html {
+                        println!(
+                            "{}",
+                            scholara_bib::format_citation_numbered_html(item, style, i + 1)
+                        );
+                    } else {
+                        println!(
+                            "{}",
+                            scholara_bib::format_citation_numbered(item, style, i + 1)
+                        );
+                    }
+                }
+            }
+        }
+        Cmd::Bibliography {
+            style,
+            html,
+            json,
+            ids,
+        } => {
+            let style = parse_style_or_exit(&style);
+            let engine = open_ro_or_exit(&ctx);
+            let items = if ids.is_empty() {
+                read_all_items(&engine).unwrap_or_else(|e| {
+                    eprintln!("bibliography: {e}");
+                    std::process::exit(1);
+                })
+            } else {
+                resolve_items_or_exit(&engine, &ids, "bibliography")
+            };
+            let text = if html {
+                scholara_bib::format_bibliography_html(&items, style)
+            } else {
+                scholara_bib::format_bibliography(&items, style)
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "style": style.as_str(),
+                        "html": html,
+                        "items": items.len(),
+                        "bibliography": text,
+                    }))
+                    .unwrap()
+                );
+            } else if !text.is_empty() {
+                println!("{text}");
+            }
+        }
         // Import parses the whole file first, so a malformed file writes
         // nothing; each item then upserts through the same writer `add`
         // uses (daemon IPC, or this process under `--standalone`).
@@ -2153,6 +2301,38 @@ fn read_all_items(engine: &scholara_core::AppEngine) -> Result<Vec<Item>, String
         }
     }
     Ok(items)
+}
+
+/// Parse a `--style` value or exit with the list of styles.
+fn parse_style_or_exit(style: &str) -> scholara_bib::Style {
+    style.parse().unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    })
+}
+
+/// Fetch full records for `ids`, in the order given, or exit naming
+/// the first id that is not a live paper.
+fn resolve_items_or_exit(
+    engine: &scholara_core::AppEngine,
+    ids: &[String],
+    cmd: &str,
+) -> Vec<Item> {
+    let mut items = Vec::with_capacity(ids.len());
+    for id in ids {
+        match engine.get_item(id) {
+            Ok(Some(item)) if !item.deleted => items.push(item),
+            Ok(_) => {
+                eprintln!("{cmd}: no paper {id}");
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("{cmd}: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    items
 }
 
 /// Render items in one of the export formats (`biblatex` is the default,

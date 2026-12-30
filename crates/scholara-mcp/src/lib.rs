@@ -1,10 +1,10 @@
-//! Scholara MCP server: 9 tools over `AppEngine` (Spec 03).
+//! Scholara MCP server: 10 tools over `AppEngine` (Spec 03).
 //!
 //! Written against `rmcp` 2.1 (manual `ServerHandler`, no `tool_router`
-//! macros). All nine tools are live: `search_library`,
+//! macros). All ten tools are live: `search_library`,
 //! `search_full_text`, `get_item`, `add_paper`, `get_citation_graph`,
-//! `get_paper_chunks`, `create_annotation`, `export_bibliography` and
-//! `compare_papers`.
+//! `get_paper_chunks`, `create_annotation`, `export_bibliography`,
+//! `compare_papers` and `format_citation`.
 
 use rmcp::{
     ErrorData as McpError, ServerHandler, ServiceExt,
@@ -156,6 +156,30 @@ impl ScholaraMcp {
         let bib = scholara_bib::export_biblatex(&items)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         Ok(text(json!({"biblatex": bib})))
+    }
+
+    /// Format one paper as an in-text citation plus its bibliography
+    /// entry, in APA 7, MLA 9, Chicago author-date, IEEE or
+    /// Vancouver (plain text, plus HTML when asked).
+    async fn format_citation(&self, args: CiteArgs) -> Result<CallToolResult, McpError> {
+        let style: scholara_bib::Style =
+            args.style.as_deref().unwrap_or("apa").parse().map_err(
+                |e: scholara_bib::BibError| McpError::invalid_params(e.to_string(), None),
+            )?;
+        let item = self.fetch_item(&args.id).await?;
+        let mut result = json!({
+            "id": item.id,
+            "style": style.as_str(),
+            "citation": scholara_bib::format_citation(&item, style),
+            "bibliography_entry": scholara_bib::format_bibliography_entry(&item, style),
+            "deep_link": deep_link(&item.id),
+        });
+        if args.html.unwrap_or(false) {
+            result["citation_html"] = json!(scholara_bib::format_citation_html(&item, style));
+            result["bibliography_entry_html"] =
+                json!(scholara_bib::format_bibliography_entry_html(&item, style));
+        }
+        Ok(text(result))
     }
 
     /// Compare two papers.
@@ -382,6 +406,17 @@ struct ExportArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+struct CiteArgs {
+    /// The id of the paper to cite.
+    id: String,
+    /// Citation style: apa, mla, chicago-author-date, ieee or
+    /// vancouver (default apa).
+    style: Option<String>,
+    /// Also return HTML variants (italics, linked DOI).
+    html: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
 struct AnnotateArgs {
     /// The paper being annotated.
     item_id: String,
@@ -470,6 +505,10 @@ impl ServerHandler for ScholaraMcp {
                     "Save a highlight/annotation on a paper",
                 ),
                 tool_def::<ExportArgs>("export_bibliography", "Export items as BibLaTeX"),
+                tool_def::<CiteArgs>(
+                    "format_citation",
+                    "Format a paper as an in-text citation and bibliography entry in APA 7, MLA 9, Chicago author-date, IEEE or Vancouver",
+                ),
                 tool_def::<CompareArgs>(
                     "compare_papers",
                     "Compare two papers by DOI, title, year, creators and tags, and say whether they are the same paper",
@@ -494,6 +533,7 @@ impl ServerHandler for ScholaraMcp {
             "create_annotation" => self.create_annotation(parse(request.arguments)?).await,
             "export_bibliography" => self.export_bibliography(parse(request.arguments)?).await,
             "compare_papers" => self.compare_papers(parse(request.arguments)?).await,
+            "format_citation" => self.format_citation(parse(request.arguments)?).await,
             other => Err(McpError::invalid_params(
                 format!("unknown tool {other}"),
                 None,

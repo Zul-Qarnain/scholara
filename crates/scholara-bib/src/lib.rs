@@ -5,10 +5,20 @@
 //! Import: BibTeX and RIS. Every format carries what the `Item` model
 //! holds, including container, volume/issue/pages, publisher,
 //! ISBN/ISSN/edition and arXiv/PMID identifiers.
+//!
+//! Formatted citations ([`mod@cite`]): hand-written APA 7, MLA 9,
+//! Chicago author-date, IEEE and Vancouver renderers — in-text
+//! citations and bibliographies, plain text and HTML.
 
+pub mod cite;
 mod export;
 mod import;
 
+pub use cite::{
+    Style, format_bibliography, format_bibliography_entry, format_bibliography_entry_html,
+    format_bibliography_html, format_citation, format_citation_html, format_citation_numbered,
+    format_citation_numbered_html,
+};
 pub use export::{export_bibtex, export_csl_json, export_csv, export_ris};
 pub use import::{import_bibtex, import_ris};
 

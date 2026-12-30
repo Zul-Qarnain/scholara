@@ -97,9 +97,10 @@ async fn stdio_initialize_list_call() {
 
     let list = p.request(2, "tools/list", serde_json::json!({})).await;
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 10);
     assert!(tools.iter().any(|t| t["name"] == "search_library"));
     assert!(tools.iter().any(|t| t["name"] == "search_full_text"));
+    assert!(tools.iter().any(|t| t["name"] == "format_citation"));
 
     let empty = p
         .request(
@@ -227,6 +228,30 @@ async fn stdio_initialize_list_call() {
     let ann_v: serde_json::Value = serde_json::from_str(ann_text).unwrap();
     assert_eq!(ann_v["saved"], true, "got: {ann_text}");
     assert!(!ann_v["id"].as_str().unwrap().is_empty());
+
+    // Citations format in a named style, plain and HTML.
+    let cited = p
+        .request(
+            12,
+            "tools/call",
+            serde_json::json!({
+                "name": "format_citation",
+                "arguments": {"id": added_id, "style": "ieee", "html": true},
+            }),
+        )
+        .await;
+    let cited_text = cited["result"]["content"][0]["text"].as_str().unwrap();
+    let cited_v: serde_json::Value = serde_json::from_str(cited_text).unwrap();
+    assert_eq!(cited_v["style"], "ieee", "got: {cited_text}");
+    assert_eq!(cited_v["citation"], "[1]", "got: {cited_text}");
+    assert!(
+        cited_v["bibliography_entry"]
+            .as_str()
+            .unwrap()
+            .contains("Socket Paper"),
+        "got: {cited_text}"
+    );
+    assert!(cited_v["bibliography_entry_html"].is_string());
 
     p.child.kill().await.ok();
 }
