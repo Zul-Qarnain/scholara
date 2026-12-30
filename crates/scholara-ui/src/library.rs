@@ -56,6 +56,12 @@ impl LibraryStore {
         self.with(|db| db.list_items_keyset(cursor, limit, filter))
     }
 
+    /// Whole-library command-palette search (issue #14): title,
+    /// authors and tags over every live paper, at most `limit` rows.
+    pub fn palette_search(&self, query: &str, limit: usize) -> Result<Vec<ItemSummary>, DbError> {
+        self.with(|db| db.palette_search(query, limit))
+    }
+
     /// Live sidebar counts (all / favorites / unfiled, per collection, per tag).
     pub fn counts(&self) -> Result<SidebarCounts, DbError> {
         self.with(|db| db.sidebar_counts())

@@ -31,6 +31,7 @@ use gpui_component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
+use gpui_component::tooltip::Tooltip;
 
 use scholara_models::{
     AddIdentifierOutcome, AddPdfOutcome, Annotation, Attachment, Collection, Creator,
@@ -61,6 +62,34 @@ gpui::actions!(
 
 /// Rows fetched per keyset page. The list never loads the whole library.
 const PAGE_SIZE: usize = 50;
+
+/// Papers the command palette asks the database for (issue #14): the
+/// whole live library is searched, but only this many rows come back.
+const PALETTE_LIMIT: usize = 50;
+
+/// Tag caps (issue #16). Anything past the cap is summarised as
+/// "+N more" instead of silently vanishing: list cards and the sidebar
+/// name the hidden tags in a tooltip / expand in place, the inspector
+/// expands in place.
+const CARD_TAG_CAP: usize = 5;
+const INSPECTOR_TAG_CAP: usize = 12;
+const SIDEBAR_TAG_CAP: usize = 24;
+
+/// "+N more" for the tags past `cap`, or `None` when they all fit.
+fn tag_overflow_label(total: usize, cap: usize) -> Option<String> {
+    (total > cap).then(|| format!("+{} more", total - cap))
+}
+
+/// The hidden tag names past `cap`, for the "+N more" tooltip.
+fn hidden_tag_names(tags: &[String], cap: usize) -> Option<String> {
+    (tags.len() > cap).then(|| {
+        tags[cap..]
+            .iter()
+            .map(|tag| format!("#{tag}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    })
+}
 
 /// The settings panel's width, in pixels. `scripts/smoke-test.sh` derives
 /// its click coordinates from this and [`SETTINGS_PANEL_H`]; keep the two
@@ -125,6 +154,8 @@ enum Modal {
     Duplicates,
     /// Import a Zotero library.
     ImportZotero,
+    /// Confirm moving one paper to the trash (issue #13).
+    DeletePaper,
     /// Confirm permanently deleting one trashed paper.
     PurgePaper,
     /// Create or edit a saved search.
@@ -312,6 +343,13 @@ pub struct ScholaraApp {
     related_task: Option<Task<()>>,
     /// The in-flight delete.
     delete_task: Option<Task<()>>,
+    /// The paper the delete confirmation is about: id and title.
+    delete_target: Option<(String, String)>,
+    /// The dialog to return to when the delete dialog closes (the
+    /// duplicates dialog, when the paper was removed from there).
+    delete_return_modal: Option<Modal>,
+    /// The last failure of the delete dialog.
+    delete_error: Option<String>,
     /// The loaded page(s) of the trash, most recently trashed first.
     trash_items: Vec<ItemSummary>,
     /// Keyset cursor for the next trash page, `None` at the end.
@@ -333,11 +371,31 @@ pub struct ScholaraApp {
     /// What every command-palette row does, in the order the rows were built.
     ///
     /// The palette only reports the position of a row, so this vector is the
-    /// mapping back to a known action. The papers come first (in the order of
-    /// the loaded page), the commands after them.
+    /// mapping back to a known action. The papers come first (whole-library
+    /// search order), the commands after them.
     palette_actions: Vec<PaletteAction>,
     /// How many of the `palette_actions` belong to the papers group.
     palette_paper_count: usize,
+    /// Papers answering the palette query, from a whole-library
+    /// database search (issue #14) — not the loaded centre-pane page.
+    palette_papers: Vec<ItemSummary>,
+    /// The palette query those papers answer (commands filter on it).
+    palette_query: String,
+    /// The in-flight palette search. Replacing it cancels the previous
+    /// debounce/search, so fast typing runs one query.
+    palette_task: Option<Task<()>>,
+    /// Generation of the latest palette search; stale results whose
+    /// generation has moved on are dropped.
+    palette_seq: u64,
+    /// Fresh palette results landed; the highlight must move to the
+    /// first row on the next frame (the component preserves the old
+    /// selection by path, which pointed at a command while the paper
+    /// search was still in flight).
+    palette_reset_selection: bool,
+    /// Inspector tags past the cap are shown (issue #16).
+    inspector_tags_expanded: bool,
+    /// Sidebar tags past the cap are shown (issue #16).
+    sidebar_tags_expanded: bool,
     /// The colour scheme the user picked.
     theme: ThemeId,
     /// The Scholara mark, drawn in the theme's colour.
@@ -598,6 +656,9 @@ impl ScholaraApp {
             retraction_task: None,
             related_task: None,
             delete_task: None,
+            delete_target: None,
+            delete_return_modal: None,
+            delete_error: None,
             trash_items: Vec::new(),
             trash_next_cursor: None,
             purge_target: None,
@@ -607,6 +668,13 @@ impl ScholaraApp {
             command_state,
             palette_actions: Vec::new(),
             palette_paper_count: 0,
+            palette_papers: Vec::new(),
+            palette_query: String::new(),
+            palette_task: None,
+            palette_seq: 0,
+            palette_reset_selection: false,
+            inspector_tags_expanded: false,
+            sidebar_tags_expanded: false,
             theme: ThemeId::default(),
             logo: logo::render(palette::logo_stroke()),
             collection_name,
@@ -927,29 +995,69 @@ impl ScholaraApp {
         self.duplicate_task = Some(task);
     }
 
-    /// Delete one of the records in a duplicate group.
-    fn delete_duplicate(&mut self, id: String, title: String, cx: &mut Context<Self>) {
+    /// Ask before moving a paper to the trash (issue #13).
+    ///
+    /// Trashing is restorable, but it used to happen on a single click
+    /// with no way back except finding the Trash scope — and the
+    /// permanent delete already asked. Both now confirm, with the
+    /// wording saying which one is reversible. `return_modal` is where
+    /// Cancel (and a successful delete) lands: the duplicates dialog
+    /// when the paper was removed from there, the library otherwise.
+    fn confirm_delete_paper(
+        &mut self,
+        id: String,
+        title: String,
+        return_modal: Option<Modal>,
+        cx: &mut Context<Self>,
+    ) {
+        self.delete_target = Some((id, title));
+        self.delete_return_modal = return_modal;
+        self.delete_error = None;
+        self.modal = Some(Modal::DeletePaper);
+        cx.notify();
+    }
+
+    /// Ask before moving the selected paper to the trash.
+    fn confirm_delete_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected.clone() else {
+            return;
+        };
+        self.confirm_delete_paper(item.id, item.title, None, cx);
+    }
+
+    /// Move the paper the dialog is about to the trash, through the
+    /// daemon. The dialog stays open on failure.
+    fn submit_delete_paper(&mut self, cx: &mut Context<Self>) {
+        let Some((id, title)) = self.delete_target.clone() else {
+            return;
+        };
         let socket = socket_path();
         let task = cx.spawn(async move |this, cx| {
             let result = delete_item(&socket, &id).await;
-            let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
-                match result {
-                    Ok(()) => {
-                        this.status_message = format!("Removed “{title}”");
-                        this.duplicate_groups.retain_mut(|group| {
-                            group.items.retain(|item| item.id != id);
-                            !group.items.is_empty()
-                        });
-                        this.reload(cx);
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                Ok(()) => {
+                    this.status_message = format!("Moved “{title}” to the trash");
+                    if this.selected.as_ref().is_some_and(|item| item.id == id) {
+                        this.selected = None;
+                        this.notes.clear();
+                        this.annotations.clear();
+                        this.attachments.clear();
                     }
-                    Err(e) => {
-                        this.status_message = format!("Could not remove the record: {e}");
-                    }
+                    this.duplicate_groups.retain_mut(|group| {
+                        group.items.retain(|item| item.id != id);
+                        !group.items.is_empty()
+                    });
+                    this.delete_target = None;
+                    this.modal = this.delete_return_modal.take();
+                    this.reload(cx);
                 }
-                cx.notify();
+                Err(e) => {
+                    this.delete_error = Some(format!("Could not delete: {e}"));
+                    cx.notify();
+                }
             });
         });
-        self.duplicate_task = Some(task);
+        self.delete_task = Some(task);
     }
 
     /// Merge a duplicate group into its first record, one drop at a time.
@@ -1758,6 +1866,7 @@ impl ScholaraApp {
                 let (item, notes, annotations, attachments, related) = result;
                 tracing::info!(item = %log_id, ok = item.is_ok(), "item loaded");
                 if let Ok(item) = item {
+                    this.inspector_tags_expanded = false;
                     this.selected = item;
                     this.notes = notes.unwrap_or_default();
                     this.annotations = annotations.unwrap_or_default();
@@ -1939,35 +2048,6 @@ impl ScholaraApp {
             });
         });
         self.related_task = Some(task);
-    }
-
-    /// Delete the selected paper.
-    fn delete_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = self.selected.clone() else {
-            return;
-        };
-        let socket = socket_path();
-        let id = item.id.clone();
-        let title = item.title.clone();
-
-        let task = cx.spawn(async move |this, cx| {
-            let result = delete_item(&socket, &id).await;
-            let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
-                Ok(()) => {
-                    this.status_message = format!("Moved “{title}” to the trash");
-                    this.selected = None;
-                    this.notes.clear();
-                    this.annotations.clear();
-                    this.attachments.clear();
-                    this.reload(cx);
-                }
-                Err(e) => {
-                    this.status_message = format!("Could not delete: {e}");
-                    cx.notify();
-                }
-            });
-        });
-        self.delete_task = Some(task);
     }
 
     /// Save the notes editor back to the daemon.
@@ -2237,10 +2317,11 @@ impl Render for ScholaraApp {
             }
             Some(Modal::AttachPdf) => self.attach_pdf_modal(entity.clone(), cx),
             Some(Modal::Sync) => self.sync_modal(entity.clone(), cx),
-            Some(Modal::CommandPalette) => self.command_palette_modal(cx),
+            Some(Modal::CommandPalette) => self.command_palette_modal(window, cx),
             Some(Modal::Collection) => self.collection_modal(entity.clone(), cx),
             Some(Modal::Duplicates) => self.duplicates_modal(entity.clone(), cx),
             Some(Modal::ImportZotero) => self.import_zotero_modal(entity.clone(), cx),
+            Some(Modal::DeletePaper) => self.delete_paper_modal(entity.clone(), cx),
             Some(Modal::PurgePaper) => self.purge_modal(entity.clone(), cx),
             Some(Modal::SavedSearch) => self.saved_search_modal(entity.clone(), cx),
             Some(Modal::Tag) => self.tag_modal(entity.clone(), cx),
@@ -2427,10 +2508,13 @@ impl ScholaraApp {
                                     .text_color(palette::text())
                                     .cursor_pointer()
                                     .child("⌘K")
-                                    .on_click(move |_, _window, cx| {
+                                    .on_click(move |_, window, cx| {
                                         palette_entity.update(cx, |this, cx| {
-                                            this.modal = Some(Modal::CommandPalette);
-                                            cx.notify();
+                                            this.open_command_palette(
+                                                &OpenCommandPalette,
+                                                window,
+                                                cx,
+                                            );
                                         });
                                     }),
                             )
@@ -4392,6 +4476,93 @@ impl ScholaraApp {
             )
     }
 
+    /// The move-to-trash confirmation (issue #13): the same dialog
+    /// shape as the permanent-delete one, but the wording says plainly
+    /// that this one can be undone from the Trash.
+    fn delete_paper_modal(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> Div {
+        let title = self
+            .delete_target
+            .as_ref()
+            .map(|(_, title)| title.clone())
+            .unwrap_or_default();
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(palette::app_bg())
+            .p(px(24.))
+            .child(
+                div()
+                    .id("modal-delete-paper")
+                    .w_full()
+                    .max_w(px(520.))
+                    .max_h(px(560.))
+                    .overflow_y_scroll()
+                    .p(px(20.))
+                    .rounded_lg()
+                    .bg(palette::panel_bg())
+                    .border_1()
+                    .border_color(palette::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Move to trash?"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette::text_muted())
+                            .child(format!(
+                                "Move “{title}” to the trash? It leaves the library, \
+                                 but nothing is erased: restore it any time from the Trash."
+                            )),
+                    )
+                    .when(self.delete_error.is_some(), |this| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .p(px(8.))
+                                .rounded_md()
+                                .bg(palette::code_bg())
+                                .border_1()
+                                .border_color(palette::border())
+                                .text_size(px(11.))
+                                .text_color(palette::text_muted())
+                                .child(self.delete_error.clone().unwrap_or_default()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .justify_end()
+                            .child(self.action_button(
+                                "btn-cancel-delete",
+                                "Cancel",
+                                entity.clone(),
+                                |this, cx| {
+                                    this.delete_target = None;
+                                    this.modal = this.delete_return_modal.take();
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.action_button(
+                                "btn-confirm-delete",
+                                "Move to trash",
+                                entity.clone(),
+                                |this, cx| this.submit_delete_paper(cx),
+                            )),
+                    ),
+            )
+    }
+
     /// The permanent-delete confirmation: the same dialog shape as
     /// deleting a collection, but the wording says plainly that this
     /// one cannot be undone.
@@ -4562,7 +4733,12 @@ impl ScholaraApp {
                                 .child("Remove")
                                 .on_click(move |_, _window, cx| {
                                     delete_entity.update(cx, |this, cx| {
-                                        this.delete_duplicate(id.clone(), title.clone(), cx);
+                                        this.confirm_delete_paper(
+                                            id.clone(),
+                                            title.clone(),
+                                            Some(Modal::Duplicates),
+                                            cx,
+                                        );
                                     });
                                 }),
                         ),
@@ -5080,45 +5256,72 @@ impl ScholaraApp {
             )
     }
 
-    /// The command palette: the loaded papers and the app's commands,
-    /// filtered as the user types.
+    /// The command palette: papers from a whole-library search and the
+    /// app's commands, filtered as the user types (issue #14).
     ///
     /// It takes over the workspace like the other dialogs do, and the top bar
     /// stays, so the app never loses its frame.
-    fn command_palette_modal(&mut self, cx: &mut Context<Self>) -> Div {
-        // The rows and the actions behind them are built together, in the
-        // same order: the papers first (in the order of the loaded page),
-        // the commands after them. `palette_action` relies on that order to
-        // turn the position the palette reports back into a known action.
+    ///
+    /// The component's own filtering is off (`filterable(false)`): an
+    /// external source answers the query. Papers come from
+    /// `LibraryDb::palette_search` over the whole live library —
+    /// title, authors, tags — debounced and off the UI thread (see
+    /// [`Self::palette_query_changed`]); commands are filtered here by
+    /// the same query. Keyboard navigation is the component's, over
+    /// exactly the rows supplied, and `palette_action` maps the
+    /// reported position back through `palette_actions`, built in the
+    /// same order.
+    fn command_palette_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        if self.palette_reset_selection {
+            self.palette_reset_selection = false;
+            let first = if self.palette_papers.is_empty() {
+                IndexPath::new(0).section(1)
+            } else {
+                IndexPath::new(0).section(0)
+            };
+            let state = self.command_state.clone();
+            // Deferred: the new rows are only installed when the
+            // `Command` element below renders, and setting the
+            // selection before that would clear it instead.
+            window.defer(cx, move |window, cx| {
+                state.update(cx, |state, cx| {
+                    state.set_selected_index(Some(first), window, cx);
+                });
+            });
+        }
         let mut actions: Vec<PaletteAction> = Vec::new();
         let mut papers = CommandGroup::new().label("Papers");
-        for item in &self.items {
+        for item in &self.palette_papers {
             actions.push(PaletteAction::SelectPaper(item.id.clone()));
+            let mut keywords = vec![item.creators.clone()];
+            keywords.extend(item.tags.iter().cloned());
             papers = papers.item(
                 CommandItem::new()
                     .label(item.title.clone())
-                    .keywords([item.id.clone()]),
+                    .keywords(keywords),
             );
         }
         let paper_count = actions.len();
 
-        actions.push(PaletteAction::AddPaper);
-        actions.push(PaletteAction::AddPaperManual);
-        actions.push(PaletteAction::ImportZotero);
-        actions.push(PaletteAction::Sync);
-        actions.push(PaletteAction::Settings);
-        let mut commands = CommandGroup::new()
-            .label("Commands")
-            .item(CommandItem::new().label("Add by identifier…"))
-            .item(CommandItem::new().label("Add paper manually"))
-            .item(CommandItem::new().label("Import from Zotero"))
-            .item(CommandItem::new().label("Sync"))
-            .item(CommandItem::new().label("Settings"));
+        let mut commands = CommandGroup::new().label("Commands");
+        let query = self.palette_query.trim().to_lowercase();
+        let mut command_rows: Vec<(String, PaletteAction)> = vec![
+            ("Add by identifier…".into(), PaletteAction::AddPaper),
+            ("Add paper manually".into(), PaletteAction::AddPaperManual),
+            ("Import from Zotero".into(), PaletteAction::ImportZotero),
+            ("Sync".into(), PaletteAction::Sync),
+            ("Settings".into(), PaletteAction::Settings),
+        ];
         // The schemes are commands too: the palette is the quickest way to
         // switch, without opening the settings dialog first.
         for id in ThemeId::ALL {
-            actions.push(PaletteAction::Theme(id));
-            commands = commands.item(CommandItem::new().label(format!("Theme: {}", id.label())));
+            command_rows.push((format!("Theme: {}", id.label()), PaletteAction::Theme(id)));
+        }
+        for (label, action) in command_rows {
+            if query.is_empty() || label.to_lowercase().contains(&query) {
+                actions.push(action);
+                commands = commands.item(CommandItem::new().label(label));
+            }
         }
 
         let command_count = actions.len() - paper_count;
@@ -5129,11 +5332,22 @@ impl ScholaraApp {
         // that position back into an action.
         let confirm = cx.weak_entity();
         let cancel = cx.weak_entity();
+        let queried = cx.weak_entity();
         let palette = Command::new(&self.command_state)
             .group(papers)
             .group(commands)
             .placeholder("Search papers and commands…")
             .max_h(px(palette_list_max_h(paper_count, command_count)))
+            // Papers are answered by the database and commands filtered
+            // above, so the component must not filter again — a paper
+            // matched by author or tag would vanish under its title.
+            .filterable(false)
+            .on_query(move |query, _window, cx| {
+                let query = query.to_string();
+                let _ = queried.update(cx, |this, cx| {
+                    this.palette_query_changed(query, cx);
+                });
+            })
             // The frame around the palette is drawn by the panel below.
             .bordered(false)
             .bg(palette::panel_bg())
@@ -5167,10 +5381,54 @@ impl ScholaraApp {
             )
     }
 
+    /// The palette query changed: search the whole library for it.
+    ///
+    /// Debounced (120 ms; replacing the task cancels the previous
+    /// wait) and run on the background executor, like every other
+    /// SQLite read. A generation counter drops results that a newer
+    /// query has already superseded.
+    fn palette_query_changed(&mut self, query: String, cx: &mut Context<Self>) {
+        self.palette_query = query.clone();
+        self.palette_seq += 1;
+        let seq = self.palette_seq;
+        let Some(store) = self.store.clone() else {
+            self.palette_papers.clear();
+            cx.notify();
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+            let result = cx
+                .background_executor()
+                .spawn(async move { store.palette_search(&query, PALETTE_LIMIT) })
+                .await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
+                if this.palette_seq != seq || this.modal != Some(Modal::CommandPalette) {
+                    return;
+                }
+                match result {
+                    Ok(papers) => this.palette_papers = papers,
+                    Err(e) => {
+                        this.palette_papers.clear();
+                        this.status_message = format!("Palette search failed: {e}");
+                    }
+                }
+                this.palette_reset_selection = true;
+                cx.notify();
+            });
+        });
+        self.palette_task = Some(task);
+        cx.notify();
+    }
+
     /// Open the command palette.
     ///
     /// The palette starts with an empty query and takes the focus, so the
-    /// user can type right away.
+    /// user can type right away. The empty query is searched too, so
+    /// the rows are the most recent papers in the whole library, not
+    /// whatever page the centre pane happens to hold.
     fn open_command_palette(
         &mut self,
         _action: &OpenCommandPalette,
@@ -5184,6 +5442,7 @@ impl ScholaraApp {
         self.command_state.update(cx, |state, cx| {
             state.focus(window, cx);
         });
+        self.palette_query_changed(String::new(), cx);
         cx.notify();
     }
 
@@ -5691,106 +5950,127 @@ impl ScholaraApp {
         });
 
         let selected_tags = self.filter.effective_tags();
-        let tag_rows = self.counts.tags.iter().take(24).map(|tag| {
-            let entity = entity.clone();
-            let name = tag.tag.clone();
-            let count = tag.count;
-            let dot = tag
-                .color
-                .as_deref()
-                .and_then(palette::parse_hex_color)
-                .unwrap_or_else(palette::text_faint);
-            let edit_entity = entity.clone();
-            let edit_name = name.clone();
-            let delete_entity = entity.clone();
-            let delete_name = name.clone();
-            let active = selected_tags.iter().any(|t| t == &tag.tag);
-            div()
-                .id(format!("tag-{name}"))
-                .h(px(26.))
-                .px(px(8.))
-                .rounded_md()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .overflow_hidden()
-                .bg(if active {
-                    palette::card_active_bg()
-                } else {
-                    gpui::rgba(0x00000000)
-                })
-                .cursor_pointer()
-                .child(
-                    div()
-                        .w(px(16.))
-                        .flex()
-                        .justify_center()
-                        .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(dot)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_size(px(12.))
-                        .text_color(if active {
-                            palette::text()
-                        } else {
-                            palette::text_muted()
-                        })
-                        .truncate()
-                        .child(name.clone()),
-                )
-                .when(active, |this| {
-                    this.child(
+        // Past the cap the sidebar says "+N more" (tooltip names them,
+        // click expands) instead of silently dropping tags (#16).
+        let sidebar_tag_names: Vec<String> =
+            self.counts.tags.iter().map(|tag| tag.tag.clone()).collect();
+        let sidebar_tag_overflow = if self.sidebar_tags_expanded {
+            (sidebar_tag_names.len() > SIDEBAR_TAG_CAP).then(|| "Show fewer".to_string())
+        } else {
+            tag_overflow_label(sidebar_tag_names.len(), SIDEBAR_TAG_CAP)
+        };
+        let sidebar_tag_tooltip =
+            hidden_tag_names(&sidebar_tag_names, SIDEBAR_TAG_CAP).unwrap_or_default();
+        let sidebar_overflow_entity = entity.clone();
+        let tag_rows = self
+            .counts
+            .tags
+            .iter()
+            .take(if self.sidebar_tags_expanded {
+                usize::MAX
+            } else {
+                SIDEBAR_TAG_CAP
+            })
+            .map(|tag| {
+                let entity = entity.clone();
+                let name = tag.tag.clone();
+                let count = tag.count;
+                let dot = tag
+                    .color
+                    .as_deref()
+                    .and_then(palette::parse_hex_color)
+                    .unwrap_or_else(palette::text_faint);
+                let edit_entity = entity.clone();
+                let edit_name = name.clone();
+                let delete_entity = entity.clone();
+                let delete_name = name.clone();
+                let active = selected_tags.iter().any(|t| t == &tag.tag);
+                div()
+                    .id(format!("tag-{name}"))
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded_md()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .overflow_hidden()
+                    .bg(if active {
+                        palette::card_active_bg()
+                    } else {
+                        gpui::rgba(0x00000000)
+                    })
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .w(px(16.))
+                            .flex()
+                            .justify_center()
+                            .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(dot)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(12.))
+                            .text_color(if active {
+                                palette::text()
+                            } else {
+                                palette::text_muted()
+                            })
+                            .truncate()
+                            .child(name.clone()),
+                    )
+                    .when(active, |this| {
+                        this.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(palette::accent())
+                                .child("✓"),
+                        )
+                    })
+                    .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(palette::accent())
-                            .child("✓"),
+                            .text_color(palette::text_faint())
+                            .child(count.to_string()),
                     )
-                })
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(palette::text_faint())
-                        .child(count.to_string()),
-                )
-                .child(
-                    div()
-                        .id(format!("tag-edit-{name}"))
-                        .w(px(16.))
-                        .text_color(palette::text_faint())
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(palette::accent()))
-                        .child(crate::icons::pencil(12.))
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            edit_entity.update(cx, |this, cx| {
-                                this.open_edit_tag(edit_name.clone(), count, window, cx);
-                            });
-                        }),
-                )
-                .child(
-                    div()
-                        .id(format!("tag-delete-{name}"))
-                        .w(px(16.))
-                        .text_color(palette::text_faint())
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(palette::accent()))
-                        .child(crate::icons::x(12.))
-                        .on_click(move |_, _window, cx| {
-                            cx.stop_propagation();
-                            delete_entity.update(cx, |this, cx| {
-                                this.confirm_delete_tag(delete_name.clone(), count, cx);
-                            });
-                        }),
-                )
-                .on_click(move |_, _window, cx| {
-                    entity.update(cx, |this, cx| {
-                        this.toggle_tag(name.clone(), cx);
-                    });
-                })
-        });
+                    .child(
+                        div()
+                            .id(format!("tag-edit-{name}"))
+                            .w(px(16.))
+                            .text_color(palette::text_faint())
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(palette::accent()))
+                            .child(crate::icons::pencil(12.))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                edit_entity.update(cx, |this, cx| {
+                                    this.open_edit_tag(edit_name.clone(), count, window, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(format!("tag-delete-{name}"))
+                            .w(px(16.))
+                            .text_color(palette::text_faint())
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(palette::accent()))
+                            .child(crate::icons::x(12.))
+                            .on_click(move |_, _window, cx| {
+                                cx.stop_propagation();
+                                delete_entity.update(cx, |this, cx| {
+                                    this.confirm_delete_tag(delete_name.clone(), count, cx);
+                                });
+                            }),
+                    )
+                    .on_click(move |_, _window, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.toggle_tag(name.clone(), cx);
+                        });
+                    })
+            });
 
         div()
             .id("sidebar-scroll")
@@ -6282,6 +6562,31 @@ impl ScholaraApp {
                 )
             })
             .children(tag_rows)
+            .when_some(sidebar_tag_overflow, |this, label| {
+                let entity = sidebar_overflow_entity.clone();
+                let tooltip = sidebar_tag_tooltip.clone();
+                this.child(
+                    div()
+                        .id("sidebar-tags-more")
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.))
+                        .text_color(palette::accent())
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(palette::text()))
+                        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                        .child(label)
+                        .on_click(move |_, _window, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.sidebar_tags_expanded = !this.sidebar_tags_expanded;
+                                cx.notify();
+                            });
+                        }),
+                )
+            })
             // The group: where this library meets the others. The
             // connection is remembered on the device, so the everyday work
             // is one click.
@@ -6555,7 +6860,7 @@ impl ScholaraApp {
                                     .child("RETRACTED"),
                             )
                         })
-                        .children(item.tags.iter().take(5).map(|tag| {
+                        .children(item.tags.iter().take(CARD_TAG_CAP).map(|tag| {
                             let (bg, text) =
                                 palette::tag_chip_colors(self.tag_color(tag).as_deref());
                             div()
@@ -6568,7 +6873,28 @@ impl ScholaraApp {
                                 .text_size(px(10.))
                                 .text_color(text)
                                 .child(div().min_w(px(0.)).truncate().child(format!("#{tag}")))
-                        })),
+                        }))
+                        .when_some(
+                            tag_overflow_label(item.tags.len(), CARD_TAG_CAP),
+                            |this, label| {
+                                let tooltip =
+                                    hidden_tag_names(&item.tags, CARD_TAG_CAP).unwrap_or_default();
+                                this.child(
+                                    div()
+                                        .id(format!("item-tags-more-{}", item.id))
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded_sm()
+                                        .bg(palette::button_bg())
+                                        .text_size(px(10.))
+                                        .text_color(palette::accent())
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tooltip.clone()).build(window, cx)
+                                        })
+                                        .child(label),
+                                )
+                            },
+                        ),
                 )
                 .on_click(move |_, _window, cx| {
                     tracing::info!(item = %id, "library card clicked");
@@ -7333,38 +7659,84 @@ impl ScholaraApp {
                 .mt(px(6.))
                 .child("TAGS"),
         );
-        body = body.child(div().flex().flex_row().flex_wrap().gap(px(6.)).children(
-            item.tags.iter().map(|tag| {
-                let (bg, text) = palette::tag_chip_colors(self.tag_color(tag).as_deref());
-                let remove_entity = entity.clone();
-                let remove_tag = tag.clone();
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.))
-                    .px(px(7.))
-                    .py(px(2.))
-                    .rounded_sm()
-                    .max_w(px(180.))
-                    .overflow_hidden()
-                    .bg(bg)
-                    .text_size(px(10.))
-                    .text_color(text)
-                    .child(div().min_w(px(0.)).truncate().child(format!("#{tag}")))
-                    .child(
+        let inspector_tag_overflow = if self.inspector_tags_expanded {
+            (item.tags.len() > INSPECTOR_TAG_CAP).then(|| "Show fewer".to_string())
+        } else {
+            tag_overflow_label(item.tags.len(), INSPECTOR_TAG_CAP)
+        };
+        let inspector_overflow_entity = entity.clone();
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(6.))
+                .children(
+                    item.tags
+                        .iter()
+                        .take(if self.inspector_tags_expanded {
+                            usize::MAX
+                        } else {
+                            INSPECTOR_TAG_CAP
+                        })
+                        .map(|tag| {
+                            let (bg, text) =
+                                palette::tag_chip_colors(self.tag_color(tag).as_deref());
+                            let remove_entity = entity.clone();
+                            let remove_tag = tag.clone();
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded_sm()
+                                .max_w(px(180.))
+                                .overflow_hidden()
+                                .bg(bg)
+                                .text_size(px(10.))
+                                .text_color(text)
+                                .child(div().min_w(px(0.)).truncate().child(format!("#{tag}")))
+                                .child(
+                                    div()
+                                        .id(format!("tag-remove-{tag}"))
+                                        .cursor_pointer()
+                                        .child("✕")
+                                        .on_click(move |_, _window, cx| {
+                                            remove_entity.update(cx, |this, cx| {
+                                                this.change_selected_tags(
+                                                    remove_tag.clone(),
+                                                    false,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                        }),
+                )
+                .when_some(inspector_tag_overflow, |this, label| {
+                    let entity = inspector_overflow_entity.clone();
+                    this.child(
                         div()
-                            .id(format!("tag-remove-{tag}"))
+                            .id("inspector-tags-more")
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded_sm()
+                            .bg(palette::button_bg())
+                            .text_size(px(10.))
+                            .text_color(palette::accent())
                             .cursor_pointer()
-                            .child("✕")
+                            .child(label)
                             .on_click(move |_, _window, cx| {
-                                remove_entity.update(cx, |this, cx| {
-                                    this.change_selected_tags(remove_tag.clone(), false, cx);
+                                entity.update(cx, |this, cx| {
+                                    this.inspector_tags_expanded = !this.inspector_tags_expanded;
+                                    cx.notify();
                                 });
                             }),
                     )
-            }),
-        ));
+                }),
+        );
         body = body.child(
             div()
                 .flex()
@@ -7383,37 +7755,61 @@ impl ScholaraApp {
                     }),
                 ),
         );
-        let suggestions: Vec<String> = self
+        let all_suggestions: Vec<String> = self
             .counts
             .tags
             .iter()
             .map(|t| t.tag.clone())
             .filter(|t| !item.tags.iter().any(|x| x.eq_ignore_ascii_case(t)))
-            .take(8)
             .collect();
+        let suggestions: Vec<String> = all_suggestions.iter().take(8).cloned().collect();
+        let suggestion_overflow = tag_overflow_label(all_suggestions.len(), 8);
+        let suggestion_tooltip = hidden_tag_names(&all_suggestions, 8).unwrap_or_default();
         if !suggestions.is_empty() {
-            body = body.child(div().flex().flex_row().flex_wrap().gap(px(6.)).children(
-                suggestions.iter().map(|tag| {
-                    let (bg, text) = palette::tag_chip_colors(self.tag_color(tag).as_deref());
-                    let add_entity = entity.clone();
-                    let add_tag = tag.clone();
-                    div()
-                        .id(format!("tag-suggest-{tag}"))
-                        .px(px(7.))
-                        .py(px(2.))
-                        .rounded_sm()
-                        .bg(bg)
-                        .text_size(px(10.))
-                        .text_color(text)
-                        .cursor_pointer()
-                        .child(format!("+ #{tag}"))
-                        .on_click(move |_, _window, cx| {
-                            add_entity.update(cx, |this, cx| {
-                                this.change_selected_tags(add_tag.clone(), true, cx);
-                            });
-                        })
-                }),
-            ));
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(suggestions.iter().map(|tag| {
+                        let (bg, text) = palette::tag_chip_colors(self.tag_color(tag).as_deref());
+                        let add_entity = entity.clone();
+                        let add_tag = tag.clone();
+                        div()
+                            .id(format!("tag-suggest-{tag}"))
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded_sm()
+                            .bg(bg)
+                            .text_size(px(10.))
+                            .text_color(text)
+                            .cursor_pointer()
+                            .child(format!("+ #{tag}"))
+                            .on_click(move |_, _window, cx| {
+                                add_entity.update(cx, |this, cx| {
+                                    this.change_selected_tags(add_tag.clone(), true, cx);
+                                });
+                            })
+                    }))
+                    .when_some(suggestion_overflow, |this, label| {
+                        let tooltip = suggestion_tooltip.clone();
+                        this.child(
+                            div()
+                                .id("tag-suggestions-more")
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded_sm()
+                                .bg(palette::button_bg())
+                                .text_size(px(10.))
+                                .text_color(palette::accent())
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tooltip.clone()).build(window, cx)
+                                })
+                                .child(label),
+                        )
+                    }),
+            );
         }
 
         body = body.child(
@@ -7784,7 +8180,7 @@ impl ScholaraApp {
                     .text_color(palette::text_muted())
                     .child("Delete")
                     .on_click(move |_, _window, cx| {
-                        delete_entity.update(cx, |this, cx| this.delete_selected(cx));
+                        delete_entity.update(cx, |this, cx| this.confirm_delete_selected(cx));
                     }),
             ),
         );
@@ -8444,7 +8840,8 @@ fn ulid() -> String {
 #[cfg(test)]
 mod citation_tests {
     use super::{
-        SETTINGS_PANEL_H, citation_text, palette_list_max_h, settings_panel_h, trashed_date,
+        CARD_TAG_CAP, SETTINGS_PANEL_H, citation_text, hidden_tag_names, palette_list_max_h,
+        settings_panel_h, tag_overflow_label, trashed_date,
     };
     use scholara_models::{Creator, ItemType};
 
@@ -8482,6 +8879,24 @@ mod citation_tests {
         assert!(palette_list_max_h(5, 7) > palette_list_max_h(4, 7));
         // ...but a large library scrolls instead of filling the window.
         assert_eq!(palette_list_max_h(500, 7), 540.);
+    }
+
+    #[test]
+    fn tag_overflow_summarises_only_what_the_cap_hides() {
+        // At or under the cap everything shows; no chip.
+        assert_eq!(tag_overflow_label(0, CARD_TAG_CAP), None);
+        assert_eq!(tag_overflow_label(CARD_TAG_CAP, CARD_TAG_CAP), None);
+        // Past it, the chip counts exactly the hidden tags.
+        assert_eq!(
+            tag_overflow_label(CARD_TAG_CAP + 3, CARD_TAG_CAP).as_deref(),
+            Some("+3 more")
+        );
+        let tags: Vec<String> = (0..8).map(|i| format!("tag{i}")).collect();
+        assert_eq!(
+            hidden_tag_names(&tags, CARD_TAG_CAP).as_deref(),
+            Some("#tag5, #tag6, #tag7")
+        );
+        assert_eq!(hidden_tag_names(&tags[..CARD_TAG_CAP], CARD_TAG_CAP), None);
     }
 
     #[test]

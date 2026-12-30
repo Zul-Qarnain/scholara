@@ -6,6 +6,23 @@ All notable changes to Scholara are documented here, following
 
 ## [Unreleased]
 
+### Fixed
+- **Desktop polish (issues #13, #14, #16, #17).** Moving a paper to
+  the trash now asks first — from the inspector and from the
+  duplicates dialog (which it returns to) — with wording that says it
+  is restorable, matching the permanent-delete confirmation that
+  already existed. The command palette searches the whole live
+  library through the database (title, authors, tags; at most 50
+  rows, debounced off the UI thread) instead of filtering only the
+  page loaded in the centre pane, so papers beyond page one or
+  outside the current filter are reachable; commands filter on the
+  same query and keyboard navigation is unchanged. Capped tag lists
+  no longer drop tags silently: list cards and inspector tag
+  suggestions show a "+N more" chip whose tooltip names the hidden
+  tags, and the inspector (past 12) and sidebar (past 24) expand in
+  place. The window has a 1024x640 minimum size, so the fixed-width
+  sidebar and inspector cannot crush the centre pane.
+
 ### Added
 - **CSL-JSON and CSV import; Zotero import keeps the tree, notes and
   annotations.** `scholara import file.json` / `file.csv` (auto-detected,

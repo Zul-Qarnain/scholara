@@ -53,6 +53,10 @@ the [changelog](../CHANGELOG.md).
   cycle/missing-parent creation refused, delete reparents children
   (papers stay), and the tree syncs through the op log
   (`collection create --parent`, `collection list|rename|delete`).
+- **Desktop polish (#13, #14, #16, #17)** — trash asks for
+  confirmation like permanent delete does; the command palette
+  searches the whole library, not the loaded page; capped tag lists
+  show "+N more" (tooltip/expand); the window minimum is 1024x640.
 - **Reading queue** (unread/reading/read + priority, remembered PDF
   page), **CrossRef retraction checks**, **related items** (synced),
   and **RSS/Atom feeds** refreshed manually into a collection.
@@ -230,7 +234,7 @@ next-step guidance; the contributor list below orders the work.
 | Accessibility (screen reader, keyboard) | partial | Command palette and keyboard zoom; no screen-reader wiring verified in the UI code and no documented keyboard map beyond palette/zoom | M | M |
 | Localisation (UI languages, citation locales) | missing | All strings are hard-coded English; no i18n files | M | M |
 | Dark mode / themes | done | Midnight, Parchment, and Ink schemes, remembered per device | — | — |
-| Command palette | done (beyond Zotero) | Cmd/Ctrl-K paper and command search | — | — |
+| Command palette | done (beyond Zotero) | Cmd/Ctrl-K; papers searched across the whole live library in the database (title/authors/tags, ≤50 rows, debounced), commands filtered on the same query | — | — |
 | Semantic/similarity search | partial (beyond Zotero) | CLI `search --semantic` ranks title+abstract by hashed-embedding cosine with a scan cap; it matches shared words, not meaning, and is not in the UI or MCP | M | S–M |
 | Auto-update | done | Desktop updater against GitHub Releases AppImages | — | — |
 

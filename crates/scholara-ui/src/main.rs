@@ -81,6 +81,12 @@ fn main() -> anyhow::Result<()> {
                 gpui::Point::default(),
                 gpui::size(px(1440.), px(900.)),
             ))),
+            // Issue #17: the sidebar (248px) and inspector (340px) hold
+            // their width, so below ~1024px the centre pane was crushed
+            // to nothing. 1024x640 leaves it ~436px and keeps the top
+            // bar, tab strip and a few cards usable. `window_min_size`
+            // is the pinned gpui-pre 0.3.14 `WindowOptions` field.
+            window_min_size: Some(gpui::size(px(1024.), px(640.))),
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some(format!("Scholara {}", env!("CARGO_PKG_VERSION")).into()),
                 ..Default::default()

@@ -2523,6 +2523,29 @@ impl LibraryDb {
         Ok(Page { items, next_cursor })
     }
 
+    /// Whole-library search for the command palette (issue #14).
+    ///
+    /// The palette used to filter only the page already loaded in the
+    /// centre pane, so a paper beyond page one (or outside the current
+    /// sidebar filter) could never be jumped to. This queries the live
+    /// library directly — title/DOI/abstract/rich fields via the same
+    /// branches as the global search box, plus authors and tags — and
+    /// returns at most `limit` summaries (clamped to 1..=50), newest
+    /// first. An empty query returns the most recently added papers,
+    /// which is what the palette shows before the user types. Trashed
+    /// papers are never returned.
+    pub fn palette_search(&self, query: &str, limit: usize) -> Result<Vec<ItemSummary>, DbError> {
+        let query = query.trim();
+        let filter = ItemFilter {
+            query: (!query.is_empty()).then(|| query.to_string()),
+            sort: ItemSort::AddedNewest,
+            ..ItemFilter::default()
+        };
+        Ok(self
+            .list_items_keyset(None, limit.clamp(1, 50), &filter)?
+            .items)
+    }
+
     /// Full item by id, or `None`. Reconstructs creators (position order),
     /// tags, and collections. Returns soft-deleted rows too (caller filters).
     pub fn get_item(&self, id: &str) -> Result<Option<Item>, DbError> {
@@ -5569,6 +5592,46 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn palette_search_covers_the_whole_library_by_title_author_and_tag() {
+        let mut t = TempDb::new();
+        // 60 filler papers push the target beyond the first keyset page
+        // (50), which is exactly where the old palette lost it.
+        for i in 0..60 {
+            t.db.insert_item(&sample(&format!("Filler Paper {i}"), None))
+                .unwrap();
+        }
+        let mut target = sample("Quantum Widgets Revisited", Some("widgetry"));
+        target.creators[0].family_name = "Zebra".into();
+        target.creators[0].given_name = "Zelda".into();
+        let target_id = target.id.clone();
+        t.db.insert_item(&target).unwrap();
+        // A trashed match must not surface.
+        let trashed = sample("Quantum Widgets in the Trash", Some("widgetry"));
+        let trashed_id = trashed.id.clone();
+        t.db.insert_item(&trashed).unwrap();
+        t.db.delete_item(&trashed_id, 1_700_000_000_001).unwrap();
+
+        for query in ["Quantum Widgets", "Zebra", "zelda", "widgetry"] {
+            let hits = t.db.palette_search(query, 50).unwrap();
+            assert_eq!(
+                hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+                vec![target_id.as_str()],
+                "query {query:?} finds only the live target"
+            );
+        }
+        // Empty query: recent papers, capped at the limit.
+        assert_eq!(t.db.palette_search("", 50).unwrap().len(), 50);
+        assert_eq!(t.db.palette_search("  ", 5).unwrap().len(), 5);
+        // The limit is clamped, never unbounded.
+        assert_eq!(t.db.palette_search("", 10_000).unwrap().len(), 50);
+        assert!(
+            t.db.palette_search("no such paper xyzzy", 50)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
