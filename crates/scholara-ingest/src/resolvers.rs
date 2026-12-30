@@ -774,9 +774,15 @@ impl MetadataEnricher {
         fetch_crossref_updates(&self.client, &self.bases.crossref, doi).await
     }
 
-    /// Download and validate a PDF (magic bytes + size cap).
+    /// Download and validate a PDF (magic bytes + size cap). Downloads
+    /// get a longer leash than metadata lookups: the 6 s enrichment
+    /// client would abort most real PDFs mid-transfer.
     pub async fn download_pdf(&self, url: &str) -> Result<Vec<u8>, IngestError> {
-        download_pdf(&self.client, url, MAX_PDF_BYTES).await
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| self.client.clone());
+        download_pdf(&client, url, MAX_PDF_BYTES).await
     }
 
     /// Fill `item`'s missing fields from the resolved metadata.

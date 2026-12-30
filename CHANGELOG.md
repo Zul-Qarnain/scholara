@@ -7,6 +7,30 @@ All notable changes to Scholara are documented here, following
 ## [Unreleased]
 
 ### Added
+- **Clean-room embedded-metadata capture (issue #32).** The browser
+  extension now harvests the page's embedded metadata from public
+  standards only — HighWire `citation_*` tags (title, authors, date,
+  journal/conference, volume, issue, pages, publisher, ISBN, ISSN,
+  DOI/arXiv/PMID, `citation_pdf_url`, abstract, keywords), Dublin
+  Core `DC.*`, schema.org JSON-LD (`ScholarlyArticle` and friends),
+  OpenGraph, and COinS — and the connector maps it onto the item's
+  rich fields (`scholara_ingest::embedded`, priority
+  citation > JSON-LD > Dublin Core > COinS > OpenGraph). Three
+  hand-written URL rules (arXiv abs/pdf, PubMed article, doi.org)
+  cover identifier-only pages. DOI/arXiv/ISBN/PMID enrichment still
+  fills only fields the page left missing, and an offline resolver
+  still saves the capture exactly as submitted. Saving a paper the
+  library already owns files onto the existing record instead of
+  duplicating it. When the page advertises a PDF, it is downloaded
+  through the validated attach path (`%PDF-` magic + 50 MiB cap) and
+  attached; a PDF failure is reported in `pdf_status` and never
+  loses the save. The popup gains a collection picker and a tag
+  picker (existing tags plus new ones), backed by new authenticated
+  `GET /v1/collections` and `GET /v1/tags` endpoints; IPC gains
+  `library.collections.list`, `library.tags.list`,
+  `library.duplicates.check` and `library.attachments.list`. This is
+  generic embedded-metadata capture, not a site-translator corpus:
+  pages that embed no standard metadata still save as title + URL.
 - Annotations and attachment files now sync (issue #33, the rest).
   Highlights create/edit/delete as their own op-log entity
   (`annotations`, tombstoned deletes, whole-annotation HLC

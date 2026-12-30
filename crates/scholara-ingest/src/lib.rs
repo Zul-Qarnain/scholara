@@ -1,8 +1,12 @@
 //! Zotero interchange import + metadata ingest (Spec 01 §import, Spec 05).
 //!
 //! v0 seam: `ZoteroImporter` trait + `ImportReport`. Tier-1 resolvers live in
-//! [`resolvers`]; Tier-2 `rquickjs` translators plug in behind this boundary.
+//! [`resolvers`]; clean-room embedded-metadata capture (citation_* /
+//! Dublin Core / JSON-LD / OpenGraph / COinS + arXiv/PubMed/doi.org URL
+//! rules) lives in [`embedded`]; the Tier-2 `rquickjs` runtime shell in
+//! [`translators`] is not a translator corpus and ships no site rules.
 
+pub mod embedded;
 pub mod feeds;
 pub mod identify;
 pub mod resolvers;

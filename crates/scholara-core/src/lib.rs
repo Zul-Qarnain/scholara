@@ -698,6 +698,22 @@ impl AppEngine {
         Ok(merged)
     }
 
+    /// The existing record `item` duplicates, if any: `(id, title,
+    /// matched_on)` where matched_on is `doi`/`isbn`/`arxiv`/`pmid`/
+    /// `title`. Capture paths check this before inserting so saving
+    /// the same paper twice files onto the record already owned.
+    pub fn find_existing_duplicate(
+        &self,
+        item: &Item,
+    ) -> Result<Option<(String, String, String)>, CoreError> {
+        let hit = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .find_existing_duplicate(item)?;
+        Ok(hit.map(|(id, title, matched)| (id, title, matched.to_owned())))
+    }
+
     pub fn find_duplicates(&self) -> Result<Vec<scholara_models::DuplicateGroup>, CoreError> {
         Ok(self
             .db

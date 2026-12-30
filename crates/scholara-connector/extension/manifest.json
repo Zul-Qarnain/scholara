@@ -2,9 +2,16 @@
   "manifest_version": 3,
   "name": "Scholara",
   "version": "0.1.0",
-  "description": "Save the current page to your local Scholara library in one click. The page's DOI/arXiv id, when it has one, goes to your local connector, which may look it up on CrossRef/arXiv to fill in metadata.",
-  "permissions": ["activeTab", "scripting", "storage"],
-  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "description": "Save the current page to your local Scholara library in one click, with its embedded citation metadata (citation_*, Dublin Core, JSON-LD, OpenGraph, COinS), its advertised PDF, and your choice of collection and tags. Everything goes to your local connector only.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
   "action": {
     "default_title": "Save to Scholara",
     "default_popup": "popup.html"

@@ -10,6 +10,8 @@
 //! `library.duplicates`, `library.annotation.upsert`, `library.annotations.list`, `library.item_chunks`,
 //! `library.favorite.set`, `library.note.upsert`, `library.note.delete`,
 //! `library.attachment.add`, `library.attachment.delete`,
+//! `library.collections.list`, `library.tags.list`,
+//! `library.duplicates.check`, `library.attachments.list`,
 //! `library.annotation.delete`,
 //! `library.add_by_identifier`, `library.add_pdf`,
 //! `library.sync.run`, `library.subscribe` (after the ack, the
@@ -299,6 +301,10 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         "library.zotero.import" => zotero_import_frame(req, engine).await,
         "library.note.upsert" => note_upsert_frame(req, engine).await,
         "library.note.delete" => note_delete_frame(req, engine).await,
+        "library.collections.list"
+        | "library.tags.list"
+        | "library.duplicates.check"
+        | "library.attachments.list" => capture_frame(req, engine).await,
         "library.attachment.add" => attachment_add_frame(req, engine).await,
         "library.attachment.delete" => attachment_delete_frame(req, engine).await,
         "library.annotation.delete" => annotation_delete_frame(req, engine).await,
@@ -676,6 +682,66 @@ async fn note_delete_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<
     Ok(match res {
         Ok(Ok(deleted)) => ok(&req.id, serde_json::json!({"deleted": deleted})),
         Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for the browser-capture reads: the popup's
+/// collection/tag pickers, the save-time duplicate check, and an
+/// item's attachments (so a re-save does not fetch a second PDF).
+///
+/// - `library.collections.list` — result `{collections}` (flat,
+///   name order; `parent_id` builds the tree).
+/// - `library.tags.list` — result `{tags}` (`TagCount` rows).
+/// - `library.duplicates.check` — params `{item}`, result
+///   `{duplicate: {id, title, matched_on} | null}`.
+/// - `library.attachments.list` — params `{id}`, result
+///   `{attachments}`.
+async fn capture_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
+    let eng = Arc::clone(engine);
+    let method = req.method.clone();
+    let params = req.params.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        match method.as_str() {
+            "library.collections.list" => eng
+                .list_collections()
+                .map(|collections| serde_json::json!({ "collections": collections }))
+                .map_err(|e| e.to_string()),
+            "library.tags.list" => eng
+                .list_tags()
+                .map(|tags| serde_json::json!({ "tags": tags }))
+                .map_err(|e| e.to_string()),
+            "library.duplicates.check" => {
+                let Some(item_v) = params.get("item") else {
+                    return Err("need item".into());
+                };
+                let item: Item =
+                    serde_json::from_value(item_v.clone()).map_err(|e| e.to_string())?;
+                eng.find_existing_duplicate(&item)
+                    .map(|hit| {
+                        let duplicate = hit.map(|(id, title, matched_on)| {
+                            serde_json::json!({
+                                "id": id, "title": title, "matched_on": matched_on,
+                            })
+                        });
+                        serde_json::json!({ "duplicate": duplicate })
+                    })
+                    .map_err(|e| e.to_string())
+            }
+            _ => {
+                let Some(id) = params.get("id").and_then(Value::as_str) else {
+                    return Err("need id".into());
+                };
+                eng.list_attachments(id)
+                    .map(|attachments| serde_json::json!({ "attachments": attachments }))
+                    .map_err(|e| e.to_string())
+            }
+        }
+    })
+    .await;
+    Ok(match res {
+        Ok(Ok(v)) => ok(&req.id, v),
+        Ok(Err(e)) => err(&req.id, -32000, e),
         Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
     })
 }

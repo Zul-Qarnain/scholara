@@ -130,9 +130,10 @@ the [changelog](../CHANGELOG.md).
    common citation styles render (APA 7, MLA 9, Chicago author-date,
    IEEE, Vancouver) but there is no general CSL engine for the
    thousands of other styles and no Word/LibreOffice/Google Docs
-   cite-while-you-write plugin, no clean-room site
-   translators beyond citation meta tags, no PDF identification from a
-   dropped file, and only basic PDF annotation tools.
+   cite-while-you-write plugin, no site translators beyond generic
+   embedded-metadata capture (`citation_*`/Dublin Core/JSON-LD/
+   OpenGraph/COinS + arXiv/PubMed/doi.org URL rules), and only basic
+   PDF annotation tools.
 3. **Sync covers the library, with stated limits.** Items,
    collections, saved searches, tag changes, related-item links,
    favorites, reading status/priority, notes, annotations and
@@ -194,8 +195,8 @@ next-step guidance; the contributor list below orders the work.
 | Metadata lookup by arXiv ID | done | Browser capture enrichment, plus desktop/CLI add-by-identifier resolving through the arXiv API, with the arXiv PDF attached | — | — |
 | Metadata lookup by ISBN / PMID | done | ISBN-10/13 checksum-validated and normalised to ISBN-13, resolved via Open Library with Google Books fallback; PMID via PubMed E-utilities. Desktop + CLI | — | — |
 | Retrieve metadata for a dropped PDF / find an available PDF | done | Identifier add auto-downloads a legal OA PDF (arXiv/Unpaywall/OpenAlex, magic-byte + size validation); `scholara add --pdf` / desktop Add-a-PDF identifies a dropped PDF from its first pages (DOI/arXiv/ISBN/title), resolves, dedupes onto the existing record, attaches + indexes, and keeps a stub with the file when identification fails. No OCR, no drag-and-drop yet | — | — |
-| Browser connector capture (rich metadata + PDF, choose collection/tags) | partial | MV3 popup sends the page title/URL plus `citation_doi`/`citation_arxiv_id` identifiers, and the connector enriches missing fields from CrossRef/arXiv; still no PDF capture and no collection/tag picker | H | M |
-| Site translators (hundreds of sites) | missing (runtime stub) | Only a lazy JavaScript runtime shell in `scholara-ingest`; the clean-room rule also bars shipping Zotero's translator corpus, so this needs our own extractors (embedded metadata such as citation meta tags, JSON-LD, COinS) | H | L |
+| Browser connector capture (rich metadata + PDF, choose collection/tags) | done | MV3 popup harvests the page's embedded metadata (`citation_*`, Dublin Core, JSON-LD, OpenGraph, COinS) and sends it to the connector, which maps it onto the rich fields, enriches only missing fields from CrossRef/arXiv/OpenAlex/PubMed, downloads the advertised `citation_pdf_url` through the validated attach path (`%PDF-` + size cap; failure never loses the save), and files duplicate saves onto the existing record. Popup has a collection picker and tag picker over authenticated `GET /v1/collections` / `GET /v1/tags` | — | — |
+| Site translators (hundreds of sites) | partial (generic, clean-room) | No per-site translator corpus and none planned from Zotero's (clean-room rule). Instead: generic embedded-metadata extractors (`citation_*` > JSON-LD > Dublin Core > COinS > OpenGraph in `scholara_ingest::embedded`) plus three hand-written URL rules (arXiv abs/pdf, PubMed, doi.org). Pages embedding no standard metadata save as title + URL only — site-specific extraction for such pages is still missing | H | L |
 | Export BibLaTeX | done | `scholara-bib` exporter with stable cite keys; used by MCP, the connector export endpoint, and the inspector's Copy BibLaTeX | — | — |
 | Export BibTeX | done | `export_bibtex` in `scholara-bib`, CLI `scholara export --format bibtex`; carries the rich fields | — | — |
 | Export RIS | done | `export_ris` in `scholara-bib`, CLI `scholara export --format ris`; carries the rich fields | — | — |
@@ -221,7 +222,7 @@ next-step guidance; the contributor list below orders the work.
 | Import RIS | done | `import_ris` in `scholara-bib`, CLI `scholara import file.ris`; rich fields kept (SN carries ISBN or ISSN, not both) | — | — |
 | Import other (Mendeley/EndNote/CSL-JSON/CSV) | missing | No importers for these yet; CSL-JSON and CSV are export-only today | L | M |
 | Rich item fields (journal, volume, pages, publisher, ISBN, ISSN, edition…) | done | Model + migrated schema + inspector DETAILS + Edit form/`scholara edit` with validation + all importers/exporters + Zotero import | — | — |
-| API (web API / local HTTP API) | partial | Local connector HTTP API (save/search/get/delete/export/events) with bearer auth; no collections/tags/notes endpoints and no hosted API | M | M |
+| API (web API / local HTTP API) | partial | Local connector HTTP API (save with embedded-metadata capture + PDF attach, collections/tags picker reads, search/get/delete/export/events) with bearer auth; no notes endpoints and no hosted API | M | M |
 | MCP server | done (beyond Zotero) | 10 tools over stdio on `rmcp` 2.1 (MCP `2025-11-25`), including real chunks + `search_full_text`; caveats: `get_citation_graph` returns no edges yet, `add_paper` is a title stub, no Streamable HTTP transport | — | — |
 | Plugins/extensions | missing | No plugin API or loader | M | L |
 | Mobile apps (iOS/Android) | missing | Desktop Linux AppImage; CLI/daemon/MCP on Windows/macOS; no mobile | H | L |
@@ -281,10 +282,12 @@ including the star requirement for merging.
   remaining piece is a general CSL engine for the thousands of other
   styles (likely evaluating an existing Rust CSL engine) and a
   Word/LibreOffice/Google Docs plugin with live citations.
-- **Site translators,
-  plugins, mobile, localisation** (M–H, M–L each): all genuinely
-  missing. Translators must be clean-room extractors built on embedded
-  page metadata (citation meta tags, JSON-LD, COinS) — never Zotero's
+- **Site translators beyond embedded metadata, plugins, mobile,
+  localisation** (M–H, M–L each): generic clean-room capture
+  (citation meta tags, Dublin Core, JSON-LD, OpenGraph, COinS, plus
+  arXiv/PubMed/doi.org URL rules) has landed; per-site extraction for
+  pages that embed no standard metadata, and the rest, are genuinely
+  missing. Translators must stay clean-room — never Zotero's
   translator corpus.
 
 ### Strengths worth building on

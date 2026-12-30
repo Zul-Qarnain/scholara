@@ -1,11 +1,13 @@
 # Scholara browser extension (Manifest V3)
 
-One-click save of the current page into your local Scholara library.
-The extension talks only to your own `scholara-connector` on
-`127.0.0.1`. When the page carries a DOI or arXiv id, the connector
-may look that identifier up on CrossRef / arXiv to fill in metadata
-(authors, year, abstract) — if that lookup fails or you are offline,
-the save still lands exactly as submitted.
+One-click save of the current page into your local Scholara library,
+with its embedded citation metadata, its advertised PDF, and your
+choice of collection and tags. The extension talks only to your own
+`scholara-connector` on `127.0.0.1`. When the page carries a DOI or
+arXiv id, the connector may look that identifier up on CrossRef /
+arXiv to fill in whatever metadata the page itself did not state —
+if that lookup fails or you are offline, the save still lands
+exactly as submitted.
 
 ## Run the connector
 
@@ -32,15 +34,30 @@ Add-on…** → pick `manifest.json` in this directory.
 
 ## What it saves
 
-- Title and URL of the active tab (editable before saving).
-- The page's `citation_doi` / `citation_arxiv_id` meta tags, when it
-  has them, so the connector can resolve full metadata.
-- arXiv abs/pdf pages are saved as preprints, with the year taken from
-  the arXiv id; doi.org links as journal articles; everything else as
-  a web page.
-- The connector also detects a DOI/arXiv id in the saved URL itself,
-  resolves it, and fills only the fields the save left missing —
-  submitted values always win.
+- Title and URL of the active tab (title editable before saving; the
+  page's bibliographic title is prefilled when it has one).
+- The page's embedded metadata, harvested generically from public
+  standards — HighWire `citation_*` tags (authors, date, journal,
+  volume, issue, pages, publisher, ISBN, ISSN, DOI/arXiv/PMID,
+  abstract, keywords), Dublin Core `DC.*`, schema.org JSON-LD,
+  OpenGraph, and COinS. This is clean-room generic capture, not a
+  site-translator corpus: a page embedding none of these saves as
+  title + URL.
+- The PDF the page advertises (`citation_pdf_url`), downloaded by
+  the connector through its validated attach path (`%PDF-` check +
+  size cap) and attached to the record. If the download fails, the
+  metadata save still lands and the popup says so.
+- Your pick of collection (subcollections indented) and tags
+  (existing tags as checkboxes, plus new comma-separated ones),
+  loaded from the connector's authenticated `/v1/collections` and
+  `/v1/tags` endpoints.
+- arXiv abs/pdf pages are saved as preprints, PubMed article pages
+  and doi.org links as journal articles (hand-written URL rules);
+  the connector also detects a DOI/arXiv id in the saved URL itself.
+- The connector resolves the DOI/arXiv/ISBN/PMID and fills only the
+  fields the page left missing — submitted values always win, and
+  saving a paper already in the library files onto the existing
+  record instead of duplicating it.
 
 ## Notes
 

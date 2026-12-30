@@ -16,8 +16,8 @@
 use crate::{Client, IpcError};
 use scholara_core::{AppEngine, CoreError};
 use scholara_models::{
-    Annotation, DomainEvent, FullTextHit, Item, ItemChunk, ItemFilter, ItemSummary, OpLogEntry,
-    Page,
+    Annotation, Attachment, Collection, DomainEvent, FullTextHit, Item, ItemChunk, ItemFilter,
+    ItemSummary, OpLogEntry, Page, TagCount,
 };
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -44,6 +44,17 @@ pub enum BackendError {
     /// A payload could not be decoded.
     #[error("payload: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+/// An existing record a capture duplicates (save-time check).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DuplicateHit {
+    /// The existing item's id.
+    pub id: String,
+    /// The existing item's title.
+    pub title: String,
+    /// What matched: `doi`, `isbn`, `arxiv`, `pmid` or `title`.
+    pub matched_on: String,
 }
 
 /// The library operations the connector's HTTP API needs.
@@ -99,6 +110,28 @@ pub trait LibraryBackend: Send + Sync + 'static {
         &'a self,
         annotation: Annotation,
     ) -> BoxFuture<'a, Result<(), BackendError>>;
+    /// Every collection (flat, name order) — the popup picker.
+    fn list_collections<'a>(&'a self) -> BoxFuture<'a, Result<Vec<Collection>, BackendError>>;
+    /// Every tag with its live count — the popup picker.
+    fn list_tags<'a>(&'a self) -> BoxFuture<'a, Result<Vec<TagCount>, BackendError>>;
+    /// The existing record `item` duplicates, if any.
+    fn find_duplicate<'a>(
+        &'a self,
+        item: Item,
+    ) -> BoxFuture<'a, Result<Option<DuplicateHit>, BackendError>>;
+    /// One item's attachments.
+    fn list_attachments<'a>(
+        &'a self,
+        item_id: String,
+    ) -> BoxFuture<'a, Result<Vec<Attachment>, BackendError>>;
+    /// Attach a PDF file already on this machine (the connector stages
+    /// downloaded bytes to a temp file; daemon and connector are the
+    /// same host by design, and the bytes never cross the IPC frame).
+    fn attach_pdf_file<'a>(
+        &'a self,
+        item_id: String,
+        path: PathBuf,
+    ) -> BoxFuture<'a, Result<Attachment, BackendError>>;
     /// Subscribe to live domain events.
     fn subscribe<'a>(&'a self) -> BoxFuture<'a, Result<EventStream, BackendError>>;
 }
@@ -260,6 +293,72 @@ impl LibraryBackend for LocalBackend {
                 .await
                 .map_err(CoreError::Task)??;
             Ok(())
+        })
+    }
+
+    fn list_collections<'a>(&'a self) -> BoxFuture<'a, Result<Vec<Collection>, BackendError>> {
+        let engine = self.engine.clone();
+        Box::pin(async move {
+            let collections = tokio::task::spawn_blocking(move || engine.list_collections())
+                .await
+                .map_err(CoreError::Task)??;
+            Ok(collections)
+        })
+    }
+
+    fn list_tags<'a>(&'a self) -> BoxFuture<'a, Result<Vec<TagCount>, BackendError>> {
+        let engine = self.engine.clone();
+        Box::pin(async move {
+            let tags = tokio::task::spawn_blocking(move || engine.list_tags())
+                .await
+                .map_err(CoreError::Task)??;
+            Ok(tags)
+        })
+    }
+
+    fn find_duplicate<'a>(
+        &'a self,
+        item: Item,
+    ) -> BoxFuture<'a, Result<Option<DuplicateHit>, BackendError>> {
+        let engine = self.engine.clone();
+        Box::pin(async move {
+            let hit = tokio::task::spawn_blocking(move || engine.find_existing_duplicate(&item))
+                .await
+                .map_err(CoreError::Task)??;
+            Ok(hit.map(|(id, title, matched_on)| DuplicateHit {
+                id,
+                title,
+                matched_on,
+            }))
+        })
+    }
+
+    fn list_attachments<'a>(
+        &'a self,
+        item_id: String,
+    ) -> BoxFuture<'a, Result<Vec<Attachment>, BackendError>> {
+        let engine = self.engine.clone();
+        Box::pin(async move {
+            let attachments =
+                tokio::task::spawn_blocking(move || engine.list_attachments(&item_id))
+                    .await
+                    .map_err(CoreError::Task)??;
+            Ok(attachments)
+        })
+    }
+
+    fn attach_pdf_file<'a>(
+        &'a self,
+        item_id: String,
+        path: PathBuf,
+    ) -> BoxFuture<'a, Result<Attachment, BackendError>> {
+        let engine = self.engine.clone();
+        Box::pin(async move {
+            let attachment =
+                tokio::task::spawn_blocking(move || engine.attach_pdf(&item_id, &path))
+                    .await
+                    .map_err(CoreError::Task)??;
+            Ok(attachment)
         })
     }
 
@@ -465,6 +564,70 @@ impl LibraryBackend for IpcBackend {
         })
     }
 
+    fn list_collections<'a>(&'a self) -> BoxFuture<'a, Result<Vec<Collection>, BackendError>> {
+        Box::pin(async move {
+            let v = self
+                .call("library.collections.list", serde_json::json!({}))
+                .await?;
+            Ok(serde_json::from_value(v["collections"].clone())?)
+        })
+    }
+
+    fn list_tags<'a>(&'a self) -> BoxFuture<'a, Result<Vec<TagCount>, BackendError>> {
+        Box::pin(async move {
+            let v = self
+                .call("library.tags.list", serde_json::json!({}))
+                .await?;
+            Ok(serde_json::from_value(v["tags"].clone())?)
+        })
+    }
+
+    fn find_duplicate<'a>(
+        &'a self,
+        item: Item,
+    ) -> BoxFuture<'a, Result<Option<DuplicateHit>, BackendError>> {
+        Box::pin(async move {
+            let v = self
+                .call(
+                    "library.duplicates.check",
+                    serde_json::json!({ "item": item }),
+                )
+                .await?;
+            Ok(serde_json::from_value(v["duplicate"].clone())?)
+        })
+    }
+
+    fn list_attachments<'a>(
+        &'a self,
+        item_id: String,
+    ) -> BoxFuture<'a, Result<Vec<Attachment>, BackendError>> {
+        Box::pin(async move {
+            let v = self
+                .call(
+                    "library.attachments.list",
+                    serde_json::json!({ "id": item_id }),
+                )
+                .await?;
+            Ok(serde_json::from_value(v["attachments"].clone())?)
+        })
+    }
+
+    fn attach_pdf_file<'a>(
+        &'a self,
+        item_id: String,
+        path: PathBuf,
+    ) -> BoxFuture<'a, Result<Attachment, BackendError>> {
+        Box::pin(async move {
+            let v = self
+                .call(
+                    "library.attachment.add",
+                    serde_json::json!({ "item_id": item_id, "path": path.to_string_lossy() }),
+                )
+                .await?;
+            Ok(serde_json::from_value(v["attachment"].clone())?)
+        })
+    }
+
     fn subscribe<'a>(&'a self) -> BoxFuture<'a, Result<EventStream, BackendError>> {
         let socket = self.socket.clone();
         Box::pin(async move {
@@ -651,6 +814,73 @@ mod tests {
             }
         };
         assert!(backend.get_item("nope".to_owned()).await.unwrap().is_none());
+    }
+
+    /// The capture reads (collections/tags/duplicate/attachments) and
+    /// the staged-PDF attach round-trip over the daemon: this is the
+    /// path the connector popup and save flow take in production.
+    #[tokio::test]
+    async fn ipc_backend_capture_operations_round_trip() {
+        let sock = tmp_sock("capture");
+        let engine = Arc::new(AppEngine::open(tmp_db()).unwrap());
+        let mut item =
+            Item::new(ItemType::JournalArticle, "Capture Paper", 1_700_000_000_000).unwrap();
+        item.doi = Some("10.1000/capture".into());
+        item.tags = vec!["widgets".into()];
+        engine.upsert_item(&item).unwrap();
+        engine
+            .upsert_collection(
+                &Collection {
+                    id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+                    name: "Reading".into(),
+                    parent_id: None,
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+        let sock2 = sock.clone();
+        tokio::spawn(async move { crate::serve(&sock2, engine).await });
+        let backend = loop {
+            match IpcBackend::connect(&sock).await {
+                Ok(b) => break b,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            }
+        };
+
+        let collections = backend.list_collections().await.unwrap();
+        assert_eq!(collections.len(), 1);
+        assert_eq!(collections[0].name, "Reading");
+        let tags = backend.list_tags().await.unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].tag, "widgets");
+        assert_eq!(tags[0].count, 1);
+
+        let mut probe =
+            Item::new(ItemType::JournalArticle, "Capture Paper", 1_700_000_001_000).unwrap();
+        probe.doi = Some("10.1000/capture".into());
+        let hit = backend.find_duplicate(probe).await.unwrap().unwrap();
+        assert_eq!(hit.id, item.id);
+        assert_eq!(hit.matched_on, "doi");
+
+        assert!(
+            backend
+                .list_attachments(item.id.clone())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let staged =
+            std::env::temp_dir().join(format!("scholara-capture-{}.pdf", ulid::Ulid::new()));
+        std::fs::write(&staged, b"%PDF-1.7 fake capture").unwrap();
+        let attachment = backend
+            .attach_pdf_file(item.id.clone(), staged.clone())
+            .await
+            .unwrap();
+        assert!(attachment.filename.ends_with(".pdf"));
+        let attachments = backend.list_attachments(item.id.clone()).await.unwrap();
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].id, attachment.id);
+        let _ = std::fs::remove_file(&staged);
     }
 
     /// The local backend is the same contract, in-process.

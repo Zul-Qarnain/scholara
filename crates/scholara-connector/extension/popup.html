@@ -6,8 +6,13 @@
     <style>
       body { font-family: system-ui, sans-serif; width: 320px; margin: 12px; }
       label { display: block; font-size: 12px; margin: 8px 0 2px; color: #444; }
-      input { width: 100%; box-sizing: border-box; padding: 6px; }
+      input, select { width: 100%; box-sizing: border-box; padding: 6px; }
       button { margin-top: 12px; width: 100%; padding: 8px; cursor: pointer; }
+      #detected { margin-top: 8px; font-size: 12px; color: #555; white-space: pre-wrap; }
+      #tag-list { max-height: 96px; overflow-y: auto; border: 1px solid #ccc; padding: 4px 6px; }
+      #tag-list label { display: flex; gap: 6px; align-items: center; margin: 2px 0; color: #222; }
+      #tag-list input { width: auto; }
+      #tag-list .empty { font-size: 12px; color: #777; }
       #status { margin-top: 10px; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
       #status.err { color: #b00020; }
       #status.ok { color: #137333; }
@@ -18,6 +23,15 @@
     <input id="title" type="text" />
     <label for="url">URL</label>
     <input id="url" type="text" readonly />
+    <div id="detected"></div>
+    <label for="collection">Collection</label>
+    <select id="collection">
+      <option value="">No collection (unfiled)</option>
+    </select>
+    <label>Tags</label>
+    <div id="tag-list"><span class="empty">Connect to load your tags.</span></div>
+    <label for="new-tags">New tags (comma-separated)</label>
+    <input id="new-tags" type="text" placeholder="e.g. widgets, to-read" />
     <label for="server">Connector server</label>
     <input id="server" type="text" />
     <label for="token">Bearer token (printed by scholara-connector at startup)</label>
