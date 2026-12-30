@@ -1187,8 +1187,28 @@ async fn connect_daemon(sock: &Path, db: &Path) -> Result<scholara_ipc::Client, 
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Windows gives the main thread a 1 MiB stack; the CLI dispatch +
+    // engine call chain (add-by-identifier, PDF identification, sync)
+    // overflows it in debug builds. Run on a worker thread with a
+    // generous stack, like rustc itself does.
+    let child = std::thread::Builder::new()
+        .name("scholara-main".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime")
+                .block_on(run());
+        })
+        .expect("spawn main thread");
+    if child.join().is_err() {
+        std::process::exit(1);
+    }
+}
+
+async fn run() {
     let cli = Cli::parse();
     let Cli {
         db,
