@@ -7063,10 +7063,15 @@ mod tests {
             tag_mode: SearchMatchMode::Any,
             ..all.clone()
         };
-        assert_eq!(
-            titles(&t.db, &any),
-            vec!["Both One", "Ml Only", "Vision Only", "Both Two"]
-        );
+        // ULID ids are not guaranteed to preserve insertion order
+        // (items inserted in the same millisecond can have ids in
+        // any order), so compare the tag-filtered sets, not their
+        // sequence.
+        let mut expected_any = vec!["Both One", "Ml Only", "Vision Only", "Both Two"];
+        expected_any.sort();
+        let mut actual_any = titles(&t.db, &any);
+        actual_any.sort();
+        assert_eq!(actual_any, expected_any);
         // Legacy single tag merges with the list.
         let legacy = ItemFilter {
             tag: Some("ml".into()),
@@ -7085,7 +7090,11 @@ mod tests {
                 None => break,
             }
         }
-        assert_eq!(seen, vec!["Both One", "Ml Only", "Vision Only", "Both Two"]);
+        let mut expected_seen = vec!["Both One", "Ml Only", "Vision Only", "Both Two"];
+        expected_seen.sort();
+        let mut actual_seen = seen;
+        actual_seen.sort();
+        assert_eq!(actual_seen, expected_seen);
     }
 
     #[test]
