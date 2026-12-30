@@ -16,8 +16,8 @@
 use crate::{Client, IpcError};
 use scholara_core::{AppEngine, CoreError};
 use scholara_models::{
-    Annotation, Attachment, Collection, DomainEvent, FullTextHit, Item, ItemChunk, ItemFilter,
-    ItemSummary, OpLogEntry, Page, TagCount,
+    Annotation, Attachment, Collection, DomainEvent, DuplicateGroup, FullTextHit, Item, ItemChunk,
+    ItemFilter, ItemSummary, OpLogEntry, Page, TagCount,
 };
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -132,6 +132,18 @@ pub trait LibraryBackend: Send + Sync + 'static {
         item_id: String,
         path: PathBuf,
     ) -> BoxFuture<'a, Result<Attachment, BackendError>>;
+    /// Live papers linked to `id` as related items.
+    fn list_related<'a>(
+        &'a self,
+        id: String,
+    ) -> BoxFuture<'a, Result<Vec<ItemSummary>, BackendError>>;
+    /// One item's annotations/highlights.
+    fn list_annotations<'a>(
+        &'a self,
+        id: String,
+    ) -> BoxFuture<'a, Result<Vec<Annotation>, BackendError>>;
+    /// Groups of records that look like the same paper.
+    fn find_duplicates<'a>(&'a self) -> BoxFuture<'a, Result<Vec<DuplicateGroup>, BackendError>>;
     /// Subscribe to live domain events.
     fn subscribe<'a>(&'a self) -> BoxFuture<'a, Result<EventStream, BackendError>>;
 }
@@ -359,6 +371,42 @@ impl LibraryBackend for LocalBackend {
                     .await
                     .map_err(CoreError::Task)??;
             Ok(attachment)
+        })
+    }
+
+    fn list_related<'a>(
+        &'a self,
+        id: String,
+    ) -> BoxFuture<'a, Result<Vec<ItemSummary>, BackendError>> {
+        let engine = self.engine.clone();
+        Box::pin(async move {
+            let items = tokio::task::spawn_blocking(move || engine.list_related(&id))
+                .await
+                .map_err(CoreError::Task)??;
+            Ok(items)
+        })
+    }
+
+    fn list_annotations<'a>(
+        &'a self,
+        id: String,
+    ) -> BoxFuture<'a, Result<Vec<Annotation>, BackendError>> {
+        let engine = self.engine.clone();
+        Box::pin(async move {
+            let anns = tokio::task::spawn_blocking(move || engine.item_annotations(&id))
+                .await
+                .map_err(CoreError::Task)??;
+            Ok(anns)
+        })
+    }
+
+    fn find_duplicates<'a>(&'a self) -> BoxFuture<'a, Result<Vec<DuplicateGroup>, BackendError>> {
+        let engine = self.engine.clone();
+        Box::pin(async move {
+            let groups = tokio::task::spawn_blocking(move || engine.find_duplicates())
+                .await
+                .map_err(CoreError::Task)??;
+            Ok(groups)
         })
     }
 
@@ -625,6 +673,40 @@ impl LibraryBackend for IpcBackend {
                 )
                 .await?;
             Ok(serde_json::from_value(v["attachment"].clone())?)
+        })
+    }
+
+    fn list_related<'a>(
+        &'a self,
+        id: String,
+    ) -> BoxFuture<'a, Result<Vec<ItemSummary>, BackendError>> {
+        Box::pin(async move {
+            let v = self
+                .call("library.related.list", serde_json::json!({ "id": id }))
+                .await?;
+            Ok(serde_json::from_value(v["items"].clone())?)
+        })
+    }
+
+    fn list_annotations<'a>(
+        &'a self,
+        id: String,
+    ) -> BoxFuture<'a, Result<Vec<Annotation>, BackendError>> {
+        Box::pin(async move {
+            let v = self
+                .call("library.annotations.list", serde_json::json!({ "id": id }))
+                .await?;
+            Ok(serde_json::from_value(v["annotations"].clone())?)
+        })
+    }
+
+    fn find_duplicates<'a>(&'a self) -> BoxFuture<'a, Result<Vec<DuplicateGroup>, BackendError>> {
+        Box::pin(async move {
+            // The daemon answers with the bare array of groups.
+            let v = self
+                .call("library.duplicates", serde_json::json!({}))
+                .await?;
+            Ok(serde_json::from_value(v)?)
         })
     }
 

@@ -1,10 +1,16 @@
-//! Scholara MCP server: 10 tools over `AppEngine` (Spec 03).
+//! Scholara MCP server: 12 tools over `AppEngine` (Spec 03).
 //!
 //! Written against `rmcp` 2.1 (manual `ServerHandler`, no `tool_router`
-//! macros). All ten tools are live: `search_library`,
-//! `search_full_text`, `get_item`, `add_paper`, `get_citation_graph`,
-//! `get_paper_chunks`, `create_annotation`, `export_bibliography`,
-//! `compare_papers` and `format_citation`.
+//! macros). All twelve tools are live: `search_library`,
+//! `search_full_text`, `get_item`, `get_paper` (alias), `add_paper`,
+//! `get_citation_graph`, `citation_graph` (alias), `get_paper_chunks`,
+//! `create_annotation`, `export_bibliography`, `compare_papers` and
+//! `format_citation`.
+//!
+//! The citation graph is honest about what Scholara stores: there are
+//! no extracted reference lists, so its edges are the links the library
+//! itself knows — user-made related-item links and duplicate groups
+//! (same DOI/ISBN/normalised title) — never invented citations.
 
 use rmcp::{
     ErrorData as McpError, ServerHandler, ServiceExt,
@@ -86,9 +92,46 @@ impl ScholaraMcp {
 
     async fn get_item(&self, args: GetArgs) -> Result<CallToolResult, McpError> {
         let item = self.fetch_item(&args.id).await?;
-        Ok(text(
-            json!({"item": item, "deep_link": deep_link(&item.id)}),
-        ))
+        let related = self
+            .backend
+            .list_related(item.id.clone())
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let attachments = self
+            .backend
+            .list_attachments(item.id.clone())
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let annotations = self
+            .backend
+            .list_annotations(item.id.clone())
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        // A summary, not the whole highlight corpus: count plus the
+        // most recent few, text clipped, so an agent can decide
+        // whether to dig further without a huge payload.
+        let mut recent: Vec<&scholara_models::Annotation> = annotations.iter().collect();
+        recent.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        let recent: Vec<Value> = recent
+            .into_iter()
+            .take(10)
+            .map(|a| {
+                json!({
+                    "id": a.id, "page": a.page, "color": a.color,
+                    "text": clip(&a.text, 280), "note": clip(&a.note, 280),
+                })
+            })
+            .collect();
+        Ok(text(json!({
+            "item": item,
+            "deep_link": deep_link(&item.id),
+            "related": related.iter().map(summary_json).collect::<Vec<_>>(),
+            "attachments": attachments.iter().map(|a| json!({
+                "id": a.id, "filename": a.filename, "mime": a.mime,
+                "blob_size": a.blob_size, "downloaded": a.downloaded,
+            })).collect::<Vec<_>>(),
+            "annotations": {"count": annotations.len(), "recent": recent},
+        })))
     }
 
     /// Fetch one live item, or fail with the id that was asked for.
@@ -125,6 +168,34 @@ impl ScholaraMcp {
         item.edition = args.edition;
         item.arxiv_id = args.arxiv_id;
         item.pmid = args.pmid;
+        item.date = args.date;
+        item.url = args.url;
+        item.abstract_text = args.abstract_text;
+        item.creators = args
+            .creators
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| !c.given_name.trim().is_empty() || !c.family_name.trim().is_empty())
+            .map(|c| scholara_models::Creator {
+                id: ulid::Ulid::new().to_string(),
+                given_name: c.given_name.trim().to_owned(),
+                family_name: c.family_name.trim().to_owned(),
+                role: c
+                    .role
+                    .map(|r| r.trim().to_owned())
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or_else(|| "author".to_owned()),
+            })
+            .collect();
+        let mut tags: Vec<String> = Vec::new();
+        for tag in args.tags.unwrap_or_default() {
+            let tag = tag.trim().to_owned();
+            if !tag.is_empty() && !tags.contains(&tag) {
+                tags.push(tag);
+            }
+        }
+        item.tags = tags;
+        item.collections = args.collections.unwrap_or_default();
         let item_id = item.id.clone();
         let entry = self
             .backend
@@ -136,16 +207,90 @@ impl ScholaraMcp {
         ))
     }
 
+    /// The library graph around one paper.
+    ///
+    /// Scholara stores no extracted reference lists, so this is NOT a
+    /// bibliographic citation graph. Edges are exactly the links the
+    /// library knows: `related` (user-made related-item links) and
+    /// `duplicate` (records grouped as the same paper by DOI, ISBN or
+    /// normalised title, named in `matched_on`). Breadth-first to
+    /// `depth` (1-3), capped at 200 nodes with `truncated` saying so.
     async fn get_citation_graph(&self, args: GraphArgs) -> Result<CallToolResult, McpError> {
-        let _depth = args.depth.unwrap_or(1).clamp(1, 3);
-        match self.backend.get_item(args.id.clone()).await {
-            Ok(Some(_)) => Ok(text(json!({"nodes": [{"id": args.id}], "edges": []}))),
-            Ok(None) => Err(McpError::invalid_params(
-                format!("unknown item {}", args.id),
-                None,
-            )),
-            Err(e) => Err(McpError::internal_error(e.to_string(), None)),
+        let depth = args.depth.unwrap_or(1).clamp(1, 3);
+        let root = self.fetch_item(&args.id).await?;
+        let duplicate_groups = self
+            .backend
+            .find_duplicates()
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+
+        let mut nodes: std::collections::BTreeMap<String, Value> = Default::default();
+        nodes.insert(root.id.clone(), paper_summary(&root));
+        let mut edges: Vec<Value> = Vec::new();
+        let mut seen_edges: std::collections::HashSet<(String, String, String)> =
+            Default::default();
+        let mut frontier = vec![root.id.clone()];
+        let mut truncated = false;
+        for _level in 0..depth {
+            let mut next: Vec<String> = Vec::new();
+            for id in &frontier {
+                let mut neighbours: Vec<(scholara_models::ItemSummary, &'static str, Value)> =
+                    Vec::new();
+                for rel in self
+                    .backend
+                    .list_related(id.clone())
+                    .await
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?
+                {
+                    neighbours.push((rel, "related", Value::Null));
+                }
+                for group in &duplicate_groups {
+                    if group.items.iter().any(|i| &i.id == id) {
+                        let matched_on =
+                            serde_json::to_value(group.matched_on).unwrap_or(Value::Null);
+                        for other in &group.items {
+                            if &other.id != id {
+                                neighbours.push((other.clone(), "duplicate", matched_on.clone()));
+                            }
+                        }
+                    }
+                }
+                for (summary, kind, matched_on) in neighbours {
+                    let (a, b) = if id < &summary.id {
+                        (id.clone(), summary.id.clone())
+                    } else {
+                        (summary.id.clone(), id.clone())
+                    };
+                    if seen_edges.insert((a.clone(), b.clone(), kind.to_owned())) {
+                        let mut edge = json!({"source": a, "target": b, "kind": kind});
+                        if !matched_on.is_null() {
+                            edge["matched_on"] = matched_on;
+                        }
+                        edges.push(edge);
+                    }
+                    if !nodes.contains_key(&summary.id) {
+                        if nodes.len() >= 200 {
+                            truncated = true;
+                            continue;
+                        }
+                        next.push(summary.id.clone());
+                        nodes.insert(summary.id.clone(), summary_json(&summary));
+                    }
+                }
+            }
+            frontier = next;
+            if frontier.is_empty() {
+                break;
+            }
         }
+        Ok(text(json!({
+            "root": root.id,
+            "depth": depth,
+            "nodes": nodes.into_values().collect::<Vec<_>>(),
+            "edges": edges,
+            "truncated": truncated,
+            "note": "Edges are related-item links and duplicate groups stored in the library, not extracted bibliographic citations.",
+        })))
     }
 
     async fn export_bibliography(&self, args: ExportArgs) -> Result<CallToolResult, McpError> {
@@ -308,6 +453,29 @@ fn paper_summary(item: &scholara_models::Item) -> Value {
     })
 }
 
+/// One list summary as a graph node / related entry.
+fn summary_json(summary: &scholara_models::ItemSummary) -> Value {
+    json!({
+        "id": summary.id,
+        "title": summary.title,
+        "year": summary.year,
+        "creators": summary.creators,
+        "container_title": summary.container_title,
+        "tags": summary.tags,
+        "deep_link": deep_link(&summary.id),
+    })
+}
+
+/// Clip a long string for a summary payload, on a char boundary.
+fn clip(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_owned()
+    } else {
+        let clipped: String = text.chars().take(max_chars).collect();
+        format!("{clipped}…")
+    }
+}
+
 /// A title reduced to its letters and digits, in lower case.
 ///
 /// "Attention Is All You Need." and "attention is all you need" are the
@@ -377,10 +545,27 @@ struct GetArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+struct CreatorArgs {
+    given_name: String,
+    family_name: String,
+    /// e.g. author (default), editor, translator.
+    role: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
 struct AddArgs {
     title: String,
     item_type: Option<String>,
+    /// Full creator list, in order.
+    creators: Option<Vec<CreatorArgs>>,
+    /// Free-form date string, e.g. 2024-03-15.
+    date: Option<String>,
     year: Option<i32>,
+    url: Option<String>,
+    abstract_text: Option<String>,
+    tags: Option<Vec<String>>,
+    /// Collection ids to file the paper into.
+    collections: Option<Vec<String>>,
     doi: Option<String>,
     container_title: Option<String>,
     volume: Option<String>,
@@ -490,11 +675,25 @@ impl ServerHandler for ScholaraMcp {
                     "search_full_text",
                     "Search inside indexed PDFs; returns grounded passages with page numbers and bounding boxes",
                 ),
-                tool_def::<GetArgs>("get_item", "Fetch one full Scholara item by id"),
-                tool_def::<AddArgs>("add_paper", "Add a paper stub to the Scholara library"),
+                tool_def::<GetArgs>(
+                    "get_item",
+                    "Fetch one full Scholara item by id, with related items, attachments and an annotations summary",
+                ),
+                tool_def::<GetArgs>(
+                    "get_paper",
+                    "Alias of get_item: fetch one full paper by id, with related items, attachments and an annotations summary",
+                ),
+                tool_def::<AddArgs>(
+                    "add_paper",
+                    "Add a paper with full rich metadata: creators, date, DOI/arXiv/PMID/ISBN/ISSN, container, volume, issue, pages, publisher, edition, URL, abstract, tags and collections",
+                ),
                 tool_def::<GraphArgs>(
                     "get_citation_graph",
-                    "Citation graph around an item (v0: node only)",
+                    "Library graph around an item to depth 1-3: related-item links and duplicate groups (not extracted bibliographic citations)",
+                ),
+                tool_def::<GraphArgs>(
+                    "citation_graph",
+                    "Alias of get_citation_graph: related-item and duplicate-group edges around an item",
                 ),
                 tool_def::<GetArgs>(
                     "get_paper_chunks",
@@ -526,9 +725,11 @@ impl ServerHandler for ScholaraMcp {
         match request.name.as_ref() {
             "search_library" => self.search_library(parse(request.arguments)?).await,
             "search_full_text" => self.search_full_text(parse(request.arguments)?).await,
-            "get_item" => self.get_item(parse(request.arguments)?).await,
+            "get_item" | "get_paper" => self.get_item(parse(request.arguments)?).await,
             "add_paper" => self.add_paper(parse(request.arguments)?).await,
-            "get_citation_graph" => self.get_citation_graph(parse(request.arguments)?).await,
+            "get_citation_graph" | "citation_graph" => {
+                self.get_citation_graph(parse(request.arguments)?).await
+            }
             "get_paper_chunks" => self.get_paper_chunks(parse(request.arguments)?).await,
             "create_annotation" => self.create_annotation(parse(request.arguments)?).await,
             "export_bibliography" => self.export_bibliography(parse(request.arguments)?).await,

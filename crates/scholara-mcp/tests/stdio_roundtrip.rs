@@ -97,10 +97,12 @@ async fn stdio_initialize_list_call() {
 
     let list = p.request(2, "tools/list", serde_json::json!({})).await;
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 12);
     assert!(tools.iter().any(|t| t["name"] == "search_library"));
     assert!(tools.iter().any(|t| t["name"] == "search_full_text"));
     assert!(tools.iter().any(|t| t["name"] == "format_citation"));
+    assert!(tools.iter().any(|t| t["name"] == "citation_graph"));
+    assert!(tools.iter().any(|t| t["name"] == "get_paper"));
 
     let empty = p
         .request(
@@ -117,7 +119,16 @@ async fn stdio_initialize_list_call() {
         .request(
             4,
             "tools/call",
-            serde_json::json!({"name": "add_paper", "arguments": {"title": "Socket Paper"}}),
+            serde_json::json!({"name": "add_paper", "arguments": {
+                "title": "Socket Paper",
+                "item_type": "journal_article",
+                "creators": [{"given_name": "Jane", "family_name": "Doe"}],
+                "date": "2024-03-15", "year": 2024,
+                "doi": "10.1000/socket", "url": "https://example.org/socket",
+                "container_title": "Journal of Sockets", "volume": "3",
+                "issue": "1", "pages": "1-9", "publisher": "Example Press",
+                "abstract_text": "A paper about sockets.", "tags": ["sockets"],
+            }}),
         )
         .await;
     let added_text = added["result"]["content"][0]["text"].as_str().unwrap();
@@ -161,7 +172,7 @@ async fn stdio_initialize_list_call() {
         .request(
             7,
             "tools/call",
-            serde_json::json!({"name": "add_paper", "arguments": {"title": "Socket Paper"}}),
+            serde_json::json!({"name": "add_paper", "arguments": {"title": "Socket Paper", "doi": "10.1000/socket"}}),
         )
         .await;
     let twin_text = twin["result"]["content"][0]["text"].as_str().unwrap();
@@ -180,7 +191,8 @@ async fn stdio_initialize_list_call() {
         .await;
     let compared_text = compared["result"]["content"][0]["text"].as_str().unwrap();
     let compared_v: serde_json::Value = serde_json::from_str(compared_text).unwrap();
-    assert_eq!(compared_v["verdict"], "same_title", "got: {compared_text}");
+    assert_eq!(compared_v["verdict"], "same_paper", "got: {compared_text}");
+    assert_eq!(compared_v["comparison"]["same_doi"], true);
     assert_eq!(compared_v["comparison"]["same_title"], true);
 
     // The chunk tool is live: a paper with no stored chunks answers an
@@ -252,6 +264,53 @@ async fn stdio_initialize_list_call() {
         "got: {cited_text}"
     );
     assert!(cited_v["bibliography_entry_html"].is_string());
+
+    // The graph is real: the twin is a duplicate-group neighbour, and
+    // the alias answers the same as the canonical name.
+    let graph = p
+        .request(
+            13,
+            "tools/call",
+            serde_json::json!({
+                "name": "citation_graph",
+                "arguments": {"id": added_id, "depth": 1},
+            }),
+        )
+        .await;
+    let graph_text = graph["result"]["content"][0]["text"].as_str().unwrap();
+    let graph_v: serde_json::Value = serde_json::from_str(graph_text).unwrap();
+    assert_eq!(
+        graph_v["nodes"].as_array().unwrap().len(),
+        2,
+        "got: {graph_text}"
+    );
+    let edges = graph_v["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 1, "got: {graph_text}");
+    assert_eq!(edges[0]["kind"], "duplicate");
+    assert_eq!(edges[0]["matched_on"], "doi");
+
+    // get_paper carries the rich metadata back plus related,
+    // attachments and the annotation saved above.
+    let paper = p
+        .request(
+            14,
+            "tools/call",
+            serde_json::json!({"name": "get_paper", "arguments": {"id": added_id}}),
+        )
+        .await;
+    let paper_text = paper["result"]["content"][0]["text"].as_str().unwrap();
+    let paper_v: serde_json::Value = serde_json::from_str(paper_text).unwrap();
+    assert_eq!(paper_v["item"]["container_title"], "Journal of Sockets");
+    assert_eq!(paper_v["item"]["creators"][0]["family_name"], "Doe");
+    assert_eq!(paper_v["item"]["abstract_text"], "A paper about sockets.");
+    assert_eq!(paper_v["item"]["tags"][0], "sockets");
+    assert!(paper_v["related"].is_array());
+    assert!(paper_v["attachments"].is_array());
+    assert_eq!(paper_v["annotations"]["count"], 1, "got: {paper_text}");
+    assert_eq!(
+        paper_v["annotations"]["recent"][0]["text"],
+        "an important span"
+    );
 
     p.child.kill().await.ok();
 }
