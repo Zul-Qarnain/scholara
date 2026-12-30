@@ -1439,7 +1439,7 @@ mod tests {
             .update_item_metadata(&item.id, patch, 1_700_000_000_100)
             .unwrap();
         assert_eq!(updated.title, "Neural Widgets, Revised");
-        assert_eq!(updated.doi.as_deref(), Some("10.1000/xyz"));
+        assert_eq!(updated.doi.as_deref(), Some("10.1000/XYZ"));
         assert_eq!(updated.date.as_deref(), Some("2024"));
         assert_eq!(updated.tags, vec!["ml".to_string()]);
         assert_eq!(updated.created_at, item.created_at);
