@@ -7,6 +7,23 @@ All notable changes to Scholara are documented here, following
 ## [Unreleased]
 
 ### Added
+- **PDF reader depth (issues #8, #9, #22).** Highlights are real
+  end to end: click/drag extracted lines (Shift-click extends) to
+  select a passage, pick one of five colours, and Highlight saves
+  one annotation with a rect per line — drawn back onto the page,
+  listed with its colour and comment, editable (comment + recolour)
+  and deletable in the reader, all through the synced annotation
+  IPC. The reader gains a page-jump input (type a page, Enter),
+  find-in-PDF across every page's extracted glyphs (match count,
+  prev/next stepping, orange overlays on the page), a selectable
+  page-text panel with Copy page text, and an outline/bookmarks
+  panel from the PDF's own bookmark tree (`PdfBackend::outline`,
+  PDFium `first_child`/`next_sibling` walk). Clicking a full-text
+  passage hit now opens that paper's PDF at the matched page
+  instead of only selecting the paper. The smoke test seeds a
+  two-page outlined PDF and captures the reader view
+  (`11-reader.png`). Still line-granular selection (no per-glyph
+  drag on the raster, no underline/area/ink tools).
 - **Clean-room embedded-metadata capture (issue #32).** The browser
   extension now harvests the page's embedded metadata from public
   standards only — HighWire `citation_*` tags (title, authors, date,

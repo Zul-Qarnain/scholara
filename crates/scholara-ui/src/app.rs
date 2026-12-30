@@ -1370,22 +1370,59 @@ impl ScholaraApp {
 
     /// Open a PDF in the centre workspace.
     fn open_pdf(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let item_id = self.selected.as_ref().map(|item| item.id.clone());
+        self.open_pdf_for(path, item_id, None, cx);
+    }
+
+    /// Open the first downloaded PDF attachment of `item_id` at `page`
+    /// (a full-text passage click lands on the matched page).
+    fn open_passage(&mut self, item_id: String, page: Option<i32>, cx: &mut Context<Self>) {
+        self.select(item_id.clone(), cx);
+        let path = self.store.as_ref().and_then(|store| {
+            store
+                .attachments(&item_id)
+                .ok()?
+                .into_iter()
+                .filter(|a| a.downloaded)
+                .find_map(|a| a.blob_hash.map(|hash| store.blob_path(&hash)))
+        });
+        match path {
+            Some(path) => {
+                let start = page.unwrap_or(0).max(0) as u32;
+                self.open_pdf_for(path, Some(item_id), Some(start), cx);
+            }
+            None => {
+                self.status_message =
+                    "That passage's PDF is not downloaded on this device".to_string();
+                cx.notify();
+            }
+        }
+    }
+
+    fn open_pdf_for(
+        &mut self,
+        path: PathBuf,
+        item_id: Option<String>,
+        at_page: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
         if !path.exists() {
             self.status_message = format!("No such PDF: {}", path.display());
             cx.notify();
             return;
         }
-        let item_id = self.selected.as_ref().map(|item| item.id.clone());
-        let start_page = item_id
-            .as_ref()
-            .and_then(|id| {
-                self.store
-                    .as_ref()
-                    .and_then(|store| store.reading_state(id).ok().flatten())
-            })
-            .and_then(|(_, _, page)| page)
-            .unwrap_or(0)
-            .max(0) as u32;
+        let start_page = at_page.unwrap_or_else(|| {
+            item_id
+                .as_ref()
+                .and_then(|id| {
+                    self.store
+                        .as_ref()
+                        .and_then(|store| store.reading_state(id).ok().flatten())
+                })
+                .and_then(|(_, _, page)| page)
+                .unwrap_or(0)
+                .max(0) as u32
+        });
         let shown = path.clone();
         let pane = cx.new(|cx| PdfPane::open_at(path, item_id, start_page, cx));
         self.pdf = Some(pane);
@@ -6564,6 +6601,7 @@ impl ScholaraApp {
             let rows = self.full_text_hits.iter().map(|hit| {
                 let entity = entity.clone();
                 let item_id = hit.item_id.clone();
+                let hit_page = hit.page;
                 let page_label = hit
                     .page
                     .map(|p| format!("p. {}", p + 1))
@@ -6593,7 +6631,9 @@ impl ScholaraApp {
                             .child(hit.snippet.clone()),
                     )
                     .on_click(move |_, _window, cx| {
-                        entity.update(cx, |this, cx| this.select(item_id.clone(), cx));
+                        entity.update(cx, |this, cx| {
+                            this.open_passage(item_id.clone(), hit_page, cx)
+                        });
                     })
             });
             div()

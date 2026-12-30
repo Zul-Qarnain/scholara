@@ -203,6 +203,35 @@ impl PageText {
         lines
     }
 
+    /// Every non-overlapping occurrence of `needle` (case-insensitive),
+    /// as character ranges. The reader's find-in-PDF counts these.
+    #[must_use]
+    pub fn find_all(&self, needle: &str) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        if needle.is_empty() {
+            return out;
+        }
+        let hay: Vec<char> = self.text.chars().collect();
+        let pat: Vec<char> = needle.chars().collect();
+        if pat.len() > hay.len() {
+            return out;
+        }
+        let mut i = 0;
+        while i + pat.len() <= hay.len() {
+            if hay[i..i + pat.len()]
+                .iter()
+                .zip(pat.iter())
+                .all(|(a, b)| a.to_lowercase().eq(b.to_lowercase()))
+            {
+                out.push((i, i + pat.len()));
+                i += pat.len();
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
     /// Find `needle` in the page text (case-insensitive).
     ///
     /// Returns the character range (start, end) inside [`PageText::text`], so
@@ -226,6 +255,17 @@ impl PageText {
             })
             .map(|i| (i, i + pat.len()))
     }
+}
+
+/// One entry of a document outline (PDF bookmarks / table of contents).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineEntry {
+    /// Bookmark title.
+    pub title: String,
+    /// 0-based destination page, when the bookmark has one in-document.
+    pub page: Option<u32>,
+    /// Nesting depth (0 = top level).
+    pub depth: usize,
 }
 
 /// A rasterized page: RGBA8 pixels, 4 bytes per pixel, row-major.
@@ -309,6 +349,12 @@ pub trait PdfBackend: Send + Sync {
 
     /// Extract the text of one 0-based page, with per-glyph bounding boxes.
     fn extract_text(&self, page: u32) -> Result<PageText, PdfError>;
+
+    /// The document outline (bookmarks), flattened depth-first.
+    /// Backends without outline support return an empty list.
+    fn outline(&self) -> Vec<OutlineEntry> {
+        Vec::new()
+    }
 }
 
 /// A 32 MB LRU cache of rendered pages.
@@ -451,7 +497,7 @@ fn framed_to_page(bytes: &[u8]) -> Option<RenderedPage> {
 /// Used by this crate's unit tests and available to downstream crates that
 /// want to exercise reader logic without a native PDF library.
 pub mod fake {
-    use super::{BBox, PageText, PdfBackend, PdfError, RenderedPage, TextChar};
+    use super::{BBox, OutlineEntry, PageText, PdfBackend, PdfError, RenderedPage, TextChar};
 
     /// One synthetic page.
     #[derive(Debug, Clone)]
@@ -565,6 +611,18 @@ pub mod fake {
                 .collect();
             Ok(PageText::new(p.text.clone(), chars))
         }
+
+        fn outline(&self) -> Vec<OutlineEntry> {
+            self.pages
+                .iter()
+                .enumerate()
+                .map(|(i, p)| OutlineEntry {
+                    title: p.text.clone(),
+                    page: Some(i as u32),
+                    depth: 0,
+                })
+                .collect()
+        }
     }
 }
 
@@ -575,7 +633,7 @@ pub mod fake {
 /// building this crate never requires it.
 #[cfg(feature = "pdfium")]
 pub mod pdfium_backend {
-    use super::{BBox, PageText, PdfBackend, PdfError, RenderedPage, TextChar};
+    use super::{BBox, OutlineEntry, PageText, PdfBackend, PdfError, RenderedPage, TextChar};
     use pdfium_render::prelude::*;
     use std::path::Path;
     use std::sync::OnceLock;
@@ -699,6 +757,36 @@ pub mod pdfium_backend {
                 });
             }
             Ok(PageText::new(text.all(), chars))
+        }
+
+        fn outline(&self) -> Vec<OutlineEntry> {
+            // Depth-first walk of the bookmark tree (first_child /
+            // next_sibling), capped so a hostile outline cannot flood
+            // the reader. Destination page via PdfDestination::page_index.
+            fn walk(mut node: Option<PdfBookmark<'_>>, depth: usize, out: &mut Vec<OutlineEntry>) {
+                while let Some(bookmark) = node {
+                    if out.len() >= 500 {
+                        return;
+                    }
+                    let page = bookmark
+                        .destination()
+                        .and_then(|d| d.page_index().ok())
+                        .map(|i| i as u32);
+                    out.push(OutlineEntry {
+                        title: bookmark.title().unwrap_or_default(),
+                        page,
+                        depth,
+                    });
+                    if depth < 12 {
+                        walk(bookmark.first_child(), depth + 1, out);
+                    }
+                    node = bookmark.next_sibling();
+                }
+            }
+            let mut out = Vec::new();
+            walk(self.document.bookmarks().root(), 0, &mut out);
+            out.retain(|e| !e.title.trim().is_empty());
+            out
         }
     }
 }
@@ -826,6 +914,23 @@ mod tests {
         let text = backend.extract_text(0).unwrap();
         assert_eq!(text.find("page"), Some((5, 9)));
         assert_eq!(text.find("nope"), None);
+    }
+
+    #[test]
+    fn page_text_find_all_counts_every_match() {
+        let text = PageText::new("Cat cat CAT dog".into(), Vec::new());
+        assert_eq!(text.find_all("cat"), vec![(0, 3), (4, 7), (8, 11)]);
+        assert!(text.find_all("").is_empty());
+        assert!(text.find_all("zebra").is_empty());
+    }
+
+    #[test]
+    fn fake_backend_outline_lists_pages() {
+        let backend = FakeBackend::new(2);
+        let outline = backend.outline();
+        assert_eq!(outline.len(), 2);
+        assert_eq!(outline[1].page, Some(1));
+        assert_eq!(outline[0].depth, 0);
     }
 
     #[test]

@@ -66,18 +66,25 @@ ML_COLLECTION_ID="$("$ROOT/target/release/scholara" --db "$LIB" --standalone col
 "$ROOT/target/release/scholara" --db "$LIB" --standalone status "$RESNET_ID" unread --priority 2 >/dev/null
 "$ROOT/target/release/scholara" --db "$LIB" --standalone related "$ATTENTION_ID" --link "$RESNET_ID" >/dev/null
 "$ROOT/target/release/scholara" --db "$LIB" --standalone feed add "Example Feed" "https://example.org/feed.xml" >/dev/null
-# A tiny text PDF so full-text indexing has a real attachment to chew on.
+# A tiny two-page text PDF with an outline, so full-text indexing and
+# the reader screenshot (page jump, find, outline) have real content.
 python3 - "$WORK/example.pdf" <<'PYEOF'
 import sys
 nl = chr(10).encode()
-text = "Attention mechanisms let a model focus on relevant tokens."
-stream = f"BT /F1 18 Tf 72 720 Td ({text}) Tj ET".encode()
+def page_stream(text):
+    stream = f"BT /F1 18 Tf 72 720 Td ({text}) Tj ET".encode()
+    return b"<< /Length " + str(len(stream)).encode() + b" >>" + nl + b"stream" + nl + stream + nl + b"endstream"
 objects = [
-    b"<< /Type /Catalog /Pages 2 0 R >>",
-    b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    b"<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R /PageMode /UseOutlines >>",
+    b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
     b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
-    b"<< /Length " + str(len(stream)).encode() + b" >>" + nl + b"stream" + nl + stream + nl + b"endstream",
+    page_stream("Attention mechanisms let a model focus on relevant tokens."),
     b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 7 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+    page_stream("Scaled dot-product attention divides by the square root."),
+    b"<< /Type /Outlines /First 9 0 R /Last 10 0 R /Count 2 >>",
+    b"<< /Title (Introduction) /Parent 8 0 R /Next 10 0 R /Dest [3 0 R /XYZ 0 792 0] >>",
+    b"<< /Title (Methods) /Parent 8 0 R /Prev 9 0 R /Dest [6 0 R /XYZ 0 792 0] >>",
 ]
 out = bytearray(b"%PDF-1.4" + nl)
 offsets = []
@@ -315,6 +322,37 @@ fi
 
 if cmp -s "$OUT_DIR/01-library.png" "$OUT_DIR/05-settings.png"; then
   echo "the settings dialog did not open -- the click on the gear missed" >&2
+  exit 1
+fi
+
+# The PDF reader (#22): relaunch straight into the seeded attachment
+# with --pdf, so the capture shows the page, page-jump/find row,
+# highlight colours and the selectable page text. PDFium must be
+# findable (SCHOLARA_PDFIUM_LIB or LD_LIBRARY_PATH) or the pane shows
+# its honest backend-unavailable error instead of the page.
+say "The PDF reader"
+kill "$APP_PID" 2>/dev/null || true
+sleep 1
+"$ROOT/target/release/scholara-desktop" --db "$LIB" --pdf "$WORK/example.pdf" >"$WORK/app-reader.log" 2>&1 &
+APP_PID=$!
+WID=""
+for _ in $(seq 1 60); do
+  WID="$(xdotool search --onlyvisible --name Scholara 2>/dev/null | head -1 || true)"
+  [ -n "$WID" ] && break
+  sleep 1
+done
+if [ -z "$WID" ]; then
+  echo "the reader window did not open" >&2
+  tail -40 "$WORK/app-reader.log" >&2 || true
+  exit 1
+fi
+eval "$(xdotool getwindowgeometry --shell "$WID" 2>/dev/null || echo 'X=0 Y=0 WIDTH=1440 HEIGHT=900')"
+xdotool mousemove $((X + 60)) $((Y + 400)) 2>/dev/null || true
+xdotool windowfocus --sync "$WID" 2>/dev/null || true
+sleep 4
+shot 11-reader
+if cmp -s "$OUT_DIR/01-library.png" "$OUT_DIR/11-reader.png"; then
+  echo "the reader view did not appear -- 11-reader matches the library" >&2
   exit 1
 fi
 

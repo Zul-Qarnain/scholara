@@ -35,7 +35,7 @@
 - **Library:** collections with subcollections (tree sidebar, rollup counts, recursive view), multi-tag filtering (match all/any), saved searches (smart collections with live results), coloured tags with rename/merge/delete, favorites, notes, attachments, duplicate detection and merge, related-item links, and a trash with restore and permanent delete
 - **Search:** title, authors, DOI, abstract and tags, plus full-text passage search inside indexed PDFs (page + snippet) in the app, `search --full-text`, and MCP; local similarity ranking with `search --semantic`
 - **Safety:** CrossRef retraction/update checks with a Retracted view and warnings before citing
-- **Reading:** priority reading queue (unread/reading/read + priority 0-3), built-in PDFium reader with zoom, page jump, highlights and remembered last-read page
+- **Reading:** priority reading queue (unread/reading/read + priority 0-3), built-in PDFium reader with zoom, page-jump input, find-in-PDF, outline/bookmarks, selectable/copyable page text, coloured highlights with comments (create/edit/delete, synced), passage clicks that open the PDF at the matched page, and remembered last-read page
 - **Citing:** APA 7, MLA 9, Chicago author-date, IEEE and Vancouver citations and bibliographies (inspector style picker with copy buttons, `scholara cite` / `scholara bibliography`, MCP `format_citation`; plain text and HTML), plus BibLaTeX, BibTeX, RIS, CSL-JSON and CSV export with stable keys, carrying journal/volume/issue/pages/publisher/ISBN/ISSN/edition
 - **Migration:** Zotero import (items, creators, tags, PDFs); BibTeX and RIS import from the CLI
 - **Feeds:** RSS/Atom subscriptions refreshed manually into a collection as unread papers

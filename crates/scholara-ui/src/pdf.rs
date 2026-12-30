@@ -9,9 +9,13 @@
 use std::path::{Path, PathBuf};
 
 use gpui::prelude::*;
-use gpui::{Context, Entity, Render, Task, Window, div, px};
+use gpui::{Context, Entity, MouseButton, Render, Subscription, Task, Window, div, px};
+use gpui_component::clipboard::Clipboard;
+use gpui_component::input::{Input, InputEvent, InputState};
 use scholara_models::Annotation;
-use scholara_pdf::{PdfBackend, PdfError, PdfTileCache, RenderedPage, TextLine};
+use scholara_pdf::{
+    OutlineEntry, PdfBackend, PdfError, PdfTileCache, RenderedPage, TextChar, TextLine,
+};
 
 use crate::palette;
 
@@ -23,6 +27,17 @@ const ZOOM_RESET: usize = 2;
 
 /// Colour new highlights are saved with (hex; rendered translucent).
 const HIGHLIGHT_COLOR: &str = "#38bdf8";
+
+/// Highlight colours offered in the reader toolbar.
+const HIGHLIGHT_COLORS: &[&str] = &["#38bdf8", "#facc15", "#4ade80", "#f472b6", "#fb923c"];
+
+/// One find-in-PDF match: its page and the union box of its glyphs
+/// (PDF points), drawn as an overlay when that page is shown.
+#[derive(Debug, Clone)]
+struct FindMatch {
+    page: u32,
+    rect: [f32; 4],
+}
 
 /// A zoom command from the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +100,30 @@ pub struct PdfPane {
     render_task: Option<Task<()>>,
     /// Set when a render is requested while one is already in flight.
     pending_render: bool,
+    /// Glyphs of the current page (find overlays / selection grounding).
+    chars: Vec<TextChar>,
+    /// Document outline (bookmarks), loaded on open.
+    outline: Vec<OutlineEntry>,
+    show_outline: bool,
+    /// Selected extracted-line range (anchor, focus), for highlighting.
+    selection: Option<(usize, usize)>,
+    dragging: bool,
+    /// Colour for the next highlight (one of HIGHLIGHT_COLORS).
+    selected_color: &'static str,
+    /// Annotation being comment-edited, if any.
+    editing: Option<String>,
+    /// Comment text waiting to be pushed into the input (needs Window).
+    pending_comment: Option<String>,
+    /// Lazily created inputs (InputState::new needs a Window, which
+    /// only render has) and their Enter subscriptions.
+    page_input: Option<Entity<InputState>>,
+    find_input: Option<Entity<InputState>>,
+    comment_input: Option<Entity<InputState>>,
+    _input_subs: Vec<Subscription>,
+    /// Find-in-PDF state.
+    find_query: String,
+    find_matches: Vec<FindMatch>,
+    find_index: usize,
 }
 
 impl PdfPane {
@@ -119,6 +158,21 @@ impl PdfPane {
             task: None,
             render_task: None,
             pending_render: false,
+            chars: Vec::new(),
+            outline: Vec::new(),
+            show_outline: false,
+            selection: None,
+            dragging: false,
+            selected_color: HIGHLIGHT_COLOR,
+            editing: None,
+            pending_comment: None,
+            page_input: None,
+            find_input: None,
+            comment_input: None,
+            _input_subs: Vec::new(),
+            find_query: String::new(),
+            find_matches: Vec::new(),
+            find_index: 0,
         };
         pane.load(cx);
         pane
@@ -143,9 +197,10 @@ impl PdfPane {
 
             let _ = this.update(cx, |this: &mut PdfPane, cx| {
                 match result {
-                    Ok((doc, pages)) => {
+                    Ok((doc, pages, outline)) => {
                         this.doc = Some(doc);
                         this.page_count = pages;
+                        this.outline = outline;
                         if pages > 0 && this.page as usize >= pages {
                             this.page = (pages - 1) as u32;
                         }
@@ -202,24 +257,24 @@ impl PdfPane {
                         Ok(file) => file,
                         Err(e) => return Err((doc, cache, e)),
                     };
-                    let (text, lines) = match doc.extract_text(page) {
+                    let (text, lines, chars) = match doc.extract_text(page) {
                         Ok(extracted) => {
                             let lines = extracted
                                 .lines()
                                 .into_iter()
                                 .filter(|l| !l.text.trim().is_empty())
                                 .collect();
-                            (extracted.text, lines)
+                            (extracted.text, lines, extracted.chars)
                         }
-                        Err(_) => (String::new(), Vec::new()),
+                        Err(_) => (String::new(), Vec::new(), Vec::new()),
                     };
-                    Ok((doc, cache, file, size, text, lines, scale))
+                    Ok((doc, cache, file, size, text, lines, chars, scale))
                 })
                 .await;
 
             let _ = this.update(cx, |this: &mut PdfPane, cx| {
                 match result {
-                    Ok((doc, cache, file, size, text, lines, rendered_scale)) => {
+                    Ok((doc, cache, file, size, text, lines, chars, rendered_scale)) => {
                         this.doc = Some(doc);
                         this.cache = cache;
                         this.image_path = Some(file);
@@ -227,6 +282,7 @@ impl PdfPane {
                         this.rendered_scale = rendered_scale;
                         this.page_text = text;
                         this.lines = lines;
+                        this.chars = chars;
                         this.error = None;
                         this.status = status;
                         cx.notify();
@@ -237,6 +293,7 @@ impl PdfPane {
                         // No stale lines may be saved against this page.
                         this.lines.clear();
                         this.page_text.clear();
+                        this.chars.clear();
                         this.error = Some(e.to_string());
                         cx.notify();
                     }
@@ -285,6 +342,8 @@ impl PdfPane {
         // page while its re-render is in flight.
         self.lines.clear();
         self.page_text.clear();
+        self.chars.clear();
+        self.selection = None;
         self.render_page(cx);
     }
 
@@ -368,101 +427,332 @@ impl PdfPane {
         self.task = Some(task);
     }
 
-    /// Highlight the first text line of the current page.
-    ///
-    /// The extracted-text rows are clickable for the same thing on any
-    /// line; this toolbar button keeps the one-click path.
+    /// Highlight the selected lines, or the first line when nothing
+    /// is selected (the one-click toolbar path).
     pub fn save_highlight(&mut self, cx: &mut Context<Self>) {
-        self.save_highlight_line(0, cx);
+        let (a, b) = self.selection.map(normalize_range).unwrap_or((0, 0));
+        self.save_highlight_range(a, b, cx);
     }
 
-    /// Highlight the `idx`-th extracted line of the current page.
-    ///
-    /// The annotation carries that line's own text and its bounding box
-    /// in PDF points, and is drawn back onto the page as an overlay.
-    /// Written through the daemon: the desktop app never opens
-    /// `library.sqlite` for writing.
-    fn save_highlight_line(&mut self, idx: usize, cx: &mut Context<Self>) {
+    /// Highlight extracted lines `a..=b` of the current page: one
+    /// annotation whose bbox holds one rect per line, in the chosen
+    /// colour. Written through the daemon (single-writer rule); the
+    /// annotation then syncs like any other.
+    fn save_highlight_range(&mut self, a: usize, b: usize, cx: &mut Context<Self>) {
         let Some(item_id) = self.item_id.clone() else {
             self.status = "Open the PDF from a paper to save highlights".to_string();
             cx.notify();
             return;
         };
-        let Some(line) = self.lines.get(idx) else {
+        let Some(selected) = self.lines.get(a..=b) else {
             self.status = "This page has no text to highlight".to_string();
             cx.notify();
             return;
         };
-        let text: String = line.text.trim().chars().take(280).collect();
-        if text.is_empty() {
+        let text: String = selected
+            .iter()
+            .map(|l| l.text.trim())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(500)
+            .collect();
+        if text.trim().is_empty() {
             self.status = "This page has no text to highlight".to_string();
             cx.notify();
             return;
         }
-        let bbox = serde_json::to_string(&vec![[
-            line.bbox.left,
-            line.bbox.top,
-            line.bbox.right,
-            line.bbox.bottom,
-        ]])
-        .unwrap_or_else(|_| "[]".to_string());
-
+        let rects: Vec<[f32; 4]> = selected
+            .iter()
+            .map(|l| [l.bbox.left, l.bbox.top, l.bbox.right, l.bbox.bottom])
+            .collect();
+        let bbox = serde_json::to_string(&rects).unwrap_or_else(|_| "[]".to_string());
         let page = self.page;
         if self
             .annotations
             .iter()
-            .any(|a| a.page == Some(page as i32) && a.bbox == bbox && a.text == text)
+            .any(|x| x.page == Some(page as i32) && x.bbox == bbox && x.text == text)
         {
-            self.status = "That line is already highlighted".to_string();
+            self.status = "That passage is already highlighted".to_string();
             cx.notify();
             return;
         }
-        let socket = socket_path();
         let now = now_millis();
         let annotation = Annotation {
             id: ulid(),
-            item_id: item_id.clone(),
+            item_id,
             chunk_id: None,
             page: Some(page as i32),
             bbox,
-            text: text.clone(),
+            text,
             note: String::new(),
-            color: Some(HIGHLIGHT_COLOR.to_string()),
+            color: Some(self.selected_color.to_string()),
             created_at: now,
             updated_at: now,
         };
-        let saved = annotation.clone();
+        self.upsert_annotation(annotation, "Highlight saved", cx);
+    }
 
+    /// Save (insert or update) one annotation through the daemon and
+    /// mirror it locally on success.
+    fn upsert_annotation(&mut self, annotation: Annotation, verb: &str, cx: &mut Context<Self>) {
+        let socket = socket_path();
+        let saved = annotation.clone();
+        let verb = verb.to_string();
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { save_annotation(&socket, annotation).await })
                 .await;
-
             let _ = this.update(cx, |this: &mut PdfPane, cx| {
                 match result {
                     Ok(()) => {
-                        this.annotations.push(saved);
+                        if let Some(existing) =
+                            this.annotations.iter_mut().find(|x| x.id == saved.id)
+                        {
+                            *existing = saved;
+                        } else {
+                            this.annotations.push(saved);
+                        }
                         this.annotations
-                            .sort_by_key(|a| (a.page.unwrap_or(-1), a.created_at));
-                        this.status = format!("Highlight saved ({} total)", this.annotations.len());
+                            .sort_by_key(|x| (x.page.unwrap_or(-1), x.created_at));
+                        this.status = format!("{verb} ({} total)", this.annotations.len());
                     }
-                    Err(e) => this.status = format!("Could not save the highlight: {e}"),
+                    Err(e) => this.status = format!("Could not save: {e}"),
                 }
                 cx.notify();
             });
         });
-        // Detach the previous handle first: dropping a Task cancels it,
-        // and a rapid second click must not cancel the first save.
         if let Some(previous) = self.task.take() {
             previous.detach();
         }
         self.task = Some(task);
     }
+
+    /// Delete one highlight through the daemon (tombstone syncs).
+    fn delete_annotation(&mut self, id: String, cx: &mut Context<Self>) {
+        let socket = socket_path();
+        let delete_id = id.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { delete_annotation(&socket, &delete_id).await })
+                .await;
+            let _ = this.update(cx, |this: &mut PdfPane, cx| {
+                match result {
+                    Ok(()) => {
+                        this.annotations.retain(|x| x.id != id);
+                        if this.editing.as_deref() == Some(id.as_str()) {
+                            this.editing = None;
+                        }
+                        this.status = "Highlight deleted".to_string();
+                    }
+                    Err(e) => this.status = format!("Could not delete: {e}"),
+                }
+                cx.notify();
+            });
+        });
+        if let Some(previous) = self.task.take() {
+            previous.detach();
+        }
+        self.task = Some(task);
+    }
+
+    /// Pick a highlight colour; recolours the annotation being edited.
+    fn pick_color(&mut self, color: &'static str, cx: &mut Context<Self>) {
+        self.selected_color = color;
+        if let Some(id) = self.editing.clone()
+            && let Some(mut ann) = self.annotations.iter().find(|x| x.id == id).cloned()
+        {
+            ann.color = Some(color.to_string());
+            ann.updated_at = now_millis();
+            self.upsert_annotation(ann, "Highlight recoloured", cx);
+        }
+        cx.notify();
+    }
+
+    /// Start editing an annotation's comment.
+    fn edit_annotation(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(ann) = self.annotations.iter().find(|x| x.id == id) {
+            self.pending_comment = Some(ann.note.clone());
+            self.editing = Some(id);
+            if let Some(page) = ann.page
+                && page >= 0
+                && page as u32 != self.page
+            {
+                self.goto_page(page as u32, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Save the comment input onto the annotation being edited.
+    fn save_comment(&mut self, cx: &mut Context<Self>) {
+        let (Some(id), Some(input)) = (self.editing.clone(), self.comment_input.clone()) else {
+            return;
+        };
+        let note = input.read_with(cx, |state, _| state.value().to_string());
+        if let Some(mut ann) = self.annotations.iter().find(|x| x.id == id).cloned() {
+            ann.note = note.trim().to_string();
+            ann.updated_at = now_millis();
+            self.editing = None;
+            self.upsert_annotation(ann, "Comment saved", cx);
+        }
+    }
+
+    /// Jump to the page typed in the page input (1-based).
+    fn jump_to_typed_page(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = self.page_input.clone() else {
+            return;
+        };
+        let value = input.read_with(cx, |state, _| state.value().to_string());
+        match parse_page_input(&value, self.page_count) {
+            Some(page) => self.goto_page(page, cx),
+            None => {
+                self.status = format!("Type a page between 1 and {}", self.page_count.max(1));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Find the typed query across every page's extracted glyphs.
+    fn run_find(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = self.find_input.clone() else {
+            return;
+        };
+        let query = input
+            .read_with(cx, |state, _| state.value().to_string())
+            .trim()
+            .to_string();
+        if query.is_empty() {
+            self.find_matches.clear();
+            self.find_query.clear();
+            cx.notify();
+            return;
+        }
+        let Some(doc) = self.doc.take() else {
+            self.status = "Still rendering — try Find again in a moment".to_string();
+            cx.notify();
+            return;
+        };
+        let pages = self.page_count;
+        self.find_query = query.clone();
+        self.status = format!("Searching for \u{201c}{query}\u{201d}…");
+        cx.notify();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut matches = Vec::new();
+                    for page in 0..pages as u32 {
+                        if let Ok(text) = doc.extract_text(page) {
+                            for rect in find_in_chars(&text.chars, &query) {
+                                matches.push(FindMatch { page, rect });
+                            }
+                        }
+                        if matches.len() >= 1000 {
+                            break;
+                        }
+                    }
+                    (doc, matches)
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut PdfPane, cx| {
+                let (doc, matches) = result;
+                this.doc = Some(doc);
+                this.find_matches = matches;
+                this.find_index = 0;
+                if this.find_matches.is_empty() {
+                    this.status = format!("No matches for \u{201c}{}\u{201d}", this.find_query);
+                    cx.notify();
+                } else {
+                    this.status = format!(
+                        "{} match(es) for \u{201c}{}\u{201d}",
+                        this.find_matches.len(),
+                        this.find_query
+                    );
+                    let page = this.find_matches[0].page;
+                    if page != this.page {
+                        this.goto_page(page, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+                if this.pending_render {
+                    this.pending_render = false;
+                    this.render_page(cx);
+                }
+            });
+        });
+        if let Some(previous) = self.render_task.take() {
+            previous.detach();
+        }
+        self.render_task = Some(task);
+    }
+
+    /// Step to the next/previous find match (wrapping), jumping pages.
+    fn step_find(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if self.find_matches.is_empty() {
+            return;
+        }
+        let len = self.find_matches.len() as i32;
+        self.find_index = (self.find_index as i32 + delta).rem_euclid(len) as usize;
+        let page = self.find_matches[self.find_index].page;
+        self.status = format!(
+            "Match {} of {} (page {})",
+            self.find_index + 1,
+            len,
+            page + 1
+        );
+        if page != self.page {
+            self.goto_page(page, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Create the toolbar inputs on first render (needs a Window).
+    fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page_input.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Page"));
+            self._input_subs
+                .push(cx.subscribe(&input, |this, _, event, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.jump_to_typed_page(cx);
+                    }
+                }));
+            self.page_input = Some(input);
+        }
+        if self.find_input.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in PDF"));
+            self._input_subs
+                .push(cx.subscribe(&input, |this, _, event, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.run_find(cx);
+                    }
+                }));
+            self.find_input = Some(input);
+        }
+        if self.comment_input.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Comment…"));
+            self._input_subs
+                .push(cx.subscribe(&input, |this, _, event, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.save_comment(cx);
+                    }
+                }));
+            self.comment_input = Some(input);
+        }
+        if let (Some(note), Some(input)) = (self.pending_comment.take(), self.comment_input.clone())
+        {
+            input.update(cx, |state, cx| state.set_value(note, window, cx));
+        }
+    }
 }
 
 impl Render for PdfPane {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_inputs(window, cx);
         let entity = cx.entity();
         let toolbar = div()
             .h(px(36.))
@@ -537,6 +827,92 @@ impl Render for PdfPane {
                 ),
             );
 
+        // Second row: page jump, find-in-PDF, highlight colours, outline.
+        let mut toolbar2 = div()
+            .h(px(36.))
+            .px(px(10.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(palette::border());
+        if let Some(input) = &self.page_input {
+            toolbar2 = toolbar2.child(div().w(px(64.)).child(Input::new(input).h(px(26.))));
+        }
+        toolbar2 = toolbar2
+            .child(
+                self.tool_button("Go", "page-jump", entity.clone(), |pane, cx| {
+                    pane.jump_to_typed_page(cx)
+                }),
+            )
+            .child(div().w(px(6.)));
+        if let Some(input) = &self.find_input {
+            toolbar2 = toolbar2.child(div().w(px(170.)).child(Input::new(input).h(px(26.))));
+        }
+        toolbar2 = toolbar2
+            .child(
+                self.tool_button("Find", "find-run", entity.clone(), |pane, cx| {
+                    pane.run_find(cx)
+                }),
+            )
+            .child(
+                self.tool_button("‹", "find-prev", entity.clone(), |pane, cx| {
+                    pane.step_find(-1, cx)
+                }),
+            )
+            .child(
+                self.tool_button("›", "find-next", entity.clone(), |pane, cx| {
+                    pane.step_find(1, cx)
+                }),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(palette::text_faint())
+                    .child(if self.find_matches.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}/{}", self.find_index + 1, self.find_matches.len())
+                    }),
+            )
+            .child(div().flex_1());
+        for color in HIGHLIGHT_COLORS {
+            let color = *color;
+            let swatch_entity = entity.clone();
+            let selected = self.selected_color == color;
+            toolbar2 = toolbar2.child(
+                div()
+                    .id(format!("hl-color-{color}"))
+                    .w(px(18.))
+                    .h(px(18.))
+                    .rounded_sm()
+                    .bg(highlight_rgba(Some(color)))
+                    .border_1()
+                    .border_color(if selected {
+                        palette::text()
+                    } else {
+                        palette::border()
+                    })
+                    .cursor_pointer()
+                    .on_click(move |_, _window, cx| {
+                        swatch_entity.update(cx, |pane, cx| pane.pick_color(color, cx));
+                    }),
+            );
+        }
+        if !self.outline.is_empty() {
+            toolbar2 = toolbar2.child(self.tool_button(
+                "Outline",
+                "toggle-outline",
+                entity.clone(),
+                |pane, cx| {
+                    pane.show_outline = !pane.show_outline;
+                    cx.notify();
+                },
+            ));
+        }
+
         // Both axes scroll: at high zoom the rasterized page is wider
         // than the pane. Children align to the start (so nothing is
         // centred into the unreachable overflow) and centre themselves
@@ -567,6 +943,52 @@ impl Render for PdfPane {
             );
         }
 
+        if self.show_outline && !self.outline.is_empty() {
+            let mut panel = div()
+                .w_full()
+                .max_w(px(760.))
+                .mx_auto()
+                .p(px(10.))
+                .rounded_md()
+                .bg(palette::card_bg())
+                .border_1()
+                .border_color(palette::border())
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(palette::text_faint())
+                        .child("OUTLINE"),
+                );
+            for (i, entry) in self.outline.iter().enumerate() {
+                let entry_entity = entity.clone();
+                let page = entry.page;
+                panel = panel.child(
+                    div()
+                        .id(format!("outline-{i}"))
+                        .pl(px(6. + entry.depth as f32 * 14.))
+                        .py(px(2.))
+                        .rounded_sm()
+                        .text_size(px(11.))
+                        .text_color(palette::text_muted())
+                        .cursor_pointer()
+                        .hover(|style| style.bg(palette::button_hover_bg()))
+                        .child(match page {
+                            Some(p) => format!("{}  ·  p. {}", entry.title, p + 1),
+                            None => entry.title.clone(),
+                        })
+                        .on_click(move |_, _window, cx| {
+                            if let Some(p) = page {
+                                entry_entity.update(cx, |pane, cx| pane.goto_page(p, cx));
+                            }
+                        }),
+                );
+            }
+            body = body.child(panel);
+        }
+
         if let Some(image) = &self.image_path {
             // The frame is exactly the rasterized page; saved highlights
             // for this page are drawn back onto it at their stored
@@ -586,29 +1008,56 @@ impl Render for PdfPane {
                 if ann.page != Some(self.page as i32) {
                     continue;
                 }
-                let Some((x, y, w, h)) = overlay_rect(&ann.bbox, scale) else {
-                    continue;
-                };
                 let color = highlight_rgba(ann.color.as_deref());
+                for (x, y, w, h) in overlay_rects(&ann.bbox, scale) {
+                    framed = framed.child(
+                        div()
+                            .absolute()
+                            .left(px(x))
+                            .top(px(y))
+                            .w(px(w))
+                            .h(px(h))
+                            .bg(color)
+                            .border_1()
+                            .border_color(color),
+                    );
+                }
+            }
+            // Find matches on this page (orange; current match outlined).
+            for (i, m) in self.find_matches.iter().enumerate() {
+                if m.page != self.page {
+                    continue;
+                }
+                let [l, t, r, b] = m.rect;
+                let current = i == self.find_index;
                 framed = framed.child(
                     div()
                         .absolute()
-                        .left(px(x))
-                        .top(px(y))
-                        .w(px(w))
-                        .h(px(h))
-                        .bg(color)
+                        .left(px(l * scale))
+                        .top(px(t * scale))
+                        .w(px((r - l).max(1.0) * scale))
+                        .h(px((b - t).max(1.0) * scale))
+                        .bg(gpui::rgba(0xfb92_3c59))
                         .border_1()
-                        .border_color(color),
+                        .border_color(if current {
+                            gpui::rgba(0xfb92_3cff)
+                        } else {
+                            gpui::rgba(0xfb92_3c59)
+                        }),
                 );
             }
             body = body.child(framed);
         }
 
         if !self.lines.is_empty() {
-            // One clickable row per extracted line: clicking a line saves
-            // it as a highlight grounded in that line's own box.
-            let mut text_box = div()
+            // Selectable extracted text: click/drag lines (Shift-click
+            // extends), then Highlight saves the range; Copy puts the
+            // whole page text on the clipboard.
+            let (sel_a, sel_b) = self
+                .selection
+                .map(normalize_range)
+                .unwrap_or((usize::MAX, usize::MAX));
+            let text_box = div()
                 .w_full()
                 .max_w(px(760.))
                 .mx_auto()
@@ -617,28 +1066,97 @@ impl Render for PdfPane {
                 .bg(palette::code_bg())
                 .border_1()
                 .border_color(palette::border())
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(10.))
+                                .text_color(palette::text_faint())
+                                .child(
+                                    "PAGE TEXT — click/drag lines to select, Shift-click extends, then Highlight",
+                                ),
+                        )
+                        .child(
+                            Clipboard::new("copy-page-text")
+                                .label("Copy page text")
+                                .value(self.page_text.clone()),
+                        ),
+                );
+            let mut lines_box = div()
                 .text_size(px(11.))
                 .text_color(palette::text_muted())
                 .font_family(mono_family(cx))
                 .flex()
                 .flex_col();
             for (i, line) in self.lines.iter().enumerate() {
-                let line_entity = entity.clone();
-                text_box = text_box.child(
+                let down_entity = entity.clone();
+                let move_entity = entity.clone();
+                let click_entity = entity.clone();
+                let selected = i >= sel_a && i <= sel_b;
+                lines_box = lines_box.child(
                     div()
                         .id(format!("pdf-line-{i}"))
                         .w_full()
                         .px(px(4.))
                         .rounded_sm()
                         .cursor_pointer()
+                        .when(selected, |d| d.bg(palette::button_hover_bg()))
                         .hover(|style| style.bg(palette::button_hover_bg()))
                         .child(line.text.clone())
-                        .on_click(move |_, _window, cx| {
-                            line_entity.update(cx, |pane, cx| pane.save_highlight_line(i, cx));
+                        .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
+                            if event.modifiers.shift {
+                                return;
+                            }
+                            down_entity.update(cx, |pane, cx| {
+                                pane.selection = Some((i, i));
+                                pane.dragging = true;
+                                cx.notify();
+                            });
+                        })
+                        .on_mouse_move(move |event, _window, cx| {
+                            if event.pressed_button != Some(MouseButton::Left) {
+                                return;
+                            }
+                            move_entity.update(cx, |pane, cx| {
+                                if pane.dragging
+                                    && let Some((anchor, focus)) = pane.selection
+                                    && focus != i
+                                {
+                                    pane.selection = Some((anchor, i));
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .on_click(move |event, _window, cx| {
+                            let shift = event.modifiers().shift;
+                            click_entity.update(cx, |pane, cx| {
+                                pane.dragging = false;
+                                if shift {
+                                    let anchor = pane.selection.map(|(a, _)| a).unwrap_or(i);
+                                    pane.selection = Some((anchor, i));
+                                } else if let Some(range) = pane.selection {
+                                    // A drag already chose a range; the
+                                    // trailing click must not collapse it.
+                                    let (a, b) = normalize_range(range);
+                                    if !(a < b && i >= a && i <= b) {
+                                        pane.selection = Some((i, i));
+                                    }
+                                } else {
+                                    pane.selection = Some((i, i));
+                                }
+                                cx.notify();
+                            });
                         }),
                 );
             }
-            body = body.child(text_box);
+            body = body.child(text_box.child(lines_box));
         } else if !self.page_text.is_empty() {
             body = body.child(
                 div()
@@ -657,7 +1175,7 @@ impl Render for PdfPane {
             );
         }
 
-        if !self.annotations.is_empty() {
+        if !self.annotations.is_empty() || self.editing.is_some() {
             let mut list = div()
                 .w_full()
                 .max_w(px(760.))
@@ -672,10 +1190,46 @@ impl Render for PdfPane {
                         .text_color(palette::text_faint())
                         .child(format!("HIGHLIGHTS ({})", self.annotations.len())),
                 );
+            if self.editing.is_some() {
+                let mut editor = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .p(px(8.))
+                    .rounded_sm()
+                    .bg(palette::card_bg())
+                    .border_1()
+                    .border_color(palette::border());
+                if let Some(input) = &self.comment_input {
+                    editor = editor.child(div().flex_1().child(Input::new(input).h(px(28.))));
+                }
+                editor = editor
+                    .child(self.tool_button(
+                        "Save comment",
+                        "save-comment",
+                        entity.clone(),
+                        |pane, cx| pane.save_comment(cx),
+                    ))
+                    .child(self.tool_button(
+                        "Cancel",
+                        "cancel-comment",
+                        entity.clone(),
+                        |pane, cx| {
+                            pane.editing = None;
+                            cx.notify();
+                        },
+                    ));
+                list = list.child(editor);
+            }
             for ann in &self.annotations {
                 let page = ann.page.unwrap_or(0).max(0) as u32;
                 let row_entity = entity.clone();
+                let edit_entity = entity.clone();
+                let delete_entity = entity.clone();
+                let edit_id = ann.id.clone();
+                let delete_id = ann.id.clone();
                 let snippet: String = ann.text.chars().take(90).collect();
+                let note = ann.note.clone();
                 list = list.child(
                     div()
                         .id(format!("highlight-{}", ann.id))
@@ -690,6 +1244,14 @@ impl Render for PdfPane {
                         .hover(|style| style.bg(palette::button_hover_bg()))
                         .child(
                             div()
+                                .w(px(12.))
+                                .h(px(12.))
+                                .flex_shrink_0()
+                                .rounded_sm()
+                                .bg(highlight_rgba(ann.color.as_deref())),
+                        )
+                        .child(
+                            div()
                                 .flex_shrink_0()
                                 .text_size(px(10.))
                                 .text_color(palette::text_faint())
@@ -699,10 +1261,58 @@ impl Render for PdfPane {
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(palette::text_muted())
-                                .child(snippet),
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(palette::text_muted())
+                                        .child(snippet),
+                                )
+                                .when(!note.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(10.))
+                                            .text_color(palette::text_faint())
+                                            .child(format!("\u{201c}{note}\u{201d}")),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(format!("hl-edit-{}", ann.id))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded_sm()
+                                .text_size(px(10.))
+                                .text_color(palette::accent())
+                                .cursor_pointer()
+                                .child("Edit")
+                                .on_click(move |_, _window, cx| {
+                                    cx.stop_propagation();
+                                    edit_entity.update(cx, |pane, cx| {
+                                        pane.edit_annotation(edit_id.clone(), cx)
+                                    });
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(format!("hl-delete-{}", ann.id))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded_sm()
+                                .text_size(px(10.))
+                                .text_color(palette::text_faint())
+                                .cursor_pointer()
+                                .child("Delete")
+                                .on_click(move |_, _window, cx| {
+                                    cx.stop_propagation();
+                                    delete_entity.update(cx, |pane, cx| {
+                                        pane.delete_annotation(delete_id.clone(), cx)
+                                    });
+                                }),
                         )
                         .on_click(move |_, _window, cx| {
                             row_entity.update(cx, |pane, cx| pane.goto_page(page, cx));
@@ -718,6 +1328,7 @@ impl Render for PdfPane {
             .flex()
             .flex_col()
             .child(toolbar)
+            .child(toolbar2)
             .child(body)
     }
 }
@@ -768,14 +1379,17 @@ fn mono_family(cx: &mut Context<PdfPane>) -> gpui::SharedString {
 }
 
 /// Open a document with the best available backend.
-fn open_document(path: &Path) -> Result<(Box<dyn PdfBackend>, usize), PdfError> {
+type OpenedDocument = (Box<dyn PdfBackend>, usize, Vec<OutlineEntry>);
+
+fn open_document(path: &Path) -> Result<OpenedDocument, PdfError> {
     // `scholara-pdf` is compiled with its `pdfium` feature, so the native
     // backend is always available here; it still needs the PDFium shared
     // library at RUN time.
     match scholara_pdf::pdfium_backend::PdfiumBackend::open(path) {
         Ok(doc) => {
             let pages = doc.page_count();
-            Ok((Box::new(doc), pages))
+            let outline = doc.outline();
+            Ok((Box::new(doc), pages, outline))
         }
         Err(e) => Err(PdfError::BackendUnavailable(format!(
             "{e} (install the PDFium shared library, e.g. libpdfium.so on LD_LIBRARY_PATH)"
@@ -783,21 +1397,74 @@ fn open_document(path: &Path) -> Result<(Box<dyn PdfBackend>, usize), PdfError> 
     }
 }
 
-/// One stored highlight box (`[[left, top, right, bottom]]` in PDF
-/// points) scaled into display pixels at the page's raster zoom.
-/// `None` for an unparseable or empty box (older rows saved `"[]"`).
-fn overlay_rect(bbox: &str, scale: f32) -> Option<(f32, f32, f32, f32)> {
-    let rects: Vec<[f32; 4]> = serde_json::from_str(bbox).ok()?;
-    let [left, top, right, bottom] = *rects.first()?;
-    if scale <= 0.0 || right <= left || bottom <= top {
-        return None;
+/// Parse a typed 1-based page number; `None` outside 1..=count.
+fn parse_page_input(value: &str, page_count: usize) -> Option<u32> {
+    let n: u32 = value.trim().parse().ok()?;
+    if n >= 1 && (n as usize) <= page_count {
+        Some(n - 1)
+    } else {
+        None
     }
-    Some((
-        left * scale,
-        top * scale,
-        (right - left) * scale,
-        (bottom - top) * scale,
-    ))
+}
+
+/// Order a selection (anchor, focus) as (first, last).
+fn normalize_range(range: (usize, usize)) -> (usize, usize) {
+    if range.0 <= range.1 {
+        range
+    } else {
+        (range.1, range.0)
+    }
+}
+
+/// Every case-insensitive occurrence of `query` in a page's glyphs,
+/// as the union box of the matched glyphs (PDF points).
+fn find_in_chars(chars: &[TextChar], query: &str) -> Vec<[f32; 4]> {
+    let pat: Vec<char> = query.chars().collect();
+    if pat.is_empty() || pat.len() > chars.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + pat.len() <= chars.len() {
+        if chars[i..i + pat.len()]
+            .iter()
+            .zip(pat.iter())
+            .all(|(c, p)| c.ch.to_lowercase().eq(p.to_lowercase()))
+        {
+            let mut rect = [
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            ];
+            for c in &chars[i..i + pat.len()] {
+                rect[0] = rect[0].min(c.bbox.left);
+                rect[1] = rect[1].min(c.bbox.top);
+                rect[2] = rect[2].max(c.bbox.right);
+                rect[3] = rect[3].max(c.bbox.bottom);
+            }
+            out.push(rect);
+            i += pat.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Every stored highlight box scaled into display pixels.
+fn overlay_rects(bbox: &str, scale: f32) -> Vec<(f32, f32, f32, f32)> {
+    let Ok(rects) = serde_json::from_str::<Vec<[f32; 4]>>(bbox) else {
+        return Vec::new();
+    };
+    if scale <= 0.0 {
+        return Vec::new();
+    }
+    rects
+        .into_iter()
+        .filter(|[l, t, r, b]| r > l && b > t)
+        .map(|[l, t, r, b]| (l * scale, t * scale, (r - l) * scale, (b - t) * scale))
+        .collect()
 }
 
 /// A stored `#rrggbb` highlight colour at ~35% opacity, for drawing the
@@ -880,6 +1547,24 @@ async fn save_annotation(socket: &Path, annotation: Annotation) -> Result<(), St
     })
 }
 
+/// Delete an annotation through the daemon.
+async fn delete_annotation(socket: &Path, id: &str) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        let mut client = scholara_ipc::Client::connect(socket)
+            .await
+            .map_err(|e| e.to_string())?;
+        client
+            .request("library.annotation.delete", serde_json::json!({ "id": id }))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
 /// Tell the daemon the last-read page (blocking; call off the UI thread).
 fn set_last_read_page(socket: &Path, item_id: &str, page: u32) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -948,7 +1633,11 @@ fn ulid() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{PdfZoom, highlight_rgba, overlay_rect, zoom_action};
+    use super::{
+        PdfZoom, find_in_chars, highlight_rgba, normalize_range, overlay_rects, parse_page_input,
+        zoom_action,
+    };
+    use scholara_pdf::{BBox, TextChar};
 
     #[test]
     fn zoom_keys_need_a_modifier() {
@@ -971,20 +1660,45 @@ mod tests {
     }
 
     #[test]
-    fn overlay_rect_scales_pdf_points_to_display_pixels() {
+    fn page_jump_input_is_one_based_and_bounded() {
+        assert_eq!(parse_page_input("1", 10), Some(0));
+        assert_eq!(parse_page_input(" 10 ", 10), Some(9));
+        assert_eq!(parse_page_input("0", 10), None);
+        assert_eq!(parse_page_input("11", 10), None);
+        assert_eq!(parse_page_input("abc", 10), None);
+        assert_eq!(parse_page_input("", 10), None);
+    }
+
+    #[test]
+    fn multi_line_highlight_draws_every_rect() {
         assert_eq!(
-            overlay_rect("[[10,20,110,60]]", 2.0),
-            Some((20.0, 40.0, 200.0, 80.0))
+            overlay_rects("[[0,0,10,5],[0,10,8,15]]", 2.0),
+            vec![(0.0, 0.0, 20.0, 10.0), (0.0, 20.0, 16.0, 10.0)]
         );
-        assert_eq!(
-            overlay_rect("[[10,20,110,60]]", 0.5),
-            Some((5.0, 10.0, 50.0, 20.0))
-        );
-        // Legacy rows saved an empty box; inverted/zero boxes draw nothing.
-        assert_eq!(overlay_rect("[]", 1.0), None);
-        assert_eq!(overlay_rect("not json", 1.0), None);
-        assert_eq!(overlay_rect("[[10,20,10,60]]", 1.0), None);
-        assert_eq!(overlay_rect("[[10,20,110,60]]", 0.0), None);
+        assert!(overlay_rects("[]", 1.0).is_empty());
+        assert_eq!(normalize_range((5, 2)), (2, 5));
+        assert_eq!(normalize_range((2, 5)), (2, 5));
+    }
+
+    #[test]
+    fn find_in_chars_grounds_matches_in_glyph_boxes() {
+        let chars: Vec<TextChar> = "a Cat cat"
+            .chars()
+            .enumerate()
+            .map(|(i, ch)| TextChar {
+                ch,
+                bbox: BBox {
+                    left: i as f32 * 5.0,
+                    top: 0.0,
+                    right: i as f32 * 5.0 + 5.0,
+                    bottom: 10.0,
+                },
+            })
+            .collect();
+        let hits = find_in_chars(&chars, "cat");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0], [10.0, 0.0, 25.0, 10.0]);
+        assert!(find_in_chars(&chars, "").is_empty());
     }
 
     #[test]
