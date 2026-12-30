@@ -13,4 +13,5 @@ reqwest = { workspace = true, features = ["blocking"] }
 
 [dev-dependencies]
 axum = { workspace = true }
+rusqlite = { workspace = true }
 tokio = { workspace = true }

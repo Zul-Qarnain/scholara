@@ -40,7 +40,7 @@
 - **Migration:** Zotero import (items, creators, tags, PDFs); BibTeX and RIS import from the CLI
 - **Feeds:** RSS/Atom subscriptions refreshed manually into a collection as unread papers
 - **Capture:** add by identifier — paste a DOI, arXiv ID, ISBN or PMID in the desktop `+ Add` dialog or `scholara add --identifier <id>` and the metadata (plus the legal open-access PDF, when one exists) is fetched automatically; add by PDF — `scholara add --pdf <file.pdf>` (or "Add a PDF" in `+ Add`) identifies a dropped PDF from its first pages, resolves and attaches it, and keeps a stub with the file attached when identification fails; browser extension save enriched from CrossRef/arXiv, with an offline fallback that still saves the page
-- **Group sync:** shared file, folder, Git repository or WebDAV
+- **Group sync:** shared file, folder, Git repository or WebDAV — items, collections, saved searches, tags, related links, favorites, reading status/priority and notes travel through the op log (last writer wins); annotations and attachment files do not yet
 - **Automation:** CLI, single-writer daemon, MCP server (10 tools) and a browser extension
 
 What is missing compared with Zotero — the thousands of other CSL
@@ -411,8 +411,10 @@ This is an **alpha**, not production software:
   a paraphrase that shares no words with the query is not found.
 - The `Year ↓` sort reads `COALESCE(year, 0)`, which is not indexed; it is
   the first thing that will slow down on a very large library.
-- Attachments are not written to the op-log, so they do not travel through
-  sync yet.
+- Annotations and attachments are not written to the op-log, so they do
+  not travel through sync yet; neither do feed settings, the retraction
+  cache, or the last-read PDF page (device-local by design). Favorites,
+  reading status/priority and notes do sync.
 - Sync moves over the file, folder, Git and WebDAV transports; S3/R2 object
   transports are still to come.
 - MCP transport is stdio only; there is no Streamable HTTP transport yet.

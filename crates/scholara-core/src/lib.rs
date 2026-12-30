@@ -797,26 +797,29 @@ impl AppEngine {
         Ok(item)
     }
 
-    /// Set reading status/priority (local-only).
+    /// Set reading status/priority; syncs through the op log as one
+    /// LWW pair (issue #33).
     pub fn set_reading_state(
         &self,
         id: &str,
         status: Option<&str>,
         priority: Option<i64>,
     ) -> Result<(), CoreError> {
-        self.db
+        let entry = self
+            .db
             .lock()
             .expect("db mutex poisoned")
             .set_reading_state(id, status, priority)?;
         let _ = self.events.send(DomainEvent {
             kind: "item.reading.updated".into(),
             entity_id: id.to_owned(),
-            hlc: String::new(),
+            hlc: entry.hlc,
         });
         Ok(())
     }
 
-    /// Remember the last-read PDF page.
+    /// Remember the last-read PDF page (device-local by design; see
+    /// `LibraryDb::set_last_read_page`).
     pub fn set_last_read_page(&self, id: &str, page: i32) -> Result<(), CoreError> {
         Ok(self
             .db
@@ -1159,7 +1162,8 @@ impl AppEngine {
             } else {
                 let item_id = item.id.clone();
                 self.upsert_item(&item)?;
-                let _ = self.set_reading_state(&item_id, Some("unread"), None);
+                // New items default to unread/priority 0; no reading
+                // op is emitted for that default state.
                 report.added += 1;
                 item_id
             };
@@ -1438,33 +1442,49 @@ impl AppEngine {
         Ok(())
     }
 
-    /// Star or unstar an item. This is a LOCAL preference: it deliberately
-    /// does not append an `op_log` row, so it never syncs to other devices.
+    /// Star or unstar an item; syncs through the op log (issue #33).
     pub fn set_favorite(&self, id: &str, favorite: bool) -> Result<(), CoreError> {
-        self.db
+        let entry = self
+            .db
             .lock()
             .expect("db mutex poisoned")
             .set_favorite(id, favorite)?;
         let _ = self.events.send(DomainEvent {
             kind: "item.favorite.updated".into(),
             entity_id: id.to_owned(),
-            hlc: String::new(),
+            hlc: entry.map(|e| e.hlc).unwrap_or_default(),
         });
         Ok(())
     }
 
-    /// Insert or replace a note on an item.
+    /// Insert or replace a note on an item; syncs through the op
+    /// log (issue #33).
     pub fn upsert_note(&self, note: &Note) -> Result<(), CoreError> {
-        self.db
+        let entry = self
+            .db
             .lock()
             .expect("db mutex poisoned")
             .upsert_note(note)?;
         let _ = self.events.send(DomainEvent {
             kind: "note.upserted".into(),
             entity_id: note.id.clone(),
-            hlc: String::new(),
+            hlc: entry.hlc,
         });
         Ok(())
+    }
+
+    /// Delete a note; the tombstone syncs through the op log.
+    /// Returns true when a note was removed.
+    pub fn delete_note(&self, id: &str) -> Result<bool, CoreError> {
+        let removed = self.db.lock().expect("db mutex poisoned").delete_note(id)?;
+        if removed {
+            let _ = self.events.send(DomainEvent {
+                kind: "note.deleted".into(),
+                entity_id: id.to_owned(),
+                hlc: String::new(),
+            });
+        }
+        Ok(removed)
     }
 
     /// Copy a PDF into the blob store and attach it to an item.

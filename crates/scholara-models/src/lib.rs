@@ -952,8 +952,11 @@ pub struct DomainEvent {
 pub struct Note {
     pub id: String,
     pub item_id: String,
+    #[serde(default)]
     pub body: String,
+    #[serde(default)]
     pub created_at: i64,
+    #[serde(default)]
     pub updated_at: i64,
 }
 

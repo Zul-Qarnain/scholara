@@ -7,6 +7,29 @@ All notable changes to Scholara are documented here, following
 ## [Unreleased]
 
 ### Added
+- Favourites, reading state and notes now sync through the group op
+  log (issue #33, in part). Starring/unstarring, reading
+  status/priority changes and note create/edit/delete each append an
+  op (`item_favorites`, `item_reading`, `notes`) in the same
+  transaction as the row change, and replay last-writer-wins by HLC
+  against that state's own row HLC — so a star toggle never blocks a
+  concurrent metadata edit, and an item snapshot never clobbers
+  them. Conflicts resolve whole-value: the newer favourite, the
+  newer status+priority pair, or the newer whole note wins (no text
+  merge); a note delete is a tombstone that beats older upserts,
+  while a newer edit resurrects. Notes on a trashed paper are
+  preserved and revive on restore; a note arriving before its paper
+  is skipped safely and applies when re-pushed after it. Existing
+  libraries backfill once on first upgraded open: starred papers,
+  non-default reading state and every note emit ops so they
+  propagate on the next sync (default state emits nothing, so a
+  peer's untouched default cannot erase a real star). Duplicate
+  merge re-emits moved notes and a gained star. IPC gains
+  `library.note.delete`. Deliberately still local: the last-read
+  PDF page (high-frequency and per-device), annotations and
+  attachment files (the rest of #33), feed settings and the
+  retraction cache. Older peers skip the new op entities, so mixed
+  groups keep syncing everything else.
 - Multi-tag filter and subcollections. The sidebar tag list is now a
   multi-select: click several tags to keep only papers carrying all of
   them, switch the `All`/`Any` toggle next to `TAGS` for papers

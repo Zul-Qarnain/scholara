@@ -8,7 +8,8 @@
 //! `library.trash`, `library.restore`, `library.delete_permanent`,
 //! `library.collections.upsert`, `library.collections.delete`,
 //! `library.duplicates`, `library.annotation.upsert`, `library.annotations.list`, `library.item_chunks`,
-//! `library.favorite.set`, `library.note.upsert`, `library.attachment.add`,
+//! `library.favorite.set`, `library.note.upsert`, `library.note.delete`,
+//! `library.attachment.add`,
 //! `library.add_by_identifier`, `library.add_pdf`,
 //! `library.sync.run`, `library.subscribe` (after the ack, the
 //! server streams `{"jsonrpc":"2.0","method":"event","params":{...}}`
@@ -296,6 +297,7 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         | "library.trash.empty" => trash_frame(req, engine).await,
         "library.zotero.import" => zotero_import_frame(req, engine).await,
         "library.note.upsert" => note_upsert_frame(req, engine).await,
+        "library.note.delete" => note_delete_frame(req, engine).await,
         "library.attachment.add" => attachment_add_frame(req, engine).await,
         "library.add_by_identifier" => add_by_identifier_frame(req, engine).await,
         "library.add_pdf" => add_pdf_frame(req, engine).await,
@@ -654,6 +656,22 @@ async fn note_upsert_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<
     let res = tokio::task::spawn_blocking(move || eng.upsert_note(&note)).await;
     Ok(match res {
         Ok(Ok(())) => ok(&req.id, serde_json::json!({"saved": true})),
+        Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for `library.note.delete`: params `{id}`, result
+/// `{deleted}`. The tombstone syncs through the op log.
+async fn note_delete_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
+    let Some(id) = req.params.get("id").and_then(Value::as_str) else {
+        return Ok(bad_params(&req.id, "need id"));
+    };
+    let id = id.to_owned();
+    let eng = Arc::clone(engine);
+    let res = tokio::task::spawn_blocking(move || eng.delete_note(&id)).await;
+    Ok(match res {
+        Ok(Ok(deleted)) => ok(&req.id, serde_json::json!({"deleted": deleted})),
         Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
         Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
     })
@@ -1394,8 +1412,9 @@ mod tests {
         assert_eq!(res["id"], item.id);
         assert_eq!(res["favorite"], true);
 
+        let note_id = ulid::Ulid::new().to_string();
         let note = json!({
-            "id": ulid::Ulid::new().to_string(),
+            "id": note_id,
             "item_id": item.id,
             "body": "# note body",
             "created_at": 0,
@@ -1406,6 +1425,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res["saved"], true);
+        let res = c
+            .request("library.note.delete", json!({"id": note_id}))
+            .await
+            .unwrap();
+        assert_eq!(res["deleted"], true);
+        let res = c
+            .request("library.note.delete", json!({"id": note_id}))
+            .await
+            .unwrap();
+        assert_eq!(res["deleted"], false);
 
         let pdf = dir.join("paper.pdf");
         std::fs::write(&pdf, b"%PDF-1.7 scholara").unwrap();
@@ -1423,7 +1452,9 @@ mod tests {
             .request("library.sync.run", json!({"path": ops.to_str().unwrap()}))
             .await
             .unwrap();
-        assert_eq!(res["exported"].as_u64(), Some(1));
+        // Item + favourite + note upsert + note tombstone all export
+        // (issue #33).
+        assert_eq!(res["exported"].as_u64(), Some(4));
 
         // Dropped-PDF add over IPC: an unidentifiable file still
         // lands as a stub with the PDF attached, never lost.

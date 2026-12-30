@@ -240,7 +240,8 @@ CREATE TABLE IF NOT EXISTS notes (
     item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
     body TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    hlc TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_notes_item ON notes(item_id);
 CREATE TABLE IF NOT EXISTS annotations (
@@ -988,6 +989,19 @@ impl LibraryDb {
             &conn,
             "ALTER TABLE tags ADD COLUMN hlc TEXT NOT NULL DEFAULT ''",
         )?;
+        // v8 migration: favourites, reading status/priority and notes
+        // sync through the op log (issue #33). Each carries its OWN
+        // last-writer HLC, separate from `items.hlc`, so a star toggle
+        // never blocks a concurrent metadata edit (or vice versa) under
+        // LWW replay. Existing rows read back with '' and are backfilled
+        // into the op log below, once.
+        for ddl in [
+            "ALTER TABLE items ADD COLUMN favorite_hlc TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE items ADD COLUMN reading_hlc TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE notes ADD COLUMN hlc TEXT NOT NULL DEFAULT ''",
+        ] {
+            add_column(&conn, ddl)?;
+        }
         // v6 migration: chunks know their PDF page + attachment, so a
         // full-text hit can point at the exact passage.
         for ddl in [
@@ -1029,12 +1043,122 @@ impl LibraryDb {
         // Vector table needs the extension registered above; degrade
         // gracefully (FTS-only ranking) if it ever fails.
         let vec_enabled = ensure_vec_table(&conn)?;
-        Ok(Self {
+        let mut db = Self {
             conn,
             node_id,
             hlc: Mutex::new(hlc),
             vec_enabled,
-        })
+        };
+        db.backfill_sync_state()?;
+        Ok(db)
+    }
+
+    /// One-time backfill (issue #33): libraries written before
+    /// favourites/reading/notes synced hold that state only in rows,
+    /// with no op-log entries, so it would never reach a peer. On the
+    /// first upgraded open, emit one op per piece of NON-DEFAULT state
+    /// (starred items, non-`unread`/non-zero-priority reading state,
+    /// every note) and stamp its last-writer HLC, so the next sync
+    /// propagates it. Default state emits nothing on purpose: if both
+    /// peers backfilled defaults, whichever upgraded last would win
+    /// LWW and erase the other side's real star. The trade-off is
+    /// that a pre-upgrade explicit un-star/reset cannot beat a peer's
+    /// pre-upgrade star/status — there is no timestamp to order them
+    /// by, so non-default wins. Guarded by a `meta` flag; a fresh
+    /// library just sets the flag. Returns ops emitted.
+    fn backfill_sync_state(&mut self) -> Result<usize, DbError> {
+        let done: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'sync_state_backfill_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if done.is_some() {
+            return Ok(0);
+        }
+        let favorites: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM items WHERE is_favorite = 1 ORDER BY id")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let reading: Vec<(String, String, i64)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, reading_status, priority FROM items
+                 WHERE reading_status <> 'unread' OR priority <> 0 ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let notes: Vec<Note> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, item_id, body, created_at, updated_at FROM notes ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(Note {
+                    id: r.get(0)?,
+                    item_id: r.get(1)?,
+                    body: r.get(2)?,
+                    created_at: r.get(3)?,
+                    updated_at: r.get(4)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut emitted = 0usize;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for id in &favorites {
+            let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+            let op = serde_json::json!({"op": "set", "favorite": true});
+            tx.execute(
+                "UPDATE items SET favorite_hlc = ?2 WHERE id = ?1",
+                params![id, hlc],
+            )?;
+            tx.execute(
+                "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+                 VALUES (?1,?2,'item_favorites',?3,?4,?5)",
+                params![hlc, self.node_id, id, op.to_string(), ms],
+            )?;
+            emitted += 1;
+        }
+        for (id, status, priority) in &reading {
+            let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+            let op = serde_json::json!({"op": "set", "status": status, "priority": priority});
+            tx.execute(
+                "UPDATE items SET reading_hlc = ?2 WHERE id = ?1",
+                params![id, hlc],
+            )?;
+            tx.execute(
+                "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+                 VALUES (?1,?2,'item_reading',?3,?4,?5)",
+                params![hlc, self.node_id, id, op.to_string(), ms],
+            )?;
+            emitted += 1;
+        }
+        for note in &notes {
+            let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+            tx.execute(
+                "UPDATE notes SET hlc = ?2 WHERE id = ?1",
+                params![note.id, hlc],
+            )?;
+            tx.execute(
+                "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+                 VALUES (?1,?2,'notes',?3,?4,?5)",
+                params![hlc, self.node_id, note.id, serde_json::to_string(note)?, ms],
+            )?;
+            emitted += 1;
+        }
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('sync_state_backfill_v1', '1')",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(emitted)
     }
 
     /// Open read-only for zero-lock reads. Only `scholara-ui` uses this.
@@ -2608,6 +2732,209 @@ impl LibraryDb {
                 self.observe_hlc(&entry.hlc);
                 Ok(true)
             }
+            // Favourites / reading state / notes (issue #33). Each is
+            // its own entity with its own last-writer HLC column, so
+            // these ops LWW against each other only — a star toggle
+            // never blocks a concurrent metadata edit, and an item
+            // snapshot never clobbers them (snapshots do not carry
+            // them). Older peers do not know these entities and skip
+            // them via the `_` arm below, exactly as this build skips
+            // entities from the future.
+            "item_favorites" => {
+                let Some(favorite) = entry
+                    .op
+                    .get("favorite")
+                    .and_then(serde_json::Value::as_bool)
+                    .filter(|_| {
+                        entry.op.get("op").and_then(serde_json::Value::as_str) == Some("set")
+                    })
+                else {
+                    return Ok(false);
+                };
+                let cur: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT favorite_hlc FROM items WHERE id = ?1",
+                        params![entry.entity_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if cur.as_deref().is_some_and(|h| entry.hlc.as_str() <= h) {
+                    return Ok(false);
+                }
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                // A trashed item still takes the star (restore revives
+                // it as it was). A missing item (purged, or its upsert
+                // has not arrived) records the op so it keeps
+                // propagating, but applies nothing and reports skipped;
+                // re-pushing it after the item lands applies it.
+                let changed = tx.execute(
+                    "UPDATE items SET is_favorite = ?2, favorite_hlc = ?3 WHERE id = ?1",
+                    params![entry.entity_id, i64::from(favorite), entry.hlc],
+                )?;
+                tx.execute(
+                    "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+                     VALUES (?1,?2,'item_favorites',?3,?4,?5) ON CONFLICT(hlc) DO NOTHING",
+                    params![
+                        entry.hlc,
+                        entry.node_id,
+                        entry.entity_id,
+                        serde_json::to_string(&entry.op)?,
+                        entry.ts
+                    ],
+                )?;
+                tx.commit()?;
+                self.observe_hlc(&entry.hlc);
+                Ok(changed > 0)
+            }
+            "item_reading" => {
+                // The op carries the FULL status+priority pair, so a
+                // partial local edit still converges as one LWW unit.
+                // `last_read_page` is deliberately not in the op: it
+                // is device-local (see `set_last_read_page`).
+                let (Some(status), Some(priority)) = (
+                    entry.op.get("status").and_then(serde_json::Value::as_str),
+                    entry.op.get("priority").and_then(serde_json::Value::as_i64),
+                ) else {
+                    return Ok(false);
+                };
+                if entry.op.get("op").and_then(serde_json::Value::as_str) != Some("set")
+                    || !matches!(status, "unread" | "reading" | "read")
+                {
+                    return Ok(false);
+                }
+                let cur: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT reading_hlc FROM items WHERE id = ?1",
+                        params![entry.entity_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if cur.as_deref().is_some_and(|h| entry.hlc.as_str() <= h) {
+                    return Ok(false);
+                }
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let changed = tx.execute(
+                    "UPDATE items SET reading_status = ?2, priority = ?3, reading_hlc = ?4
+                     WHERE id = ?1",
+                    params![entry.entity_id, status, priority.clamp(0, 3), entry.hlc],
+                )?;
+                tx.execute(
+                    "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+                     VALUES (?1,?2,'item_reading',?3,?4,?5) ON CONFLICT(hlc) DO NOTHING",
+                    params![
+                        entry.hlc,
+                        entry.node_id,
+                        entry.entity_id,
+                        serde_json::to_string(&entry.op)?,
+                        entry.ts
+                    ],
+                )?;
+                tx.commit()?;
+                self.observe_hlc(&entry.hlc);
+                Ok(changed > 0)
+            }
+            "notes" => {
+                // Delete ops carry {"op": "delete", ...}; anything
+                // else is a full note snapshot. Concurrent edits (and
+                // edit-vs-delete) resolve whole-note LWW by HLC: the
+                // newer op wins entire, there is no text merge.
+                let is_delete =
+                    entry.op.get("op").and_then(serde_json::Value::as_str) == Some("delete");
+                let cur: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT hlc FROM notes WHERE id = ?1",
+                        params![entry.entity_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if cur.as_deref().is_some_and(|h| entry.hlc.as_str() <= h) {
+                    return Ok(false);
+                }
+                if !is_delete {
+                    // The delete op is the tombstone: an older upsert
+                    // replayed after it must not resurrect the note.
+                    // A NEWER upsert (a deliberate re-create/edit that
+                    // post-dates the delete) still applies.
+                    let deleted_after: bool = self.conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM op_log
+                         WHERE entity = 'notes' AND entity_id = ?1 AND hlc > ?2
+                           AND json_extract(op, '$.op') = 'delete')",
+                        params![entry.entity_id, entry.hlc],
+                        |r| r.get(0),
+                    )?;
+                    if deleted_after {
+                        return Ok(false);
+                    }
+                }
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mut applied = true;
+                if is_delete {
+                    tx.execute("DELETE FROM notes WHERE id = ?1", params![entry.entity_id])?;
+                } else {
+                    let note: Note =
+                        serde_json::from_value(entry.op.clone()).map_err(DbError::OpEncode)?;
+                    if note.id != entry.entity_id {
+                        return Ok(false);
+                    }
+                    // The note's item may be trashed (fine: the row
+                    // exists and restore revives both) or missing
+                    // entirely (purged, or its upsert has not
+                    // arrived). Missing must not fail the batch on
+                    // the foreign key: record the op so it keeps
+                    // propagating, apply nothing, report skipped.
+                    // Re-pushing after the item lands applies it.
+                    let item_exists: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1)",
+                        params![note.item_id],
+                        |r| r.get(0),
+                    )?;
+                    if item_exists {
+                        tx.execute(
+                            "INSERT INTO notes (id, item_id, body, created_at, updated_at, hlc)
+                             VALUES (?1,?2,?3,?4,?5,?6)
+                             ON CONFLICT(id) DO UPDATE SET
+                               item_id = excluded.item_id,
+                               body = excluded.body,
+                               created_at = excluded.created_at,
+                               updated_at = excluded.updated_at,
+                               hlc = excluded.hlc",
+                            params![
+                                note.id,
+                                note.item_id,
+                                note.body,
+                                note.created_at,
+                                note.updated_at,
+                                entry.hlc
+                            ],
+                        )?;
+                    } else {
+                        applied = false;
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+                     VALUES (?1,?2,'notes',?3,?4,?5) ON CONFLICT(hlc) DO NOTHING",
+                    params![
+                        entry.hlc,
+                        entry.node_id,
+                        entry.entity_id,
+                        serde_json::to_string(&entry.op)?,
+                        entry.ts
+                    ],
+                )?;
+                tx.commit()?;
+                self.observe_hlc(&entry.hlc);
+                Ok(applied)
+            }
             _ => Ok(false),
         }
     }
@@ -2989,17 +3316,42 @@ impl LibraryDb {
         }
     }
 
-    /// Star or unstar an item.
-    ///
-    /// This is a local UI preference, not a synced document field, so it
-    /// deliberately does NOT append an `op_log` row — otherwise every click
-    /// of the star would sync to other devices and grow the op log.
-    pub fn set_favorite(&mut self, id: &str, favorite: bool) -> Result<(), DbError> {
-        self.conn.execute(
-            "UPDATE items SET is_favorite = ?2 WHERE id = ?1",
-            params![id, i64::from(favorite)],
+    /// Star or unstar an item, appending an `item_favorites` op in
+    /// the same transaction so the star syncs (issue #33). Conflict
+    /// rule: last writer wins by HLC against `favorite_hlc` only.
+    /// A missing id is a silent no-op (`None`, no op) — the historical
+    /// behaviour for a stale UI row; a trashed item still takes it.
+    pub fn set_favorite(
+        &mut self,
+        id: &str,
+        favorite: bool,
+    ) -> Result<Option<OpLogEntry>, DbError> {
+        let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+        let op = serde_json::json!({"op": "set", "favorite": favorite});
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE items SET is_favorite = ?2, favorite_hlc = ?3 WHERE id = ?1",
+            params![id, i64::from(favorite), hlc],
         )?;
-        Ok(())
+        if changed == 0 {
+            return Ok(None);
+        }
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+             VALUES (?1,?2,'item_favorites',?3,?4,?5)",
+            params![hlc, self.node_id, id, op.to_string(), ms],
+        )?;
+        tx.commit()?;
+        Ok(Some(OpLogEntry {
+            hlc,
+            node_id: self.node_id.clone(),
+            entity: "item_favorites".to_owned(),
+            entity_id: id.to_owned(),
+            op,
+            ts: ms,
+        }))
     }
 
     /// True when the item is starred.
@@ -3041,8 +3393,11 @@ impl LibraryDb {
     /// is then trashed (restorable, so a mistaken merge is undoable).
     ///
     /// The merged item and the trash both enter the op log, so group
-    /// sync sees the merge. Notes/annotations/attachments do not sync
-    /// yet, so their move is local-only, like their storage.
+    /// sync sees the merge. Moved notes and a gained favourite emit
+    /// their own ops too (issue #33); annotations/attachments do not
+    /// sync yet, so their move is still local-only. The kept
+    /// record's reading state wins; the dropped record's is lost
+    /// with its trash op.
     pub fn merge_items(
         &mut self,
         keep_id: &str,
@@ -3098,15 +3453,16 @@ impl LibraryDb {
                 merged.collections.push(col.clone());
             }
         }
+        // State that must move with its own sync op: the dropped
+        // record's notes, and whether the merge stars the kept one.
+        let moved_notes = self.list_notes(drop_id)?;
+        let keep_was_favorite = self.is_favorite(keep_id)?;
+        let merged_favorite = keep_was_favorite || self.is_favorite(drop_id)?;
         merged.updated_at = now_millis;
         self.insert_item(&merged)?;
-        // Favourite is row state, not part of the item snapshot.
-        self.conn.execute(
-            "UPDATE items SET is_favorite = MAX(is_favorite,
-                COALESCE((SELECT is_favorite FROM items WHERE id = ?2), 0))
-             WHERE id = ?1",
-            params![keep_id, drop_id],
-        )?;
+        if merged_favorite && !keep_was_favorite {
+            self.set_favorite(keep_id, true)?;
+        }
         // Move the dropped record's children across. Attachments whose
         // blob the kept record already has are dropped, not duplicated.
         self.conn.execute(
@@ -3148,6 +3504,14 @@ impl LibraryDb {
             "UPDATE item_relations SET deleted = 1 WHERE item_a = ?1 OR item_b = ?1",
             params![drop_id],
         )?;
+        // Re-emit each moved note under the kept record so peers
+        // converge on the move (the SQL above already moved them
+        // locally; the upsert stamps a fresh HLC and op).
+        for note in &moved_notes {
+            let mut moved = note.clone();
+            moved.item_id = keep_id.to_owned();
+            self.upsert_note(&moved)?;
+        }
         self.delete_item(drop_id, now_millis)?;
         Ok(merged)
     }
@@ -3840,14 +4204,19 @@ impl LibraryDb {
         Ok(Page { items, next_cursor })
     }
 
-    /// Set local reading state (status and/or priority). Local-only,
-    /// like favourites: not in the op log, not clobbered by snapshots.
+    /// Set reading state (status and/or priority), appending an
+    /// `item_reading` op carrying the FULL resulting pair in the same
+    /// transaction, so it syncs as one LWW unit against
+    /// `reading_hlc` (issue #33): concurrent edits to status on one
+    /// device and priority on another resolve to the newer pair
+    /// entire, not a field-wise merge. Item snapshots never clobber
+    /// it. A trashed or missing item errors, as before.
     pub fn set_reading_state(
         &mut self,
         id: &str,
         status: Option<&str>,
         priority: Option<i64>,
-    ) -> Result<(), DbError> {
+    ) -> Result<OpLogEntry, DbError> {
         if let Some(status) = status
             && !matches!(status, "unread" | "reading" | "read")
         {
@@ -3856,20 +4225,49 @@ impl LibraryDb {
             )));
         }
         let priority = priority.map(|p| p.clamp(0, 3));
-        let changed = self.conn.execute(
-            "UPDATE items SET
-               reading_status = COALESCE(?2, reading_status),
-               priority = COALESCE(?3, priority)
-             WHERE id = ?1 AND deleted = 0",
-            params![id, status, priority],
-        )?;
-        if changed == 0 {
+        let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT reading_status, priority FROM items WHERE id = ?1 AND deleted = 0",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((cur_status, cur_priority)) = current else {
             return Err(DbError::ItemNotFound(id.to_owned()));
-        }
-        Ok(())
+        };
+        let status = status.unwrap_or(&cur_status).to_owned();
+        let priority = priority.unwrap_or(cur_priority);
+        tx.execute(
+            "UPDATE items SET reading_status = ?2, priority = ?3, reading_hlc = ?4
+             WHERE id = ?1",
+            params![id, status, priority, hlc],
+        )?;
+        let op = serde_json::json!({"op": "set", "status": status, "priority": priority});
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+             VALUES (?1,?2,'item_reading',?3,?4,?5)",
+            params![hlc, self.node_id, id, op.to_string(), ms],
+        )?;
+        tx.commit()?;
+        Ok(OpLogEntry {
+            hlc,
+            node_id: self.node_id.clone(),
+            entity: "item_reading".to_owned(),
+            entity_id: id.to_owned(),
+            op,
+            ts: ms,
+        })
     }
 
-    /// Remember the last-read PDF page for a paper.
+    /// Remember the last-read PDF page for a paper. Deliberately
+    /// DEVICE-LOCAL, unlike status/priority: page turns are
+    /// high-frequency (an op per page would flood the log) and the
+    /// position is per-device/per-file, so it never enters the op
+    /// log and reading-state replay never touches it.
     pub fn set_last_read_page(&mut self, id: &str, page: i32) -> Result<(), DbError> {
         self.conn.execute(
             "UPDATE items SET last_read_page = ?2 WHERE id = ?1",
@@ -4209,23 +4607,64 @@ impl LibraryDb {
         })
     }
 
-    /// Insert or replace a note (Markdown body) for an item.
-    pub fn upsert_note(&mut self, note: &Note) -> Result<(), DbError> {
-        self.conn.execute(
-            "INSERT INTO notes (id, item_id, body, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5)
+    /// Insert or replace a note (Markdown body) for an item,
+    /// appending a `notes` op carrying the full snapshot in the same
+    /// transaction so notes sync (issue #33). Concurrent edits
+    /// resolve whole-note LWW by HLC on replay. An existing note
+    /// keeps its original `created_at` (callers pass "now" on every
+    /// save) and the emitted snapshot carries that original stamp,
+    /// so peers converge on it; `item_id` may move (duplicate
+    /// merge). The item must exist (foreign key); a trashed item is
+    /// fine, restore revives the note with it.
+    pub fn upsert_note(&mut self, note: &Note) -> Result<OpLogEntry, DbError> {
+        let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let created_at: i64 = tx
+            .query_row(
+                "SELECT created_at FROM notes WHERE id = ?1",
+                params![note.id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(note.created_at);
+        let effective = Note {
+            created_at,
+            ..note.clone()
+        };
+        tx.execute(
+            "INSERT INTO notes (id, item_id, body, created_at, updated_at, hlc)
+             VALUES (?1,?2,?3,?4,?5,?6)
              ON CONFLICT(id) DO UPDATE SET
+               item_id = excluded.item_id,
                body = excluded.body,
-               updated_at = excluded.updated_at",
+               updated_at = excluded.updated_at,
+               hlc = excluded.hlc",
             params![
-                note.id,
-                note.item_id,
-                note.body,
-                note.created_at,
-                note.updated_at
+                effective.id,
+                effective.item_id,
+                effective.body,
+                effective.created_at,
+                effective.updated_at,
+                hlc
             ],
         )?;
-        Ok(())
+        let op_json = serde_json::to_string(&effective)?;
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+             VALUES (?1,?2,'notes',?3,?4,?5)",
+            params![hlc, self.node_id, effective.id, op_json, ms],
+        )?;
+        tx.commit()?;
+        Ok(OpLogEntry {
+            hlc,
+            node_id: self.node_id.clone(),
+            entity: "notes".to_owned(),
+            entity_id: effective.id.clone(),
+            op: serde_json::to_value(&effective)?,
+            ts: ms,
+        })
     }
 
     /// All notes for an item, newest first.
@@ -4248,12 +4687,35 @@ impl LibraryDb {
         Ok(rows)
     }
 
-    /// Delete one note. Returns true when a row was removed.
+    /// Delete one note, appending a `notes` tombstone op in the
+    /// same transaction so the delete syncs and beats older upserts
+    /// on replay (issue #33). Returns true when a row was removed;
+    /// deleting an unknown id is a no-op with no op (a note this
+    /// library has never seen cannot be deleted from here).
     pub fn delete_note(&mut self, id: &str) -> Result<bool, DbError> {
-        let n = self
+        let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+        let tx = self
             .conn
-            .execute("DELETE FROM notes WHERE id = ?1", params![id])?;
-        Ok(n > 0)
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let item_id: Option<String> = tx
+            .query_row(
+                "SELECT item_id FROM notes WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(item_id) = item_id else {
+            return Ok(false);
+        };
+        tx.execute("DELETE FROM notes WHERE id = ?1", params![id])?;
+        let op = serde_json::json!({"op": "delete", "id": id, "item_id": item_id});
+        tx.execute(
+            "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+             VALUES (?1,?2,'notes',?3,?4,?5)",
+            params![hlc, self.node_id, id, op.to_string(), ms],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Insert or replace a PDF highlight / annotation.
@@ -5684,6 +6146,7 @@ mod tests {
             updated_at: 1,
         })
         .unwrap();
+        db.set_favorite(&drop.id, true).unwrap();
 
         let merged = db.merge_items(&keep.id, &drop.id, 2_000).unwrap();
         assert_eq!(
@@ -5695,6 +6158,17 @@ mod tests {
         assert!(merged.tags.contains(&"drop-tag".to_owned()));
         // The note moved, the duplicate is trashed, one live copy remains.
         assert_eq!(db.list_notes(&keep.id).unwrap().len(), 1);
+        // The gained star and the moved note emit sync ops (issue
+        // #33), so a peer converges on the merge, not just the trash.
+        assert!(db.is_favorite(&keep.id).unwrap());
+        let ops = db.read_ops(None, 5000).unwrap();
+        assert!(ops.iter().any(|op| op.entity == "item_favorites"
+            && op.entity_id == keep.id
+            && op.op["favorite"] == true));
+        assert!(
+            ops.iter()
+                .any(|op| op.entity == "notes" && op.op["item_id"] == keep.id.as_str())
+        );
         assert!(db.get_item(&drop.id).unwrap().unwrap().deleted);
         assert!(db.find_duplicates().unwrap().is_empty());
         assert!(db.merge_items(&keep.id, &keep.id, 3_000).is_err());

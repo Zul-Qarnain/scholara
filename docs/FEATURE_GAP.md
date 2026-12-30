@@ -134,10 +134,10 @@ the [changelog](../CHANGELOG.md).
    translators beyond citation meta tags, no PDF identification from a
    dropped file, and only basic PDF annotation tools.
 3. **Sync is broader than before but still incomplete.** Items,
-   collections, saved searches, tag changes and related-item links
-   travel through the op log. Notes, annotations, favorites, reading
-   state, retraction cache, feed settings and attachment files are
-   local-only.
+   collections, saved searches, tag changes, related-item links,
+   favorites, reading status/priority and notes travel through the
+   op log. Annotations, attachment files, retraction cache, feed
+   settings and the last-read PDF page are local-only.
 4. **Metadata is now editable** in the inspector and CLI, tags can be
    added/removed/renamed/merged/coloured, and related papers can be
    linked. Collections render as a subcollection tree with rollup
@@ -179,9 +179,9 @@ next-step guidance; the contributor list below orders the work.
 | Advanced search (field conditions, any/all, date ranges) | partial | Saved-search conditions cover title/creator/tag/collection/type/year/DOI/container/publisher/abstract/favorite/unfiled/has-PDF/reading-status/priority/retracted with contains/is/is-not/starts-with/greater/less/empty operators and match-all/any; no date-added ranges or nested groups, and the global search box is still substring + sidebar filters | M | M |
 | Related items (manual bidirectional links) | done | Synced `item_relations` with tombstones, inspector link/click/unlink, CLI; trash hides, merge rewires | — | — |
 | Duplicate detection | done (basic) | Grouping by DOI, then ISBN, then normalised title; Duplicates dialog in the UI; identifier add also checks arXiv/PMID before inserting. No author/year comparison | — | — |
-| Duplicate merge (keep fields/tags/collections/notes/attachments) | done | Duplicates dialog "Merge all into the first record" + `scholara merge <keep> <drop>` + `library.duplicates.merge` IPC: missing fields filled, tags/collections unioned, notes/annotations/attachments moved, duplicate trashed (restorable). Child moves are local-only until notes/attachments sync | — | — |
+| Duplicate merge (keep fields/tags/collections/notes/attachments) | done | Duplicates dialog "Merge all into the first record" + `scholara merge <keep> <drop>` + `library.duplicates.merge` IPC: missing fields filled, tags/collections unioned, notes/annotations/attachments moved, duplicate trashed (restorable). Moved notes and a gained favourite re-emit sync ops; annotation/attachment moves are local-only until those sync | — | — |
 | Trash (view, restore, empty, auto-purge) | done (no auto-purge) | Delete tombstones the item and keeps its tags/creators/collections; restore, single permanent delete, bulk empty-trash with confirmation + exact count, synced delete/restore/purge ops | L | S |
-| Child notes (rich text, multiple per item, searchable) | partial | `notes` table and an inspector editor, but the UI edits only the first note; plain text/Markdown body, no rich text; notes are not covered by search and do not sync | M | M |
+| Child notes (rich text, multiple per item, searchable) | partial | `notes` table and an inspector editor, but the UI edits only the first note; plain text/Markdown body, no rich text; notes are not covered by search; they sync through the op log | M | M |
 | Standalone notes | missing | `notes.item_id` is `NOT NULL`; a note item type exists but there is no standalone-note workflow | L | S–M |
 | Notes from annotations (extract highlights with citations) | missing | Annotations are listed in the PDF pane; there is no extract-to-note action | M | S–M |
 | PDF reader (tabs, zoom, page jump, outline, find-in-PDF, reading position) | partial | PDFium reader in the centre pane with zoom steps, page navigation/jump, tile cache, and remembered last-read page; no tabs, outline/TOC, or in-PDF find UI | H | M |
@@ -203,15 +203,15 @@ next-step guidance; the contributor list below orders the work.
 | Cite-while-you-write (Word/LibreOffice/Google Docs plugins, live citations) | missing | No word-processor add-in and no live/refreshable citations. Substitutes: inspector Copy citation / Copy bibliography (five styles), `scholara cite` / `scholara bibliography`, MCP `format_citation`, Copy BibLaTeX and the export formats | H | L |
 | Quick Copy / drag citations, formatted bibliography copy | partial | Inspector style picker (APA/MLA/Chicago/IEEE/Vancouver) with Copy citation and Copy bibliography buttons, plus Copy BibLaTeX; no drag-out citations or multi-select quick copy yet | M | M |
 | Sync: own account/cloud | missing (by design) | Local-first; there is no hosted service or account | M | L |
-| Sync: WebDAV | done (op-log) | WebDAV transport with https-only remotes and environment-variable credentials (`scholara-sync`) — carries the op log (items/collections/saved searches/tags/relations), no attachment bytes | — | — |
+| Sync: WebDAV | done (op-log) | WebDAV transport with https-only remotes and environment-variable credentials (`scholara-sync`) — carries the op log (items/collections/saved searches/tags/relations/favorites/reading/notes), no attachment bytes | — | — |
 | Sync: S3/R2 object storage | missing | The transport trait is ready for it; no implementation yet | M | M |
 | Sync: file/folder/Git group transports | done (beyond Zotero) | Folder and Git transports with `ops/` batches, `group init`/`group status` CLI, sync dialog in the UI | — | — |
 | Attachment file sync | missing | Attachment blobs never enter the op-log or any transport | H | M–L |
-| Notes/annotations/favorites sync | missing | No op-log entities for notes/annotations/favorites/reading state/feed settings; saved searches, tags and relations do sync | H | M |
+| Notes/annotations/favorites sync | partial | Favorites, reading status/priority and notes (create/edit/delete with tombstones, whole-note HLC last-writer-wins, one-time backfill of pre-sync libraries) sync through the op log (issue #33); annotations, attachment files and feed settings still have no op-log entities | H | M |
 | Groups/sharing (roles, permissions, public/private, member management) | partial | A "group" is a shared op-log location; there is no identity, roles, permissions, or revocation — anyone with access to the repo or folder can write | M | L |
 | RSS feeds (subscribe, read/unread, save to library) | done (manual refresh) | RSS 2.0/Atom parser, sidebar + CLI subscriptions, entries saved unread into a feed collection with entry/duplicate dedupe; no background polling or separate feed inbox | — | — |
 | Retraction alerts | done (manual check) | CrossRef `updated-by` check per paper or DOI sweep, retracted flag/note/checked-at cached locally, Retracted sidebar, card + inspector warnings, CLI; no background scheduler | — | — |
-| Reading status (to-read/read, read position) | done (local-only) | Unread/reading/read + priority 0-3, priority-ordered Reading Queue sidebar/CLI, card badges, inspector controls, remembered PDF page; not synced | — | — |
+| Reading status (to-read/read, read position) | done | Unread/reading/read + priority 0-3, priority-ordered Reading Queue sidebar/CLI, card badges, inspector controls, remembered PDF page; status+priority sync as one LWW pair, last-read page stays device-local by design | — | — |
 | Attachments: stored files | done | BLAKE3 content-addressed blob store with deduplication, attach via UI/IPC, open in the reader | — | — |
 | Attachments: linked files / linked URLs, rename-from-metadata, show in folder | missing | Attachments hold only a blob hash and filename; no path or link column | M | S–M |
 | Import from Zotero | partial | Items, creators, tags, collections (flattened), PDF blobs, and rich fields (journal, volume, pages, publisher, ISBN/ISSN, edition) come across; notes and annotations are skipped | H | M |
@@ -271,9 +271,11 @@ including the star requirement for merging.
 
 ### Bigger, high-impact work
 
-- **Notes/annotations/favorites/attachment sync** (H, M–L): new op-log
-  entities and, for attachments, blob transport. Needs a design
-  discussion first, especially around privacy of annotations in groups.
+- **Annotations/attachment sync** (H, M–L): the remainder of issue
+  #33 — new op-log entities for annotations and, for attachments,
+  blob transport (favorites, reading state and notes already sync).
+  Needs a design discussion first, especially around privacy of
+  annotations in groups.
 - **General CSL rendering and cite-while-you-write** (H, L): the
   five common styles are hand-written in `scholara-bib`; the
   remaining piece is a general CSL engine for the thousands of other
@@ -292,7 +294,7 @@ places to differentiate rather than imitate:
 
 - **Git-backed group libraries** — the op-log lives in a repository as
   ordinary files, so groups get history, blame, and pull-request review.
-  Attachment and notes sync would complete it.
+  Attachment and annotation sync would complete it.
 - **An MCP-native library** — agents can search, retrieve grounded
   PDF passages and cite your library today; annotation export and a
   real citation graph would make it considerably more powerful.

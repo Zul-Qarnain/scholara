@@ -2,6 +2,14 @@
 //!
 //! Transport-agnostic v0: [`pull_ops`] reads an ordered batch from a local
 //! db, [`push_ops`] replays a remote batch through [`LibraryDb::replay_op`].
+//! Entities that sync: items (incl. trash/restore/purge), collections,
+//! saved searches, tags, related-item links, favourites
+//! (`item_favorites`), reading status/priority (`item_reading`) and
+//! notes (`notes`, tombstoned deletes) — each last-writer-wins by HLC
+//! against its own row HLC. Annotations, attachment files, feed
+//! settings, the retraction cache and the last-read PDF page stay
+//! local (issue #33 remainder). Unknown entities are skipped on
+//! replay, so older and newer peers can share a group.
 //! The [`transport`] module moves these batches to the group and back: a
 //! shared folder, a Git repository, or a file handed over by hand.
 
@@ -266,6 +274,283 @@ mod tests {
                 .unwrap()
                 .items
                 .is_empty()
+        );
+    }
+
+    fn sync_both(a: &mut Node, b: &mut Node) {
+        let ops_a = all_ops(&a.db).unwrap();
+        push_ops(&mut b.db, &ops_a).unwrap();
+        let ops_b = all_ops(&b.db).unwrap();
+        push_ops(&mut a.db, &ops_b).unwrap();
+        // One more pass so ops recorded during the second push land too.
+        let ops_a = all_ops(&a.db).unwrap();
+        push_ops(&mut b.db, &ops_a).unwrap();
+    }
+
+    fn note(id: &str, item_id: &str, body: &str, at: i64) -> scholara_models::Note {
+        scholara_models::Note {
+            id: id.to_owned(),
+            item_id: item_id.to_owned(),
+            body: body.to_owned(),
+            created_at: at,
+            updated_at: at,
+        }
+    }
+
+    /// Issue #33: favourites + reading status/priority sync, conflict
+    /// is deterministic HLC last-writer-wins, a concurrent metadata
+    /// edit is not clobbered, and the last-read page stays local.
+    #[test]
+    fn favorites_and_reading_converge_with_lww_conflict() {
+        let id = "01ARZ3NDEKTSV4RRFFQ69G5FAA";
+        let mut a = Node::new("fra");
+        let mut b = Node::new("frb");
+        a.put(id, "Starred Paper");
+        sync_both(&mut a, &mut b);
+
+        // Concurrent, unsynced: A retitles, B stars. Both must survive
+        // (separate last-writer HLCs), in either sync direction.
+        a.put(id, "Retitled Paper");
+        b.db.set_favorite(id, true).unwrap();
+        sync_both(&mut a, &mut b);
+        for node in [&a, &b] {
+            assert_eq!(node.title_of(id).as_deref(), Some("Retitled Paper"));
+            assert!(node.db.is_favorite(id).unwrap());
+        }
+
+        // Concurrent conflict: A stars + reading/2, then B (later HLC,
+        // still unsynced) unstars + read/3. B is the last writer and
+        // wins entire on both libraries.
+        a.db.set_favorite(id, true).unwrap();
+        a.db.set_reading_state(id, Some("reading"), Some(2))
+            .unwrap();
+        // Separate the HLC milliseconds: within one millisecond the
+        // counter/node tie-break decides, which is deterministic but
+        // not wall-clock order.
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        b.db.set_favorite(id, false).unwrap();
+        b.db.set_reading_state(id, Some("read"), Some(3)).unwrap();
+        sync_both(&mut a, &mut b);
+        for node in [&a, &b] {
+            assert!(!node.db.is_favorite(id).unwrap());
+            assert_eq!(
+                node.db.reading_state(id).unwrap(),
+                Some(("read".into(), 3, None))
+            );
+        }
+
+        // Partial edit carries the full pair: priority-only on A
+        // keeps B's status.
+        a.db.set_reading_state(id, None, Some(1)).unwrap();
+        sync_both(&mut a, &mut b);
+        assert_eq!(
+            b.db.reading_state(id).unwrap(),
+            Some(("read".into(), 1, None))
+        );
+
+        // Last-read page is device-local: each side keeps its own
+        // through a sync, even while reading state moves.
+        a.db.set_last_read_page(id, 7).unwrap();
+        b.db.set_last_read_page(id, 3).unwrap();
+        a.db.set_reading_state(id, Some("reading"), None).unwrap();
+        sync_both(&mut a, &mut b);
+        assert_eq!(
+            a.db.reading_state(id).unwrap(),
+            Some(("reading".into(), 1, Some(7)))
+        );
+        assert_eq!(
+            b.db.reading_state(id).unwrap(),
+            Some(("reading".into(), 1, Some(3)))
+        );
+
+        // Replaying everything again is a pure no-op.
+        let ops = all_ops(&a.db).unwrap();
+        assert_eq!(push_ops(&mut b.db, &ops).unwrap().applied, 0);
+    }
+
+    /// Issue #33: notes create/edit/delete sync with tombstones,
+    /// concurrent edits resolve whole-note HLC LWW, a note on a
+    /// trashed item is preserved, and a note whose item is missing
+    /// is skipped safely until the item arrives.
+    #[test]
+    fn notes_converge_edit_delete_trash_and_missing_item() {
+        let id = "01ARZ3NDEKTSV4RRFFQ69G5FAB";
+        let n1 = "01ARZ3NDEKTSV4RRFFQ69G5FAC";
+        let n2 = "01ARZ3NDEKTSV4RRFFQ69G5FAD";
+        let mut a = Node::new("na");
+        let mut b = Node::new("nb");
+        a.put(id, "Noted Paper");
+        a.db.upsert_note(&note(n1, id, "first draft", 10)).unwrap();
+        sync_both(&mut a, &mut b);
+        assert_eq!(b.db.list_notes(id).unwrap()[0].body, "first draft");
+        assert_eq!(b.db.list_notes(id).unwrap()[0].created_at, 10);
+
+        // Concurrent edits: B edits, then A edits later (higher HLC)
+        // without seeing B's. A's whole note wins on both; the
+        // original created_at survives every save.
+        b.db.upsert_note(&note(n1, id, "B edit", 20)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        a.db.upsert_note(&note(n1, id, "A edit", 30)).unwrap();
+        sync_both(&mut a, &mut b);
+        for node in [&a, &b] {
+            let notes = node.db.list_notes(id).unwrap();
+            assert_eq!(notes.len(), 1);
+            assert_eq!(notes[0].body, "A edit");
+            assert_eq!(notes[0].created_at, 10);
+        }
+
+        // Delete syncs as a tombstone and beats replaying the older
+        // upserts; a later edit (higher HLC than the delete) is a
+        // deliberate resurrection and wins.
+        a.db.upsert_note(&note(n2, id, "to delete", 40)).unwrap();
+        sync_both(&mut a, &mut b);
+        let stale = all_ops(&a.db).unwrap();
+        assert!(b.db.delete_note(n2).unwrap());
+        sync_both(&mut a, &mut b);
+        assert_eq!(a.db.list_notes(id).unwrap().len(), 1);
+        assert_eq!(push_ops(&mut a.db, &stale).unwrap().applied, 0);
+        assert_eq!(a.db.list_notes(id).unwrap().len(), 1);
+        a.db.upsert_note(&note(n2, id, "resurrected", 50)).unwrap();
+        sync_both(&mut a, &mut b);
+        assert_eq!(b.db.list_notes(id).unwrap().len(), 2);
+
+        // Trash on A while B edits the note: the item converges to
+        // trashed, the note row is preserved on both, restore
+        // revives item + note together.
+        a.db.delete_item(id, 1_700_000_002_000).unwrap();
+        b.db.upsert_note(&note(n1, id, "edited while trashed", 60))
+            .unwrap();
+        sync_both(&mut a, &mut b);
+        for node in [&a, &b] {
+            assert!(node.db.get_item(id).unwrap().unwrap().deleted);
+            assert_eq!(node.db.list_notes(id).unwrap().len(), 2);
+        }
+        a.db.restore_item(id, 1_700_000_003_000).unwrap();
+        sync_both(&mut a, &mut b);
+        assert!(!b.db.get_item(id).unwrap().unwrap().deleted);
+        assert!(
+            b.db.list_notes(id)
+                .unwrap()
+                .iter()
+                .any(|n| n.body == "edited while trashed")
+        );
+
+        // A note op arriving before its item (partial batch) is
+        // skipped, not an error; once the item lands, re-pushing
+        // the same op applies it.
+        let mut c = Node::new("nc");
+        let note_ops: Vec<_> = all_ops(&a.db)
+            .unwrap()
+            .into_iter()
+            .filter(|op| op.entity == "notes" && op.entity_id == n1)
+            .collect();
+        let latest = note_ops.last().unwrap().clone();
+        let r = push_ops(&mut c.db, std::slice::from_ref(&latest)).unwrap();
+        assert_eq!(r.applied, 0);
+        assert!(c.db.list_notes(id).unwrap().is_empty());
+        sync_both(&mut a, &mut c);
+        assert_eq!(c.db.list_notes(id).unwrap().len(), 2);
+    }
+
+    /// Issue #33 backfill: a pre-change library (favourite/reading/
+    /// notes in rows only, no ops for them) propagates that state
+    /// after the first upgraded open, exactly once.
+    #[test]
+    fn pre_change_library_backfills_and_propagates() {
+        let id = "01ARZ3NDEKTSV4RRFFQ69G5FAE";
+        let mut a = Node::new("backa");
+        a.put(id, "Legacy Paper");
+        let path = a._path.clone();
+        drop(a);
+        // Rewrite the file the way the old build left it: state in
+        // rows, no favourite/reading/note ops, no backfill flag.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "UPDATE items SET is_favorite = 1, reading_status = 'reading',
+                   priority = 2, favorite_hlc = '', reading_hlc = ''
+                 WHERE id = '{id}';
+                 INSERT INTO notes (id, item_id, body, created_at, updated_at, hlc)
+                 VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAF', '{id}', 'legacy note', 5, 6, '');
+                 DELETE FROM meta WHERE key = 'sync_state_backfill_v1';"
+            ))
+            .unwrap();
+        }
+        // First upgraded open backfills one op per piece of state.
+        let a = Node {
+            db: LibraryDb::open_rw(&path).unwrap(),
+            _path: path.clone(),
+        };
+        let entities: Vec<String> = all_ops(&a.db)
+            .unwrap()
+            .into_iter()
+            .map(|op| op.entity)
+            .collect();
+        assert_eq!(
+            entities,
+            ["items", "item_favorites", "item_reading", "notes"]
+        );
+        // Reopening does not backfill again.
+        drop(a);
+        let mut a = Node {
+            db: LibraryDb::open_rw(&path).unwrap(),
+            _path: path,
+        };
+        assert_eq!(all_ops(&a.db).unwrap().len(), 4);
+
+        let mut b = Node::new("backb");
+        sync_both(&mut a, &mut b);
+        assert!(b.db.is_favorite(id).unwrap());
+        assert_eq!(
+            b.db.reading_state(id).unwrap(),
+            Some(("reading".into(), 2, None))
+        );
+        let notes = b.db.list_notes(id).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].body, "legacy note");
+    }
+
+    /// Backward/forward compatibility: an old peer's item snapshot
+    /// (no rich fields) still replays, and entities this build does
+    /// not know (e.g. a future annotations op) are skipped, never
+    /// an error that breaks the batch.
+    #[test]
+    fn old_snapshots_and_unknown_entities_replay_safely() {
+        let mut b = Node::new("compat");
+        let old_item = OpLogEntry {
+            hlc: "1700000000000-000000-oldnode".into(),
+            node_id: "oldnode".into(),
+            entity: "items".into(),
+            entity_id: "01ARZ3NDEKTSV4RRFFQ69G5FAG".into(),
+            op: serde_json::json!({
+                "id": "01ARZ3NDEKTSV4RRFFQ69G5FAG", "item_type": "book",
+                "title": "Old Book", "date": null, "year": 2001,
+                "doi": null, "url": null, "creators": [], "tags": [],
+                "collections": [], "created_at": 1, "updated_at": 1,
+                "deleted": false
+            }),
+            ts: 1_700_000_000_000,
+        };
+        let future = OpLogEntry {
+            hlc: "1700000000001-000000-futurenode".into(),
+            node_id: "futurenode".into(),
+            entity: "annotations".into(),
+            entity_id: "01ARZ3NDEKTSV4RRFFQ69G5FAH".into(),
+            op: serde_json::json!({"op": "upsert"}),
+            ts: 1_700_000_000_001,
+        };
+        let r = push_ops(&mut b.db, &[old_item, future]).unwrap();
+        assert_eq!(r.applied, 1);
+        assert_eq!(r.skipped, 1);
+        assert_eq!(
+            b.title_of("01ARZ3NDEKTSV4RRFFQ69G5FAG").as_deref(),
+            Some("Old Book")
+        );
+        // Defaults, not a crash, for the never-synced state.
+        assert!(!b.db.is_favorite("01ARZ3NDEKTSV4RRFFQ69G5FAG").unwrap());
+        assert_eq!(
+            b.db.reading_state("01ARZ3NDEKTSV4RRFFQ69G5FAG").unwrap(),
+            Some(("unread".into(), 0, None))
         );
     }
 }
