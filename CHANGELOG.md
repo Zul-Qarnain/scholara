@@ -24,6 +24,28 @@ All notable changes to Scholara are documented here, following
   sidebar and inspector cannot crush the centre pane.
 
 ### Added
+- **Headless GPUI window tests (#15) and a pure-Rust PDF text
+  fallback (#18).** The desktop crate gains `#[gpui::test]`
+  window-behaviour tests on gpui-pre 0.3.14's `test-support` harness
+  (dev-dependency only; the release binary is unchanged): the real
+  window opens on a seeded fake library and renders it, `ctrl-k`
+  opens the command palette through the key context, typing in the
+  palette searches the whole library, and the delete-confirmation
+  dialog opens over the workspace — no display server required, run
+  by the existing desktop CI test step. When the PDFium shared
+  library is missing, Scholara no longer loses PDFs entirely: a
+  pure-Rust fallback backend in `scholara-pdf` (only `flate2`,
+  already in the workspace tree — no new crate) extracts page count
+  and text (plain/`FlateDecode` content and object streams,
+  page-tree inheritance, WinAnsi and `ToUnicode` subset fonts), so
+  full-text indexing, dropped-PDF identification and the reader's
+  text view keep working; the reader says rendering needs PDFium
+  instead of refusing to open the file. The fallback cannot
+  rasterize and has no outline — a pure-Rust renderer remains
+  future work, scoped with the neural-embeddings, plugin, mobile,
+  i18n and cite-while-you-write plans in `docs/FEATURE_GAP.md`.
+  `SCHOLARA_PDF_BACKEND=pure|pdfium` forces one backend for support
+  and testing.
 - **MCP depth, S3/R2 sync transport, WebDAV in the desktop app, and a
   macOS Intel release asset.** MCP grows to 12 tools:
   `get_citation_graph` (plus a `citation_graph` alias) now returns real

@@ -70,6 +70,22 @@ the [changelog](../CHANGELOG.md).
 - **Reading queue** (unread/reading/read + priority, remembered PDF
   page), **CrossRef retraction checks**, **related items** (synced),
   and **RSS/Atom feeds** refreshed manually into a collection.
+- **Headless GPUI window tests (#15) and a pure-Rust PDF text
+  fallback (#18, first slice).** The desktop crate now has
+  `#[gpui::test]` window-behaviour tests (gpui-pre 0.3.14
+  `test-support`, dev-dependency only): the real root window opens on
+  a seeded fake library and renders it, `ctrl-k` opens the command
+  palette through the key context, typing in the palette searches the
+  whole library, and the delete-confirmation dialog opens over the
+  workspace — all with no display server, in the existing desktop CI
+  job. When the PDFium shared library is missing, a pure-Rust
+  fallback backend (only `flate2`, already in the tree) now provides
+  page count and text extraction — plain/`FlateDecode` content and
+  object streams, page-tree inheritance, WinAnsi and `ToUnicode`
+  subset fonts — so indexing, dropped-PDF identification and the
+  reader's text view keep working. It cannot rasterize, has no
+  outline, and says so; rendering without PDFium is still missing
+  (see the roadmap plan below).
 
 ### In 0.1.0-alpha.4
 
@@ -201,7 +217,7 @@ next-step guidance; the contributor list below orders the work.
 | Child notes (rich text, multiple per item, searchable) | partial | `notes` table and an inspector editor, but the UI edits only the first note; plain text/Markdown body, no rich text; notes are not covered by search; they sync through the op log | M | M |
 | Standalone notes | missing | `notes.item_id` is `NOT NULL`; a note item type exists but there is no standalone-note workflow | L | S–M |
 | Notes from annotations (extract highlights with citations) | missing | Annotations are listed in the PDF pane; there is no extract-to-note action | M | S–M |
-| PDF reader (tabs, zoom, page jump, outline, find-in-PDF, reading position) | partial | PDFium reader in the centre pane with zoom steps, page-jump input, find-in-PDF (count, stepping, overlays), outline/bookmarks panel, selectable/copyable page text, tile cache, remembered last-read page, and passage clicks opening at the matched page; no reader tabs or per-glyph raster selection | H | M |
+| PDF reader (tabs, zoom, page jump, outline, find-in-PDF, reading position) | partial | PDFium reader in the centre pane with zoom steps, page-jump input, find-in-PDF (count, stepping, overlays), outline/bookmarks panel, selectable/copyable page text, tile cache, remembered last-read page, and passage clicks opening at the matched page; without PDFium a pure-Rust text-only fallback opens the document (page count, text, find) and says rendering needs PDFium (#18 first slice); no reader tabs or per-glyph raster selection | H | M |
 | EPUB / web-snapshot reader | missing | PDF only; attachments are assumed to be PDFs | L | L |
 | Annotations/highlights (colours, comments, underline/note/area/ink, tags, sidebar) | partial | Click/drag line-range highlights in five colours, drawn on the page and listed in the PDF pane with comment edit, recolour and delete, synced through the op log; no underline/area/ink tools, annotation tags, or separate sidebar | H | M |
 | Full-text search inside PDFs | done | Attach/download/import indexes per-page chunks with bounding boxes in the background; `scholara index` backfills; desktop IN PDFs passage section, `search --full-text`, MCP `search_full_text` + real `get_paper_chunks`; hybrid BM25 + feature-hashed embeddings (not neural) | — | — |
@@ -217,7 +233,7 @@ next-step guidance; the contributor list below orders the work.
 | Export CSL-JSON | done | `export_csl_json` in `scholara-bib`, CLI `scholara export --format csl-json`; carries the rich fields. This is data export, not citation-style rendering | — | — |
 | Export CSV | done | `export_csv` in `scholara-bib`, CLI `scholara export --format csv`; carries the rich fields | — | — |
 | Citation styles / CSL rendering (thousands of styles, bibliography generation) | partial (common styles done) | Hand-written APA 7, MLA 9, Chicago author-date, IEEE and Vancouver formatters in `scholara-bib` (`cite.rs`, no vendored CSL corpus): in-text + bibliography, plain text and HTML, alphabetical vs numbered ordering. No general CSL engine, so the thousands of other styles (and journal-specific variants) are still missing | M | L |
-| Cite-while-you-write (Word/LibreOffice/Google Docs plugins, live citations) | missing | No word-processor add-in and no live/refreshable citations. Substitutes: inspector Copy citation / Copy bibliography (five styles), `scholara cite` / `scholara bibliography`, MCP `format_citation`, Copy BibLaTeX and the export formats | H | L |
+| Cite-while-you-write (Word/LibreOffice/Google Docs plugins, live citations) | missing | No word-processor add-in and no live/refreshable citations. Substitutes: inspector Copy citation / Copy bibliography (five styles), `scholara cite` / `scholara bibliography`, MCP `format_citation`, Copy BibLaTeX and the export formats. Plan: [Roadmap](#cite-while-you-write-word--libreoffice--google-docs-36) | H | L |
 | Quick Copy / drag citations, formatted bibliography copy | partial | Inspector style picker (APA/MLA/Chicago/IEEE/Vancouver) with Copy citation and Copy bibliography buttons, plus Copy BibLaTeX; no drag-out citations or multi-select quick copy yet | M | M |
 | Sync: own account/cloud | missing (by design) | Local-first; there is no hosted service or account | M | L |
 | Sync: WebDAV | done | WebDAV transport with https-only remotes (`scholara-sync`) — carries the op log plus attachment blobs in a `blobs/` collection (hash-verified, 100 MiB cap); desktop Sync dialog picker with URL/username, session-only password (never in plain settings; no OS keyring yet) and Test connection | — | — |
@@ -238,14 +254,14 @@ next-step guidance; the contributor list below orders the work.
 | Rich item fields (journal, volume, pages, publisher, ISBN, ISSN, edition…) | done | Model + migrated schema + inspector DETAILS + Edit form/`scholara edit` with validation + all importers/exporters + Zotero import | — | — |
 | API (web API / local HTTP API) | partial | Local connector HTTP API (save with embedded-metadata capture + PDF attach, collections/tags picker reads, search/get/delete/export/events) with bearer auth; no notes endpoints and no hosted API | M | M |
 | MCP server | done (beyond Zotero) | 12 tools over stdio on `rmcp` 2.1 (MCP `2025-11-25`), including real chunks + `search_full_text`, rich-metadata `add_paper`, `get_item`/`get_paper` with related/attachments/annotations summary, and `get_citation_graph`/`citation_graph` over related-item + duplicate-group edges (no extracted reference lists are stored, so no bibliographic citation edges); caveat: no Streamable HTTP transport | — | — |
-| Plugins/extensions | missing | No plugin API or loader | M | L |
-| Mobile apps (iOS/Android) | missing | Desktop Linux AppImage; CLI/daemon/MCP on Windows/macOS; no mobile | H | L |
+| Plugins/extensions | missing | No plugin API or loader (the QuickJS translator shell is internal, not a plugin system). Plan: [Roadmap](#plugins--extensions) | M | L |
+| Mobile apps (iOS/Android) | missing | Desktop Linux AppImage; CLI/daemon/MCP on Windows/macOS; no mobile. Plan: [Roadmap](#mobile-apps-iosandroid) | H | L |
 | Web library | partial | The connector serves a small local web shell (list/search/tags/add); it is not a hosted library and has no PDF, notes, or collections UI | M | M |
 | Accessibility (screen reader, keyboard) | partial | Command palette and keyboard zoom; no screen-reader wiring verified in the UI code and no documented keyboard map beyond palette/zoom | M | M |
-| Localisation (UI languages, citation locales) | missing | All strings are hard-coded English; no i18n files | M | M |
+| Localisation (UI languages, citation locales) | missing | All strings are hard-coded English; no i18n files. Plan: [Roadmap](#localisation-i18n) | M | M |
 | Dark mode / themes | done | Midnight, Parchment, and Ink schemes, remembered per device | — | — |
 | Command palette | done (beyond Zotero) | Cmd/Ctrl-K; papers searched across the whole live library in the database (title/authors/tags, ≤50 rows, debounced), commands filtered on the same query | — | — |
-| Semantic/similarity search | partial (beyond Zotero) | CLI `search --semantic` ranks title+abstract by hashed-embedding cosine with a scan cap; it matches shared words, not meaning, and is not in the UI or MCP | M | S–M |
+| Semantic/similarity search | partial (beyond Zotero) | CLI `search --semantic` ranks title+abstract by hashed-embedding cosine with a scan cap; it matches shared words, not meaning, and is not in the UI or MCP. Neural plan (#10): [Roadmap](#neural-embeddings-10) | M | S–M |
 | Auto-update | done | Desktop updater against GitHub Releases AppImages | — | — |
 
 ## What `scholara-ai` really does
@@ -313,6 +329,201 @@ places to differentiate rather than imitate:
   the graph edges are related-item links and duplicate groups.
 - **Local-first with no account**, a command palette, and themes —
   shipped positioning, not roadmap.
+
+## Roadmap plans (not built — no code behind these yet)
+
+Concrete next steps for the large missing pieces, in the open so a
+contributor can pick one up and a reader can tell plan from product.
+Nothing in this section exists today unless it says so; each plan
+names its first slice, its acceptance check, and the decision that
+has to be made before code starts.
+
+### Neural embeddings (#10)
+
+Today: 384-dimension int8 feature-hashed token embeddings
+(`scholara_ai::embed`), stored in a sqlite-vec `int8[384]` cosine
+table, fused with BM25. Shared words match; paraphrases do not.
+
+Plan:
+
+1. **Seam first, model second.** Introduce an `Embedder` trait in
+   `scholara-ai` with the hashed embedder as the always-available
+   implementation, and version the stored vectors (model id +
+   dimension alongside `chunks_vec`, or a successor table) so two
+   embedders' vectors are never compared with each other. Reindexing
+   is a background job over stored chunk text; the hashed vectors
+   stay valid until the new ones land.
+2. **Evaluate before adopting.** Candidates are small sentence
+   encoders whose output can be quantised to int8[384] (keeping the
+   existing vec table shape) — e.g. a MiniLM-class 384-dimension
+   model — run through a Rust inference runtime. The evaluation must
+   measure, on the record: model + runtime download size, added
+   binary size, peak RSS while indexing, latency per chunk on a
+   modest laptop CPU, and licence. Scholara's RAM/binary budgets
+   (AGENTS.md §3.4) are the gate, not an afterthought.
+3. **Opt-in download, never silent.** The model is fetched only when
+   the user enables semantic search, with size and source shown;
+   offline installs keep the hashed embedder and lose nothing else.
+4. **Acceptance:** a fixed paraphrase test set (queries sharing no
+   content words with their target passages) where the neural
+   embedder must beat the hashed baseline by a stated margin, plus
+   the existing exact-term tests still passing through the hybrid
+   fusion. Until that measurement exists, no "semantic" claim beyond
+   today's wording.
+
+Decision needed: runtime + model (size/licence/RSS trade-off), and
+whether the model ships in the AppImage or downloads on first use.
+
+### Plugins / extensions
+
+Today: no plugin API or loader. The `rquickjs` shell in
+`scholara-ingest::translators` is an internal runtime for future
+site translators, not a plugin system, and ships no site rules.
+
+Plan:
+
+1. **Pick the extension points by demand, not by symmetry.** The
+   plausible first three are site translators (capture), metadata
+   resolvers, and exporters — all data-in/data-out, none needing UI
+   access. A general UI plugin API is explicitly out of the first
+   slice.
+2. **Smallest slice:** JavaScript translator plugins on the existing
+   QuickJS runtime, with a manifest (name, version, URL patterns,
+   requested capabilities), a capability-limited host API (fetch an
+   allowlisted URL, return embedded-metadata-shaped JSON; no
+   filesystem, no library writes — the connector validates and saves,
+   exactly as browser capture does today), CPU/time limits, and a
+   per-plugin enable/disable switch. Clean-room rule applies:
+   plugins are written against Scholara's documented API, never
+   ported from Zotero's translator corpus.
+3. **Trust model before distribution.** Local folder install first
+   (user explicitly places the file), with the manifest's
+   capabilities shown before first run. A registry, signing and
+   auto-update are later, separate decisions.
+4. **Acceptance:** one example translator plugin in-tree with tests
+   against a fake page fixture, a hostile-plugin test (infinite
+   loop, oversized output, disallowed fetch) that fails closed, and
+   capture through it landing in the library end to end.
+
+Decision needed: JS-on-QuickJS vs WASM vs out-of-process (MCP-style)
+as the long-term runtime; the first slice should not foreclose the
+others.
+
+### Mobile apps (iOS/Android)
+
+Today: desktop Linux AppImage; CLI/daemon/MCP on Windows/macOS; no
+mobile code. The library core (`scholara-models/-db/-sync/-core`)
+is plain Rust over SQLite, and group sync already moves the op log
+plus hash-verified blobs over folder/Git/WebDAV/S3 — that transport
+is the mobile story, not a hosted account.
+
+Plan:
+
+1. **Portability audit of the core crates** for `aarch64` mobile
+   targets: what assumes a daemon socket (`interprocess`), a
+   filesystem layout, or PDFium. The pure-Rust PDF text fallback
+   (#18) removes the PDFium blocker for reading/searching; rendered
+   pages on mobile need either a platform PDF renderer behind the
+   same `PdfBackend` trait or the rasterizer plan below.
+2. **Read-first companion slice:** sync a library down over
+   WebDAV/S3, browse/search/read text offline, queue captures and
+   reading-state changes as op-log entries to push back. No
+   background-sync promises the OS will not keep; sync is explicit
+   and resumable.
+3. **UI decision with evidence:** gpui-pre ships iOS platform code,
+   but whether the pinned snapshot can carry a real app (text input,
+   accessibility, store review) is unproven — spike it against a
+   thin native shell over the core crates before committing.
+4. **Acceptance:** the same library opened on desktop and phone,
+   an item added on one appearing on the other through an existing
+   transport, with blob hash verification intact.
+
+Decisions/blockers: Apple/Google developer accounts and signing,
+store policies for a local-first sync app, and the UI-runtime spike
+result.
+
+### Localisation (i18n)
+
+Today: every UI string is hard-coded English; there are no locale
+files, and citation rendering is English-locale only.
+
+Plan:
+
+1. **Catalogue extraction:** move desktop strings behind a message
+   catalogue (evaluate a Rust i18n crate such as Fluent bindings
+   against binary-size and plural/gender handling), with English as
+   the source locale and a pseudo-locale build that makes
+   un-extracted strings and layout overflow visible in tests.
+2. **Formatting, not just translation:** dates, numbers and list
+   joining go through locale-aware formatting; citation locales are
+   a separate axis (they belong with the CSL work, not the UI
+   catalogue).
+3. **Layout proof:** one RTL pseudo-locale pass over the three-pane
+   shell and dialogs in the headless GPUI tests (#15) before any
+   real RTL locale is promised.
+4. **Acceptance:** pseudo-locale test green, one complete community
+   locale shipped end to end (including installer/store text), and
+   a contributor guide for adding the next.
+
+Decision needed: catalogue format/runtime, and which locales have a
+maintainer — unmaintained translations are worse than English.
+
+### Cite-while-you-write: Word / LibreOffice / Google Docs (#36)
+
+Today: no word-processor plugin. Substitutes are Copy
+citation/bibliography (five hand-written styles), `scholara cite`,
+MCP `format_citation`, and the export formats. Citations pasted
+today are plain text: they do not refresh when the library or style
+changes.
+
+Plan:
+
+1. **Connector endpoints first** (useful to every host): search,
+   formatted citation and bibliography by item id + style over the
+   existing authenticated localhost connector, returning a stable
+   field payload (item ids, style, locator) that a document can
+   store and later re-render. Refresh semantics are defined here,
+   once, not per host.
+2. **LibreOffice first slice:** an extension (UNO) that inserts a
+   citation as a reference mark carrying that payload, plus a
+   bibliography section, and refreshes both from the connector.
+   LibreOffice is cross-platform, scriptable without a store, and
+   its document model exposes the fields needed — the cheapest
+   honest end-to-end proof.
+3. **Word second, with eyes open:** an Office.js task pane must
+   talk HTTPS, which fights a localhost daemon (certificate trust
+   on the user's machine is the known hard part; Zotero solves it
+   with a native plugin). Evaluate task-pane + local HTTPS helper
+   vs a native COM/VSTO-style plugin (Windows-only, signing and
+   store costs) before writing either.
+4. **Google Docs last:** Apps Script cannot reach localhost, so it
+   needs a relay — which conflicts with local-first/no-account.
+   Only revisit if a user-controlled relay design exists.
+5. **Acceptance:** insert → change style → refresh → bibliography
+   updates, in a real document, with the library offline degrading
+   to the last rendered text rather than corrupting fields. A
+   general CSL engine (thousands of styles) is a prerequisite for
+   parity claims and is tracked separately in the matrix.
+
+Decisions needed: first host confirmation, field-payload format
+versioning, and (for Word) the localhost-HTTPS approach.
+
+### Pure-Rust PDF rasterizer (#18, remainder)
+
+Today: text extraction fallback shipped (see Recently landed);
+rendering still requires PDFium.
+
+Plan: evaluate pure-Rust renderers behind the existing `PdfBackend`
+trait against a fixed corpus (the fake PDFs in `scholara-pdf` tests
+plus real-world producers), measuring binary size, peak RSS per
+page at reader zooms, font/colour/transparency correctness, and
+licence. Fonts and colour spaces are where such renderers usually
+fail the budget; a renderer that cannot beat "install PDFium" on
+size or reliability does not ship. Acceptance is the reader opening
+the corpus with `SCHOLARA_PDF_BACKEND=pure` and rendering pages
+indistinguishable for reading purposes, with the 32 MB tile cache
+unchanged. Until then the text-only fallback is the honest state,
+and the reader says so.
 
 ## Sources
 
