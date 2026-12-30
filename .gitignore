@@ -7,6 +7,10 @@
 
 # Private AI notes — local only, never push to GitHub
 agents.md
+AGENTS.md
+REMOTE_WORKFLOW.md
+HANDOVER.md
+ROADMAP.md
 
 # SQLite / local library data
 *.sqlite
