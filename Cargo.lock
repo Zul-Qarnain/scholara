@@ -6497,6 +6497,7 @@ dependencies = [
 name = "scholara-pdf"
 version = "0.1.0-alpha.5"
 dependencies = [
+ "flate2",
  "pdfium-render",
  "scholara-ai",
  "thiserror 2.0.21",

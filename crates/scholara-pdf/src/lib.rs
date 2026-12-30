@@ -12,13 +12,21 @@
 //!   PDFium *shared library* is required at **run time only**; compiling this
 //!   crate never needs it. Build with `--no-default-features` to drop the
 //!   native path entirely.
+//! * **Fallback path — [`pure::PureRustBackend`]** (issue #18). A
+//!   dependency-light pure-Rust extractor (only `flate2`, already in the
+//!   workspace tree) that provides page count and text when the PDFium
+//!   shared library is missing, so indexing, identification and the
+//!   reader's text view keep working. It cannot rasterize:
+//!   `render_page` returns [`PdfError::BackendUnavailable`], and
+//!   [`PdfBackend::text_only`] says so up front. [`open_best`] picks
+//!   PDFium when it loads and this backend when it does not
+//!   (`SCHOLARA_PDF_BACKEND=pure|pdfium` forces one side, for tests and
+//!   support). A full pure-Rust *rasterizer* remains future work, scoped
+//!   in `docs/FEATURE_GAP.md`.
 //! * **Test path — [`fake::FakeBackend`]**. A deterministic in-memory backend
 //!   that implements the very same trait without linking PDFium. Every unit
 //!   test in this crate runs against it, so `cargo test -p scholara-pdf` works
 //!   on a machine with no PDFium at all.
-//! * **Future path — a pure-Rust rasterizer** (e.g. `pdf` + `image`) is a
-//!   known future option: it would be a second [`PdfBackend`] implementation
-//!   and would need no change to the reader.
 //!
 //! # Coordinates
 //!
@@ -41,6 +49,9 @@ use std::path::Path;
 use thiserror::Error;
 
 pub use scholara_ai::{TileCache, TileKey};
+
+pub mod pure;
+pub use pure::PureRustBackend;
 
 /// Byte budget for the LRU page-tile cache (32 MB, AGENTS.md §3.4).
 pub const TILE_CACHE_CAP_BYTES: usize = 32 * 1024 * 1024;
@@ -355,6 +366,77 @@ pub trait PdfBackend: Send + Sync {
     fn outline(&self) -> Vec<OutlineEntry> {
         Vec::new()
     }
+
+    /// True when this backend extracts text but cannot rasterize pages
+    /// (the pure-Rust fallback). The reader uses it to say "text only"
+    /// instead of presenting a render failure as a broken document.
+    fn text_only(&self) -> bool {
+        false
+    }
+}
+
+/// Open a document with the best available backend: PDFium when its shared
+/// library loads, the pure-Rust text fallback when it does not.
+///
+/// `SCHOLARA_PDF_BACKEND=pure` forces the fallback (support/debugging, and
+/// how the fallback is exercised on machines that do have PDFium);
+/// `=pdfium` forces the native backend and surfaces its error instead of
+/// falling back. Without the `pdfium` feature this is the fallback alone.
+///
+/// When PDFium is present but rejects the file, the fallback is still
+/// tried — a document PDFium chokes on may still yield its text — and the
+/// PDFium error is reported only when the fallback fails too.
+pub fn open_best(path: &Path) -> Result<Box<dyn PdfBackend>, PdfError> {
+    match std::env::var("SCHOLARA_PDF_BACKEND").as_deref() {
+        Ok("pure") => Ok(Box::new(PureRustBackend::open(path)?)),
+        Ok("pdfium") => open_pdfium(path),
+        _ => match open_pdfium(path) {
+            Ok(backend) => Ok(backend),
+            Err(pdfium_err) => match PureRustBackend::open(path) {
+                Ok(backend) => Ok(Box::new(backend)),
+                Err(_) => Err(pdfium_err),
+            },
+        },
+    }
+}
+
+/// [`open_best`] for an in-memory buffer.
+pub fn open_best_bytes(bytes: &[u8]) -> Result<Box<dyn PdfBackend>, PdfError> {
+    match std::env::var("SCHOLARA_PDF_BACKEND").as_deref() {
+        Ok("pure") => Ok(Box::new(PureRustBackend::open_bytes(bytes)?)),
+        Ok("pdfium") => open_pdfium_bytes(bytes),
+        _ => match open_pdfium_bytes(bytes) {
+            Ok(backend) => Ok(backend),
+            Err(pdfium_err) => match PureRustBackend::open_bytes(bytes) {
+                Ok(backend) => Ok(Box::new(backend)),
+                Err(_) => Err(pdfium_err),
+            },
+        },
+    }
+}
+
+#[cfg(feature = "pdfium")]
+fn open_pdfium(path: &Path) -> Result<Box<dyn PdfBackend>, PdfError> {
+    Ok(Box::new(pdfium_backend::PdfiumBackend::open(path)?))
+}
+
+#[cfg(not(feature = "pdfium"))]
+fn open_pdfium(_path: &Path) -> Result<Box<dyn PdfBackend>, PdfError> {
+    Err(PdfError::BackendUnavailable(
+        "this build has no PDFium backend (scholara-pdf/pdfium feature off)".into(),
+    ))
+}
+
+#[cfg(feature = "pdfium")]
+fn open_pdfium_bytes(bytes: &[u8]) -> Result<Box<dyn PdfBackend>, PdfError> {
+    Ok(Box::new(pdfium_backend::PdfiumBackend::open_bytes(bytes)?))
+}
+
+#[cfg(not(feature = "pdfium"))]
+fn open_pdfium_bytes(_bytes: &[u8]) -> Result<Box<dyn PdfBackend>, PdfError> {
+    Err(PdfError::BackendUnavailable(
+        "this build has no PDFium backend (scholara-pdf/pdfium feature off)".into(),
+    ))
 }
 
 /// A 32 MB LRU cache of rendered pages.
@@ -1024,6 +1106,47 @@ mod tests {
             .unwrap();
         assert_eq!(calls, 3);
         assert_eq!(cache.len(), 3);
+    }
+
+    #[test]
+    fn open_best_reads_a_fake_pdf_with_whichever_backend_is_available() {
+        // Whichever side wins — PDFium where its library exists, the
+        // pure-Rust fallback where it does not — the document opens and
+        // its text reads back. Garbage fails on both sides.
+        let content = b"BT /F1 12 Tf 72 720 Td (Fake fallback paper) Tj ET";
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        for (num, body) in [
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (
+                2,
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>".to_vec(),
+            ),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec(),
+            ),
+            (
+                4,
+                format!("<< /Length {} >>\nstream\n", content.len()).into_bytes(),
+            ),
+        ] {
+            pdf.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(&body);
+            if num == 4 {
+                pdf.extend_from_slice(content);
+                pdf.extend_from_slice(b"\nendstream");
+            }
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        pdf.extend_from_slice(b"trailer\n<< /Root 1 0 R >>\n%%EOF\n");
+
+        let backend = open_best_bytes(&pdf).expect("fake pdf opens");
+        assert_eq!(backend.page_count(), 1);
+        assert!(
+            backend.extract_text(0).unwrap().text.contains("Fake"),
+            "text reads back through the selected backend"
+        );
+        assert!(open_best_bytes(b"not a pdf at all").is_err());
     }
 
     #[test]

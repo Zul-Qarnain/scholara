@@ -132,9 +132,10 @@ fn home_dir() -> Option<PathBuf> {
 /// the chunk covers (coordinate-grounded passages). Page cap keeps a
 /// pathological file from eating the daemon.
 fn extract_pdf_chunks(path: &Path) -> Result<Vec<scholara_db::ChunkRow>, String> {
-    use scholara_pdf::PdfBackend;
-    let backend =
-        scholara_pdf::pdfium_backend::PdfiumBackend::open(path).map_err(|e| e.to_string())?;
+    // PDFium when available, the pure-Rust text fallback when its shared
+    // library is missing (issue #18): indexing must not silently stop
+    // working on a machine without PDFium.
+    let backend = scholara_pdf::open_best(path).map_err(|e| e.to_string())?;
     let pages = backend.page_count().min(2000) as u32;
     let mut out = Vec::new();
     let mut idx: i64 = 0;
@@ -326,12 +327,12 @@ fn pdf_filename(item: &Item, id: &Identifier) -> String {
 /// Extract the lines of a PDF's first pages for identification:
 /// page 1 carries the title and usually the identifier, page 2 the
 /// rest of a book's front matter, page 3 is slack for a cover sheet.
-/// `None` when PDFium is unavailable or the file does not parse —
-/// identification then fails soft and the caller saves a stub, so a
-/// scanned or corrupt PDF is still never lost.
+/// `None` when no backend can read the file (PDFium missing *and* the
+/// pure-Rust fallback fails, issue #18) — identification then fails
+/// soft and the caller saves a stub, so a scanned or corrupt PDF is
+/// still never lost.
 fn extract_first_pages_lines(path: &Path) -> Option<Vec<PdfLine>> {
-    use scholara_pdf::PdfBackend;
-    let backend = scholara_pdf::pdfium_backend::PdfiumBackend::open(path).ok()?;
+    let backend = scholara_pdf::open_best(path).ok()?;
     let pages = backend.page_count().min(3) as u32;
     let mut lines = Vec::new();
     for page in 0..pages {

@@ -245,18 +245,11 @@ impl PdfPane {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let rendered =
-                        match cache.page_tile_rendered_auto(&item, page, scale_pct, || {
-                            doc.render_page(page, scale)
-                        }) {
-                            Ok(rendered) => rendered,
-                            Err(e) => return Err((doc, cache, e)),
-                        };
-                    let size = (rendered.width, rendered.height);
-                    let file = match write_page_png(&path, page, scale, rendered) {
-                        Ok(file) => file,
-                        Err(e) => return Err((doc, cache, e)),
-                    };
+                    // Text is extracted whether or not rasterizing works:
+                    // with the pure-Rust fallback (no PDFium, issue #18)
+                    // the page is text-only, and clearing the text on a
+                    // render failure would throw away the one thing the
+                    // fallback provides.
                     let (text, lines, chars) = match doc.extract_text(page) {
                         Ok(extracted) => {
                             let lines = extracted
@@ -268,22 +261,57 @@ impl PdfPane {
                         }
                         Err(_) => (String::new(), Vec::new(), Vec::new()),
                     };
-                    Ok((doc, cache, file, size, text, lines, chars, scale))
+                    let rendered = cache.page_tile_rendered_auto(&item, page, scale_pct, || {
+                        doc.render_page(page, scale)
+                    });
+                    match rendered {
+                        Ok(rendered) => {
+                            let size = (rendered.width, rendered.height);
+                            match write_page_png(&path, page, scale, rendered) {
+                                Ok(file) => Ok((
+                                    doc,
+                                    cache,
+                                    Some((file, size)),
+                                    text,
+                                    lines,
+                                    chars,
+                                    scale,
+                                    None,
+                                )),
+                                Err(e) => Err((doc, cache, e)),
+                            }
+                        }
+                        Err(e) => Ok((
+                            doc,
+                            cache,
+                            None,
+                            text,
+                            lines,
+                            chars,
+                            scale,
+                            Some(e.to_string()),
+                        )),
+                    }
                 })
                 .await;
 
             let _ = this.update(cx, |this: &mut PdfPane, cx| {
                 match result {
-                    Ok((doc, cache, file, size, text, lines, chars, rendered_scale)) => {
+                    Ok((doc, cache, image, text, lines, chars, rendered_scale, render_error)) => {
                         this.doc = Some(doc);
                         this.cache = cache;
-                        this.image_path = Some(file);
-                        this.image_size = size;
+                        // No image in text-only mode: the extracted text
+                        // below is the page, and the error line explains
+                        // why (PDFium missing) instead of hiding it.
+                        this.image_path = image.as_ref().map(|(file, _)| file.clone());
+                        if let Some((_, size)) = image {
+                            this.image_size = size;
+                        }
                         this.rendered_scale = rendered_scale;
                         this.page_text = text;
                         this.lines = lines;
                         this.chars = chars;
-                        this.error = None;
+                        this.error = render_error;
                         this.status = status;
                         cx.notify();
                     }
@@ -1382,19 +1410,14 @@ fn mono_family(cx: &mut Context<PdfPane>) -> gpui::SharedString {
 type OpenedDocument = (Box<dyn PdfBackend>, usize, Vec<OutlineEntry>);
 
 fn open_document(path: &Path) -> Result<OpenedDocument, PdfError> {
-    // `scholara-pdf` is compiled with its `pdfium` feature, so the native
-    // backend is always available here; it still needs the PDFium shared
-    // library at RUN time.
-    match scholara_pdf::pdfium_backend::PdfiumBackend::open(path) {
-        Ok(doc) => {
-            let pages = doc.page_count();
-            let outline = doc.outline();
-            Ok((Box::new(doc), pages, outline))
-        }
-        Err(e) => Err(PdfError::BackendUnavailable(format!(
-            "{e} (install the PDFium shared library, e.g. libpdfium.so on LD_LIBRARY_PATH)"
-        ))),
-    }
+    // PDFium when its shared library loads; otherwise the pure-Rust
+    // text-only fallback (issue #18), so the reader still opens the
+    // document — page count, text, find — and says rendering needs
+    // PDFium instead of refusing to open the file at all.
+    let doc = scholara_pdf::open_best(path)?;
+    let pages = doc.page_count();
+    let outline = doc.outline();
+    Ok((doc, pages, outline))
 }
 
 /// Parse a typed 1-based page number; `None` outside 1..=count.

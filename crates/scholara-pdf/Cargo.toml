@@ -13,6 +13,10 @@ pdfium = ["dep:pdfium-render"]
 
 [dependencies]
 thiserror = { workspace = true }
+# Pure-Rust text fallback (issue #18): FlateDecode content/object streams.
+# flate2 was already in the workspace lockfile (via image/reqwest), so this
+# adds no new crate to the tree; the rust backend is miniz_oxide, no C zlib.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # The `sync` feature makes `Pdfium`/`PdfDocument` `Send + Sync`, which lets the
 # process-wide PDFium bindings live in a `static` (see `pdfium_backend`).
 pdfium-render = { workspace = true, optional = true, features = ["sync"] }
