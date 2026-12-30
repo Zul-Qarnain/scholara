@@ -289,9 +289,10 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
         "library.collections.delete" => collection_delete_frame(req, engine).await,
         "library.duplicates" => duplicates_frame(req, engine).await,
         "library.duplicates.merge" => duplicates_merge_frame(req, engine).await,
-        "library.trash" | "library.restore" | "library.delete_permanent" => {
-            trash_frame(req, engine).await
-        }
+        "library.trash"
+        | "library.restore"
+        | "library.delete_permanent"
+        | "library.trash.empty" => trash_frame(req, engine).await,
         "library.zotero.import" => zotero_import_frame(req, engine).await,
         "library.note.upsert" => note_upsert_frame(req, engine).await,
         "library.attachment.add" => attachment_add_frame(req, engine).await,
@@ -548,6 +549,19 @@ async fn trash_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8
                 .await;
         return Ok(match res {
             Ok(Ok(page)) => ok(&req.id, serde_json::to_value(page)?),
+            Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+            Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+        });
+    }
+    if req.method == "library.trash.empty" {
+        let now = req
+            .params
+            .get("now_millis")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(now_millis);
+        let res = tokio::task::spawn_blocking(move || eng.empty_trash(now)).await;
+        return Ok(match res {
+            Ok(Ok(n)) => ok(&req.id, serde_json::json!({"emptied": n})),
             Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
             Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
         });

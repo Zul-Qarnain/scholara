@@ -534,6 +534,28 @@ impl AppEngine {
             .list_item_chunks(item_id)?)
     }
 
+    /// Exact trash count.
+    pub fn trash_count(&self) -> Result<i64, CoreError> {
+        Ok(self.db.lock().expect("db mutex poisoned").trash_count()?)
+    }
+
+    /// Empty the trash permanently; one event per purged paper.
+    pub fn empty_trash(&self, now_millis: i64) -> Result<usize, CoreError> {
+        let entries = self
+            .db
+            .lock()
+            .expect("db mutex poisoned")
+            .empty_trash(now_millis)?;
+        for entry in &entries {
+            let _ = self.events.send(DomainEvent {
+                kind: "item.deleted_permanent".into(),
+                entity_id: entry.entity_id.clone(),
+                hlc: entry.hlc.clone(),
+            });
+        }
+        Ok(entries.len())
+    }
+
     /// Every tag with colour + live count.
     pub fn list_tags(&self) -> Result<Vec<TagCount>, CoreError> {
         Ok(self.db.lock().expect("db mutex poisoned").list_tags()?)

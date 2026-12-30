@@ -117,6 +117,9 @@ enum Cmd {
     /// List the trash, most recently trashed first (keyset page as JSON).
     /// Read-only: `updated_at` on each row is when it was trashed.
     Trash {
+        /// Print only the exact trash count.
+        #[arg(long)]
+        count: bool,
         #[arg(long, default_value_t = 20)]
         limit: usize,
         /// Keyset cursor from a previous `trash` page.
@@ -129,6 +132,13 @@ enum Cmd {
     /// go through `delete` first. This cannot be undone.
     #[command(name = "delete-permanent", alias = "purge")]
     DeletePermanent { id: String },
+    /// Permanently delete every trashed item. Needs `--yes`.
+    #[command(name = "empty-trash")]
+    EmptyTrash {
+        /// Confirm the permanent deletion.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Export the library in an interchange format. Read-only.
     Export {
         /// `biblatex` (default), `bibtex`, `ris`, `csl-json` or `csv`.
@@ -362,6 +372,22 @@ impl Writer {
     ///
     /// The daemon is the single writer, so the exchange goes through it;
     /// in standalone mode this process is the writer and does it itself.
+    async fn empty_trash(&mut self, now_millis: i64) -> Result<usize, String> {
+        match self {
+            Writer::Daemon(c) => {
+                let v = c
+                    .request(
+                        "library.trash.empty",
+                        serde_json::json!({ "now_millis": now_millis }),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(v["emptied"].as_u64().unwrap_or(0) as usize)
+            }
+            Writer::Local(e) => e.empty_trash(now_millis).map_err(|e| e.to_string()),
+        }
+    }
+
     async fn sync(
         &mut self,
         path: &Path,
@@ -886,7 +912,22 @@ async fn main() {
         }
         // The trash list is a read, like `list`: read-only connection, or
         // the daemon when an explicit socket names one.
-        Cmd::Trash { limit, cursor } => {
+        Cmd::Trash {
+            count,
+            limit,
+            cursor,
+        } => {
+            if count {
+                let engine = open_ro_or_exit(&ctx);
+                match engine.trash_count() {
+                    Ok(n) => println!("{}", serde_json::json!({"trash": n})),
+                    Err(e) => {
+                        eprintln!("trash: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
             if let Some(sock) = ctx.socket.clone() {
                 let mut client = match connect_daemon(&sock, &ctx.db).await {
                     Ok(c) => c,
@@ -945,6 +986,28 @@ async fn main() {
                 ),
                 Err(e) => {
                     eprintln!("delete-permanent: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::EmptyTrash { yes } => {
+            let engine = open_ro_or_exit(&ctx);
+            let count = engine.trash_count().unwrap_or(0);
+            if count == 0 {
+                println!("{}", serde_json::json!({"emptied": 0}));
+                return;
+            }
+            if !yes {
+                eprintln!(
+                    "empty-trash: {count} papers in the trash; re-run with --yes to delete them permanently"
+                );
+                std::process::exit(2);
+            }
+            let mut writer = open_writer(&ctx).await;
+            match writer.empty_trash(now_ms()).await {
+                Ok(n) => println!("{}", serde_json::json!({"emptied": n})),
+                Err(e) => {
+                    eprintln!("empty-trash: {e}");
                     std::process::exit(1);
                 }
             }

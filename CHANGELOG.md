@@ -25,6 +25,10 @@ All notable changes to Scholara are documented here, following
   add/remove tags on a paper in the inspector or `scholara tag
   add|remove`. Tag changes sync through the group op log, and
   saved-search tag conditions follow renames.
+- Bulk empty trash with confirmation and an exact trash count in the
+  sidebar, trash view, `scholara trash --count` and
+  `scholara empty-trash --yes`; one purge op per paper keeps group
+  sync convergent.
 
 ## [0.1.0-alpha.4] — 2026-12-30
 

@@ -294,9 +294,10 @@ pub struct ScholaraApp {
     /// holds the whole trash, a lower bound (`50+`) when it does not —
     /// `SidebarCounts` has no trash total, and paging the whole trash
     /// just to count it would break the keyset discipline.
-    trash_count_label: String,
     /// The trashed paper the purge dialog is about: id and title.
     purge_target: Option<(String, String)>,
+    /// The purge dialog is emptying the whole trash (count at open).
+    purge_all: Option<i64>,
     /// The last failure of the purge dialog.
     purge_error: Option<String>,
     /// The in-flight restore or permanent delete.
@@ -514,8 +515,8 @@ impl ScholaraApp {
             delete_task: None,
             trash_items: Vec::new(),
             trash_next_cursor: None,
-            trash_count_label: "0".to_string(),
             purge_target: None,
+            purge_all: None,
             purge_error: None,
             trash_task: None,
             command_state,
@@ -1314,8 +1315,6 @@ impl ScholaraApp {
                         this.full_text_hits = hits;
                         this.items = page.items;
                         this.next_cursor = page.next_cursor;
-                        this.trash_count_label =
-                            trash_count_label(trash.items.len(), trash.next_cursor.is_some());
                         this.trash_items = trash.items;
                         this.trash_next_cursor = trash.next_cursor;
                         this.error = None;
@@ -1454,14 +1453,45 @@ impl ScholaraApp {
     /// gets the same confirmation dialog as deleting a collection.
     fn confirm_purge(&mut self, id: String, title: String, cx: &mut Context<Self>) {
         self.purge_target = Some((id, title));
+        self.purge_all = None;
         self.purge_error = None;
         self.modal = Some(Modal::PurgePaper);
         cx.notify();
     }
 
-    /// Permanently delete the paper the dialog is about, through the
-    /// daemon. The dialog stays open on failure, with the reason.
+    /// Ask before emptying the whole trash.
+    fn confirm_empty_trash(&mut self, cx: &mut Context<Self>) {
+        self.purge_target = None;
+        self.purge_all = Some(self.counts.trash);
+        self.purge_error = None;
+        self.modal = Some(Modal::PurgePaper);
+        cx.notify();
+    }
+
+    /// Permanently delete the paper (or the whole trash) the dialog is
+    /// about, through the daemon. The dialog stays open on failure.
     fn submit_purge(&mut self, cx: &mut Context<Self>) {
+        if self.purge_all.is_some() {
+            let socket = socket_path();
+            let now = now_millis();
+            let task = cx.spawn(async move |this, cx| {
+                let result = empty_trash(&socket, now).await;
+                let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                    Ok(n) => {
+                        this.status_message = format!("Emptied the trash ({n} papers)");
+                        this.purge_all = None;
+                        this.modal = None;
+                        this.reload(cx);
+                    }
+                    Err(e) => {
+                        this.purge_error = Some(format!("Could not empty the trash: {e}"));
+                        cx.notify();
+                    }
+                });
+            });
+            self.trash_task = Some(task);
+            return;
+        }
         let Some((id, title)) = self.purge_target.clone() else {
             return;
         };
@@ -3605,6 +3635,23 @@ impl ScholaraApp {
             .as_ref()
             .map(|(_, title)| title.clone())
             .unwrap_or_default();
+        let (heading, body_text, confirm_label) = match self.purge_all {
+            Some(count) => (
+                "Empty the trash?",
+                format!(
+                    "Delete all {count} papers in the trash permanently? Their records,                      notes and attachments are removed for good. This cannot be undone."
+                ),
+                "Empty trash",
+            ),
+            None => (
+                "Delete permanently",
+                format!(
+                    "Delete “{title}” permanently? The record, its notes and its \
+                     attachments are removed for good. This cannot be undone."
+                ),
+                "Delete permanently",
+            ),
+        };
 
         div()
             .flex_1()
@@ -3633,16 +3680,13 @@ impl ScholaraApp {
                         div()
                             .text_size(px(16.))
                             .font_weight(FontWeight::BOLD)
-                            .child("Delete permanently"),
+                            .child(heading),
                     )
                     .child(
                         div()
                             .text_size(px(11.))
                             .text_color(palette::text_muted())
-                            .child(format!(
-                                "Delete “{title}” permanently? The record, its notes and its \
-                                 attachments are removed for good. This cannot be undone."
-                            )),
+                            .child(body_text),
                     )
                     .when(self.purge_error.is_some(), |this| {
                         this.child(
@@ -3671,12 +3715,13 @@ impl ScholaraApp {
                                 |this, cx| {
                                     this.modal = None;
                                     this.purge_target = None;
+                                    this.purge_all = None;
                                     cx.notify();
                                 },
                             ))
                             .child(self.action_button(
                                 "btn-confirm-purge",
-                                "Delete permanently",
+                                confirm_label,
                                 entity.clone(),
                                 |this, cx| this.submit_purge(cx),
                             )),
@@ -4920,7 +4965,7 @@ impl ScholaraApp {
                 "scope-trash",
                 "Trash",
                 crate::icons::trash(15.),
-                self.trash_count_label.clone(),
+                self.counts.trash.to_string(),
                 Scope::Trash,
             ))
             // The records that look like the same paper — Zotero's
@@ -5673,15 +5718,16 @@ impl ScholaraApp {
                     .font_weight(FontWeight::BOLD)
                     .min_w(px(0.))
                     .truncate()
-                    .child(format!("Trash · {} papers", self.trash_count_label)),
+                    .child(format!("Trash · {} papers", self.counts.trash)),
             )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(palette::text_faint())
-                    .flex_shrink_0()
-                    .child("Restore brings a paper back; permanent delete cannot be undone."),
-            );
+            .when(self.counts.trash > 0, |this| {
+                this.child(self.action_button(
+                    "btn-empty-trash",
+                    "Empty trash",
+                    entity.clone(),
+                    |this, cx| this.confirm_empty_trash(cx),
+                ))
+            });
 
         let mut body = div()
             .id("trash-scroll")
@@ -6543,16 +6589,6 @@ async fn delete_item_permanent(socket: &Path, id: &str) -> Result<(), String> {
     .map(|_| ())
 }
 
-/// The sidebar's trash count: the exact number when the first keyset
-/// page holds the whole trash, otherwise an honest lower bound.
-fn trash_count_label(first_page_len: usize, has_more: bool) -> String {
-    if has_more {
-        format!("{first_page_len}+")
-    } else {
-        first_page_len.to_string()
-    }
-}
-
 /// The UTC date a paper was trashed, `YYYY-MM-DD`, from its
 /// `updated_at` millis. No date crate rides along for one label: the
 /// civil-from-days conversion is a few lines of arithmetic.
@@ -6690,6 +6726,17 @@ async fn set_item_tags(
     serde_json::from_value(value["item"].clone()).map_err(|e| e.to_string())
 }
 
+/// Empty the trash through the daemon; returns papers purged.
+async fn empty_trash(socket: &Path, now: i64) -> Result<usize, String> {
+    let value = daemon_request(
+        socket,
+        "library.trash.empty",
+        serde_json::json!({ "now_millis": now }),
+    )
+    .await?;
+    Ok(value["emptied"].as_u64().unwrap_or(0) as usize)
+}
+
 /// Delete a collection. The papers in it stay in the library.
 async fn delete_collection(socket: &Path, id: &str, now: i64) -> Result<(), String> {
     daemon_request(
@@ -6793,8 +6840,7 @@ fn ulid() -> String {
 #[cfg(test)]
 mod citation_tests {
     use super::{
-        SETTINGS_PANEL_H, citation_text, palette_list_max_h, settings_panel_h, trash_count_label,
-        trashed_date,
+        SETTINGS_PANEL_H, citation_text, palette_list_max_h, settings_panel_h, trashed_date,
     };
     use scholara_models::{Creator, ItemType};
 
@@ -6846,13 +6892,6 @@ mod citation_tests {
         // body scrolls instead.
         assert_eq!(settings_panel_h(700.), 700. - 56. - 48.);
         assert_eq!(settings_panel_h(100.), 0.);
-    }
-
-    #[test]
-    fn trash_count_is_exact_or_an_honest_lower_bound() {
-        assert_eq!(trash_count_label(0, false), "0");
-        assert_eq!(trash_count_label(3, false), "3");
-        assert_eq!(trash_count_label(50, true), "50+");
     }
 
     #[test]

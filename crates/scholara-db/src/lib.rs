@@ -1240,6 +1240,55 @@ impl LibraryDb {
         })
     }
 
+    /// Exact number of trashed items.
+    pub fn trash_count(&self) -> Result<i64, DbError> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM items WHERE deleted = 1", [], |r| {
+                r.get(0)
+            })?)
+    }
+
+    /// Permanently delete every trashed item in one transaction, one
+    /// purge op per item so group peers converge exactly as with
+    /// single permanent deletes. Empty trash writes no ops.
+    pub fn empty_trash(&mut self, now_millis: i64) -> Result<Vec<OpLogEntry>, DbError> {
+        let ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM items WHERE deleted = 1 ORDER BY updated_at, id")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut entries = Vec::with_capacity(ids.len());
+        for id in &ids {
+            Self::purge_item_rows(&tx, self.vec_enabled, id)?;
+            let (hlc, ms) = Self::next_hlc(&self.hlc, &self.node_id);
+            let op = serde_json::json!({"op": "purge", "id": id, "at": now_millis});
+            tx.execute(
+                "INSERT INTO op_log (hlc, node_id, entity, entity_id, op, ts)
+                 VALUES (?1,?2,'items',?3,?4,?5)",
+                params![hlc, self.node_id, id, op.to_string(), ms],
+            )?;
+            entries.push(OpLogEntry {
+                hlc,
+                node_id: self.node_id.clone(),
+                entity: "items".to_owned(),
+                entity_id: id.clone(),
+                op,
+                ts: ms,
+            });
+        }
+        tx.commit()?;
+        Ok(entries)
+    }
+
     /// Guard for restore / permanent delete, checked inside the write
     /// transaction so the state cannot change between check and write.
     fn require_trashed(tx: &Transaction, id: &str) -> Result<(), DbError> {
@@ -3431,12 +3480,18 @@ impl LibraryDb {
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
+        let trash: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM items WHERE deleted = 1", [], |r| {
+                    r.get(0)
+                })?;
         Ok(SidebarCounts {
             all,
             favorites,
             unfiled,
             collections,
             tags,
+            trash,
         })
     }
 
@@ -3669,6 +3724,36 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn empty_trash_purges_only_trashed_and_syncs() {
+        let mut t = TempDb::new();
+        let live = sample("Live Paper", None);
+        let dead1 = sample("Dead One", None);
+        let dead2 = sample("Dead Two", None);
+        for it in [&live, &dead1, &dead2] {
+            t.db.insert_item(it).unwrap();
+        }
+        t.db.delete_item(&dead1.id, 1_700_000_000_000).unwrap();
+        t.db.delete_item(&dead2.id, 1_700_000_000_001).unwrap();
+        assert_eq!(t.db.trash_count().unwrap(), 2);
+        assert_eq!(t.db.sidebar_counts().unwrap().trash, 2);
+        let entries = t.db.empty_trash(1_700_000_000_002).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(t.db.trash_count().unwrap(), 0);
+        assert!(t.db.get_item(&live.id).unwrap().is_some());
+        assert!(t.db.get_item(&dead1.id).unwrap().is_none());
+        // Second empty is a no-op with no ops.
+        assert!(t.db.empty_trash(1_700_000_000_003).unwrap().is_empty());
+        // Peer replay converges to absence.
+        let ops = t.db.read_ops(None, 5000).unwrap();
+        let mut peer = TempDb::new();
+        for op in &ops {
+            peer.db.replay_op(op).unwrap();
+        }
+        assert!(peer.db.get_item(&live.id).unwrap().is_some());
+        assert!(peer.db.get_item(&dead2.id).unwrap().is_none());
     }
 
     #[test]

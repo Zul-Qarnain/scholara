@@ -751,6 +751,9 @@ pub struct SidebarCounts {
     pub collections: Vec<CollectionCount>,
     /// Per-tag counts, keyed by tag name.
     pub tags: Vec<TagCount>,
+    /// Exact number of trashed items.
+    #[serde(default)]
+    pub trash: i64,
 }
 
 /// Item count for one collection.

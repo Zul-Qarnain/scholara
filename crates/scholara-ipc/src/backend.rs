@@ -86,6 +86,8 @@ pub trait LibraryBackend: Send + Sync + 'static {
     /// The stored text chunks of one item, oldest first.
     fn item_chunks<'a>(&'a self, id: String)
     -> BoxFuture<'a, Result<Vec<ItemChunk>, BackendError>>;
+    /// Permanently delete every trashed item; returns how many.
+    fn empty_trash<'a>(&'a self, now_millis: i64) -> BoxFuture<'a, Result<usize, BackendError>>;
     /// Full-text passage search inside indexed PDFs.
     fn search_full_text<'a>(
         &'a self,
@@ -221,6 +223,16 @@ impl LibraryBackend for LocalBackend {
                 .await
                 .map_err(CoreError::Task)??;
             Ok(chunks)
+        })
+    }
+
+    fn empty_trash<'a>(&'a self, now_millis: i64) -> BoxFuture<'a, Result<usize, BackendError>> {
+        let engine = self.engine.clone();
+        Box::pin(async move {
+            let n = tokio::task::spawn_blocking(move || engine.empty_trash(now_millis))
+                .await
+                .map_err(CoreError::Task)??;
+            Ok(n)
         })
     }
 
@@ -407,6 +419,18 @@ impl LibraryBackend for IpcBackend {
                 .call("library.item_chunks", serde_json::json!({ "id": id }))
                 .await?;
             Ok(serde_json::from_value(v["chunks"].clone())?)
+        })
+    }
+
+    fn empty_trash<'a>(&'a self, now_millis: i64) -> BoxFuture<'a, Result<usize, BackendError>> {
+        Box::pin(async move {
+            let v = self
+                .call(
+                    "library.trash.empty",
+                    serde_json::json!({ "now_millis": now_millis }),
+                )
+                .await?;
+            Ok(v["emptied"].as_u64().unwrap_or(0) as usize)
         })
     }
 
