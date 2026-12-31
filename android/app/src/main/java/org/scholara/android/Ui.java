@@ -260,6 +260,13 @@ public final class Ui {
             flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
         }
         window.getDecorView().setSystemUiVisibility(flags);
+        // targetSdk 35 draws edge-to-edge: keep the desktop top bar
+        // below the status bar instead of underneath it.
+        window.getDecorView().setOnApplyWindowInsetsListener((view, insets) -> {
+            view.setPadding(0, insets.getSystemWindowInsetTop(), 0,
+                    insets.getSystemWindowInsetBottom());
+            return insets;
+        });
     }
 
     /**

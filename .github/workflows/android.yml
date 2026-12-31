@@ -139,7 +139,7 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
-          target: google_apis
+          target: aosp_atd
           arch: x86_64
           profile: pixel_6
           disable-animations: true
@@ -147,7 +147,7 @@ jobs:
           # emulator-runner runs each script line in its own shell, so
           # this must stay a single line (variables would not survive).
           script: |
-            adb install -r dist/Scholara-android-*.apk && mkdir -p screenshots && for screen in library sidebar details add palette settings; do adb shell am force-stop org.scholara.android; adb shell am start -n org.scholara.android/.MainActivity --es screen "$screen"; sleep 4; adb exec-out screencap -p > "screenshots/android-$screen.png"; ls -lh "screenshots/android-$screen.png"; done; adb shell dumpsys activity activities | grep -m1 -A2 org.scholara.android || true
+            adb shell settings put global hide_error_dialogs 1; adb install -r dist/Scholara-android-*.apk && mkdir -p screenshots && for screen in library sidebar details add palette settings; do adb shell am force-stop org.scholara.android; adb shell am start -n org.scholara.android/.MainActivity --es screen "$screen"; sleep 4; adb exec-out screencap -p > "screenshots/android-$screen.png"; ls -lh "screenshots/android-$screen.png"; done; adb shell dumpsys activity activities | grep -m1 -A2 org.scholara.android || true
       - uses: actions/upload-artifact@v4
         with:
           name: scholara-android-screenshots
