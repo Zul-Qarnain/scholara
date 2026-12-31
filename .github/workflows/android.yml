@@ -83,6 +83,7 @@ jobs:
       - name: Build the Rust JNI library (arm64-v8a)
         run: |
           set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           NDK_PATH="$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort | tail -1)"
           export ANDROID_NDK_HOME="$NDK_PATH"
           export ANDROID_NDK_ROOT="$NDK_PATH"
@@ -92,8 +93,6 @@ jobs:
             -o android/app/src/main/jniLibs \
             build --release --locked -p scholara-android
           find android/app/src/main/jniLibs -type f | sort
-        env:
-          ANDROID_HOME: ${{ env.ANDROID_HOME }}
 
       - uses: gradle/actions/setup-gradle@v4
 
@@ -104,6 +103,7 @@ jobs:
       - name: Check the APK
         run: |
           set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           APK="$(find android -name '*-debug.apk' | head -1)"
           echo "APK: $APK"
           ls -lh "$APK"
