@@ -1,0 +1,18 @@
+[package]
+name = "scholara-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Android JNI bridge: read-only library queries for the Android app"
+
+# cdylib is the .so the APK loads (libscholara_android.so); rlib lets host
+# builds (tests, the seed_db example) link the same code on desktop.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+scholara-db = { path = "../scholara-db" }
+scholara-models = { path = "../scholara-models" }
+jni = { version = "0.22", default-features = false }
+serde_json = { workspace = true }
+ulid = { workspace = true }

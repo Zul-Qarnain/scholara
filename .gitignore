@@ -19,6 +19,14 @@ ROADMAP.md
 *.db
 library.sqlite
 
+# Android build output (generated in CI: cargo-ndk .so + seed library,
+# Gradle outputs) — sources are tracked, artefacts are not.
+android/app/src/main/jniLibs/
+android/app/src/main/assets/seed/
+android/.gradle/
+android/**/build/
+*.apk
+
 # Env & secrets
 .env
 .env.*
