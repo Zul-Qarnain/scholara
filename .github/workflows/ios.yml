@@ -1,0 +1,158 @@
+name: ios
+
+# The iOS app: a SwiftUI shell in ios/ with the same design as desktop and
+# Android (no Cupertino redesign). It does not link the Rust core yet — see
+# ios/README.md for the TODO and the honest limits.
+#
+# Runs only on tagged releases and manual dispatches (dispatch is how a
+# change here is validated before tagging), like the Android job.
+#
+# The build is an UNSIGNED simulator build (CODE_SIGNING_ALLOWED=NO): there
+# is no paid Apple Developer account, no signing identity and no TestFlight
+# in CI, so the .app runs in the iOS Simulator only and cannot be installed
+# on a physical iPhone. Screenshots of every screen are captured from the
+# simulator so the design can be checked without a Mac.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  simulator:
+    name: build the iOS simulator app
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show the toolchain
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          swift --version
+          xcodebuild -list -project ios/Scholara.xcodeproj
+
+      # Pick the first available iPhone simulator on the runner instead of
+      # hard-coding a model/OS that may not exist on the image.
+      - name: Pick and boot a simulator
+        run: |
+          set -euo pipefail
+          UDID="$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          for runtime, devices in sorted(data["devices"].items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for device in devices:
+                  if device.get("isAvailable") and "iPhone" in device["name"]:
+                      print(device["udid"])
+                      sys.exit(0)
+          sys.exit("no available iPhone simulator found")
+          ')"
+          echo "simulator: $UDID"
+          echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+
+      - name: Build for the simulator (unsigned)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project ios/Scholara.xcodeproj \
+            -scheme Scholara \
+            -configuration Debug \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Install and screenshot every screen
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Debug-iphonesimulator/Scholara.app"
+          test -d "$APP"
+          ls -lh "$APP"
+          xcrun simctl install "$SIM_UDID" "$APP"
+          mkdir -p screenshots
+          # SCHOLARA_SCREEN routing is built into the app for exactly this
+          # (see DebugRouting in ios/Scholara/Models.swift); simctl passes
+          # SIMCTL_CHILD_* variables through to the launched app.
+          for screen in library sidebar details add palette settings; do
+            xcrun simctl terminate "$SIM_UDID" org.scholara.ios || true
+            SIMCTL_CHILD_SCHOLARA_SCREEN="$screen" \
+              xcrun simctl launch "$SIM_UDID" org.scholara.ios
+            sleep 4
+            xcrun simctl io "$SIM_UDID" screenshot "screenshots/ios-$screen.png"
+          done
+          # Prove the other two palettes render, not just Midnight.
+          for theme in parchment ink; do
+            xcrun simctl terminate "$SIM_UDID" org.scholara.ios || true
+            SIMCTL_CHILD_SCHOLARA_SCREEN="library" \
+            SIMCTL_CHILD_SCHOLARA_THEME="$theme" \
+              xcrun simctl launch "$SIM_UDID" org.scholara.ios
+            sleep 4
+            xcrun simctl io "$SIM_UDID" screenshot "screenshots/ios-library-$theme.png"
+          done
+          ls -lh screenshots/
+
+      - name: Zip the simulator app
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Debug-iphonesimulator/Scholara.app"
+          # Branch names can contain slashes on workflow_dispatch.
+          VERSION="$(printf '%s' "$GITHUB_REF_NAME" | tr '/' '-')"
+          mkdir -p dist
+          ditto -c -k --keepParent "$APP" "dist/Scholara-ios-simulator-$VERSION.zip"
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scholara-ios-simulator
+          path: dist/Scholara-ios-simulator-*.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scholara-ios-screenshots
+          path: screenshots/*.png
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: attach the simulator build to the release
+    needs: simulator
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: scholara-ios-simulator
+          path: dist
+
+      - name: Attach the simulator zip
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ZIP="$(realpath "$(ls dist/Scholara-ios-simulator-*.zip)")"
+          ls -lh "$ZIP"
+          # The release may already exist (the desktop/android/release
+          # workflows publish in parallel) -- replace the asset instead of
+          # failing. This is an unsigned simulator build, not an installable
+          # iPhone app; the name says so.
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" "$ZIP" --title "$TAG" --generate-notes
+          else
+            gh release upload "$TAG" "$ZIP" --clobber
+          fi
+          echo "published to $TAG"

@@ -1,0 +1,261 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		C0C30CEB715BD9C1E12835F6 /* ScholaraApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C04C666553BFE5694EF7B7A /* ScholaraApp.swift */; };
+		D948D9E2E8C655C06C658A90 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 340B998FC99C3865E044F4A2 /* Theme.swift */; };
+		9B8F847DF648C1B1E0C4C5FA /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F59BA1BA4C33B2BDC93D37E /* Models.swift */; };
+		C2240F408F1ECE918E4AFD14 /* Components.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1137AE613929023C88D6F98D /* Components.swift */; };
+		5A54218867D0CBEA9E37EDAF /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AB8629688C7019CC2F738A2 /* LibraryView.swift */; };
+		8765D39AE360624E1915A049 /* DetailsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 327D378C8BD07FCC03B43EED /* DetailsView.swift */; };
+		D6ED8AE13B35F8D00C456FF2 /* OverlaysView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACC38ED7DD01CEC82527E82A /* OverlaysView.swift */; };
+		3B470A4842A66B34E24F4FEB /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 142628B49A69A480626D163C /* ContentView.swift */; };
+		64C7FE7BD54F7D285608F6A1 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA24B2C129BBFF764DBF117D /* Assets.xcassets */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		88155A2158BDD577E301DA92 /* Scholara.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Scholara.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		4C04C666553BFE5694EF7B7A /* ScholaraApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScholaraApp.swift; sourceTree = "<group>"; };
+		340B998FC99C3865E044F4A2 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
+		1F59BA1BA4C33B2BDC93D37E /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		1137AE613929023C88D6F98D /* Components.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components.swift; sourceTree = "<group>"; };
+		0AB8629688C7019CC2F738A2 /* LibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryView.swift; sourceTree = "<group>"; };
+		327D378C8BD07FCC03B43EED /* DetailsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetailsView.swift; sourceTree = "<group>"; };
+		ACC38ED7DD01CEC82527E82A /* OverlaysView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverlaysView.swift; sourceTree = "<group>"; };
+		142628B49A69A480626D163C /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		AA24B2C129BBFF764DBF117D /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		51D5ABE438E4780BEA420A7A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		66104F710A4BBA1ECFCF8E85 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		FF1B77D78EAAA5BD6D389E4A = {
+			isa = PBXGroup;
+			children = (
+				7742571BAD81C87825850E12 /* Scholara */,
+				A4648112086FDF08B644D8AA /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		7742571BAD81C87825850E12 /* Scholara */ = {
+			isa = PBXGroup;
+			children = (
+				4C04C666553BFE5694EF7B7A /* ScholaraApp.swift */,
+				340B998FC99C3865E044F4A2 /* Theme.swift */,
+				1F59BA1BA4C33B2BDC93D37E /* Models.swift */,
+				1137AE613929023C88D6F98D /* Components.swift */,
+				0AB8629688C7019CC2F738A2 /* LibraryView.swift */,
+				327D378C8BD07FCC03B43EED /* DetailsView.swift */,
+				ACC38ED7DD01CEC82527E82A /* OverlaysView.swift */,
+				142628B49A69A480626D163C /* ContentView.swift */,
+				AA24B2C129BBFF764DBF117D /* Assets.xcassets */,
+				51D5ABE438E4780BEA420A7A /* Info.plist */,
+			);
+			path = Scholara;
+			sourceTree = "<group>";
+		};
+		A4648112086FDF08B644D8AA /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				88155A2158BDD577E301DA92 /* Scholara.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		D8CCABA357D77F5EF6CD5593 /* Scholara */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 393E003229EDF7A391A397F7 /* Build configuration list for PBXNativeTarget "Scholara" */;
+			buildPhases = (
+				24A33AF9ABD661A5C810300A /* Sources */,
+				66104F710A4BBA1ECFCF8E85 /* Frameworks */,
+				95EF024FBFD5FA57C3EFF200 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Scholara;
+			productName = Scholara;
+			productReference = 88155A2158BDD577E301DA92 /* Scholara.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		91A15F55401D2F6F1F107B8D /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1500;
+				LastUpgradeCheck = 1500;
+				TargetAttributes = {
+					D8CCABA357D77F5EF6CD5593 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+				};
+			};
+			buildConfigurationList = BECCCE6D5EB6B4C2EDE5FC25 /* Build configuration list for PBXProject "Scholara" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = FF1B77D78EAAA5BD6D389E4A;
+			productRefGroup = A4648112086FDF08B644D8AA /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				D8CCABA357D77F5EF6CD5593 /* Scholara */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		95EF024FBFD5FA57C3EFF200 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				64C7FE7BD54F7D285608F6A1 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		24A33AF9ABD661A5C810300A /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C0C30CEB715BD9C1E12835F6 /* ScholaraApp.swift in Sources */,
+				D948D9E2E8C655C06C658A90 /* Theme.swift in Sources */,
+				9B8F847DF648C1B1E0C4C5FA /* Models.swift in Sources */,
+				C2240F408F1ECE918E4AFD14 /* Components.swift in Sources */,
+				5A54218867D0CBEA9E37EDAF /* LibraryView.swift in Sources */,
+				8765D39AE360624E1915A049 /* DetailsView.swift in Sources */,
+				D6ED8AE13B35F8D00C456FF2 /* OverlaysView.swift in Sources */,
+				3B470A4842A66B34E24F4FEB /* ContentView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		AF42BF98A85D503548956C47 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				SDKROOT = iphoneos;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = -Onone;
+			};
+			name = Debug;
+		};
+		B384504F7E25467A9D54DC46 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				SDKROOT = iphoneos;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = -O;
+			};
+			name = Release;
+		};
+		E3BA1FD0DD1B131843376382 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 8;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Scholara/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.scholara.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		0C73939C03D92377F10F8C68 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 8;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Scholara/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.scholara.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		BECCCE6D5EB6B4C2EDE5FC25 /* Build configuration list for PBXProject "Scholara" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AF42BF98A85D503548956C47 /* Debug */,
+				B384504F7E25467A9D54DC46 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		393E003229EDF7A391A397F7 /* Build configuration list for PBXNativeTarget "Scholara" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E3BA1FD0DD1B131843376382 /* Debug */,
+				0C73939C03D92377F10F8C68 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 91A15F55401D2F6F1F107B8D /* Project object */;
+}

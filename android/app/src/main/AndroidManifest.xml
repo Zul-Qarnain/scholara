@@ -1,15 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Scholara Android: read-only library viewer over the Rust core.
-     No permissions: it only reads its own bundled seed database. -->
+<!-- Scholara Android: the desktop interface stacked narrow
+     (docs/MOBILE_UI.md), read-only over the Rust core.
+     No permissions: it only reads its own bundled seed database and
+     keeps device-local state in SharedPreferences. In particular
+     there is no INTERNET permission — identifier fetching is not
+     bundled yet, and the UI says so instead of faking it. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <application
-        android:label="Scholara (alpha)"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        android:label="Scholara"
+        android:icon="@drawable/scholara_logo"
+        android:theme="@android:style/Theme.Material.NoActionBar">
 
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -18,7 +24,13 @@
 
         <activity
             android:name=".DetailActivity"
-            android:exported="false" />
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".SettingsActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
 
     </application>
 </manifest>

@@ -6,6 +6,29 @@ All notable changes to Scholara are documented here, following
 
 ## [Unreleased]
 
+## [0.1.0-alpha.8] — 2027-01-01
+
+### Added
+- **Mobile apps with the desktop UI, same-to-same.** Android and iOS now
+  show the identical interface as the desktop app — same top bar,
+  sidebar sections, library cards, inspector, add-by-identifier dialog,
+  command palette and Midnight/Parchment/Ink themes, stacked narrow
+  (no bottom navigation, no platform redesign; see
+  `docs/MOBILE_UI.md`). Android (`android/`, Java shell over the Rust
+  core, read-only JNI queries for scopes/counts/details/palette) gains
+  working search, sort, sidebar scopes, details with citation copy,
+  notes, reading state, manual add and a functional theme switch;
+  device-local state lives in SharedPreferences because the core is
+  read-only on mobile. iOS (`ios/`, SwiftUI, no dependencies) mirrors
+  every screen with the same seeded example library; CI builds it for
+  the iOS Simulator (unsigned — no paid Apple account, no TestFlight)
+  and screenshots every screen. Android CI likewise screenshots every
+  screen on an x86_64 emulator; the APK now also carries an `x86_64`
+  native library alongside `arm64-v8a`.
+- The alpha.6/alpha.7 platform work below (Windows/macOS desktop
+  packages, ARM64 Linux, Android/Termux CLI, first APK) ships in this
+  changelog section; those releases predate the entry being written.
+
 ### Added
 - **ARM64 headless builds.** Tagged releases now attach
   `scholara-<tag>-aarch64-unknown-linux-gnu.tar.gz` (Raspberry Pi, ARM

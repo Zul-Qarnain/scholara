@@ -10,14 +10,16 @@ android {
         applicationId = "org.scholara.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-alpha.7"
+        versionCode = 2
+        versionName = "0.1.0-alpha.8"
 
-        // The Rust bridge is built for ARM64 only (cargo-ndk, see
-        // .github/workflows/android.yml); there is no x86_64 build, so
-        // this APK does not run in x86_64 emulators.
+        // arm64-v8a is the phone build; x86_64 is for the CI emulator
+        // screenshot job. Both need a matching cargo-ndk target in
+        // .github/workflows/android.yml (`cargo ndk -t arm64-v8a
+        // -t x86_64 …`) — an ABI listed here without its
+        // libscholara_android.so installs but cannot load the core.
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            abiFilters += listOf("arm64-v8a", "x86_64")
         }
     }
 
