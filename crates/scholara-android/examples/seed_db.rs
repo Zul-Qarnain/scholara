@@ -20,6 +20,7 @@ fn now_millis() -> i64 {
         .unwrap_or(1_700_000_000_000)
 }
 
+/// One fake example paper for the seed library.
 struct SeedPaper {
     item_type: ItemType,
     title: &'static str,
@@ -65,36 +66,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut db,
         &SeedPaper {
             item_type: ItemType::JournalArticle,
-        "Example Paper Alpha: Getting Started with Scholara",
-        "2024",
-        2024,
-        "Journal of Example Studies",
-        &[("Ada", "Example"), ("Alan", "Sample")],
-        "Explains, in invented terms, what a local-first reference manager does.",
+            title: "Example Paper Alpha: Getting Started with Scholara",
+            date: "2024",
+            year: 2024,
+            venue: "Journal of Example Studies",
+            authors: &[("Ada", "Example"), ("Alan", "Sample")],
+            summary: "Explains, in invented terms, what a local-first reference manager does.",
         },
     )?;
     example(
         &mut db,
         &SeedPaper {
             item_type: ItemType::ConferencePaper,
-        "Example Paper Beta: Syncing a Library Between Devices",
-        "2025",
-        2025,
-        "Proceedings of the Imaginary Systems Conference",
-        &[("Grace", "Placeholder")],
-        "An invented walkthrough of folder-based group sync.",
+            title: "Example Paper Beta: Syncing a Library Between Devices",
+            date: "2025",
+            year: 2025,
+            venue: "Proceedings of the Imaginary Systems Conference",
+            authors: &[("Grace", "Placeholder")],
+            summary: "An invented walkthrough of folder-based group sync.",
         },
     )?;
     example(
         &mut db,
         &SeedPaper {
             item_type: ItemType::Book,
-        "Example Book Gamma: A Field Guide to Personal Libraries",
-        "2023",
-        2023,
-        "Example Press",
-        &[("Edsger", "Mockauthor")],
-        "A made-up book about organising papers, included as a third example.",
+            title: "Example Book Gamma: A Field Guide to Personal Libraries",
+            date: "2023",
+            year: 2023,
+            venue: "Example Press",
+            authors: &[("Edsger", "Mockauthor")],
+            summary: "A made-up book about organising papers, included as a third example.",
         },
     )?;
 
