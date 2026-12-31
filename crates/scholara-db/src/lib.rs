@@ -306,7 +306,10 @@ fn register_vec_extension() {
         let entry_fn: Option<
             unsafe extern "C" fn(
                 *mut rusqlite::ffi::sqlite3,
-                *mut *mut i8,
+                // c_char, not i8: C char is unsigned on ARM (aarch64 /
+                // Android) and signed on x86_64, and the bindgen-generated
+                // sqlite3_auto_extension signature follows the target.
+                *mut *mut std::os::raw::c_char,
                 *const rusqlite::ffi::sqlite3_api_routines,
             ) -> i32,
         > = std::mem::transmute(entry);
