@@ -23,7 +23,7 @@
 <p align="center">
   <a href="https://github.com/Zul-Qarnain/scholara/actions/workflows/ci.yml"><img src="https://github.com/Zul-Qarnain/scholara/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/version-0.1.0--alpha.6-orange.svg" alt="0.1.0-alpha.6" />
+  <img src="https://img.shields.io/badge/version-0.1.0--alpha.7-orange.svg" alt="0.1.0-alpha.7" />
   <a href="https://builtwithrust.com/projects/scholara"><img src="https://img.shields.io/badge/listed%20on-Built%20with%20Rust-orange.svg" alt="Listed on Built with Rust" /></a>
 </p>
 
@@ -53,9 +53,12 @@ for contributors.
 | Platform | Desktop app | CLI, daemon, MCP |
 |---|---|---|
 | Linux x86-64 | AppImage | Yes |
+| Linux ARM64 (Raspberry Pi, ARM servers/laptops) | — (headless only) | Yes |
 | Windows x86-64 | Portable ZIP (bundled PDFium) | Yes |
 | macOS (Apple Silicon) | `Scholara.app` ZIP (ad-hoc signed) | Yes |
 | macOS (Intel x86-64) | `Scholara.app` ZIP (ad-hoc signed) | Yes |
+| Android phone/tablet (Termux) | — | Yes (`aarch64-linux-android`) |
+| Android APK | Read-only library viewer (alpha) | — |
 
 Scholara is listed on [Built with Rust](https://builtwithrust.com/projects/scholara).
 
@@ -133,12 +136,12 @@ Full rules in [`AGENTS.md`](AGENTS.md), specs in [`docs/specs/`](docs/specs/).
 
 ### Linux — AppImage (recommended)
 
-Grab [`Scholara-0.1.0-alpha.6-x86_64.AppImage`](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.6)
+Grab [`Scholara-0.1.0-alpha.7-x86_64.AppImage`](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.7)
 from the [releases page](https://github.com/Zul-Qarnain/scholara/releases):
 
 ```bash
-chmod +x Scholara-0.1.0-alpha.6-x86_64.AppImage
-./Scholara-0.1.0-alpha.6-x86_64.AppImage
+chmod +x Scholara-0.1.0-alpha.7-x86_64.AppImage
+./Scholara-0.1.0-alpha.7-x86_64.AppImage
 ```
 
 It runs on any modern x86-64 Linux — Arch, Ubuntu, Fedora, Debian, openSUSE —
@@ -160,13 +163,13 @@ screenshots and packages the AppImage as an artifact.
 To install it into your menu:
 
 ```bash
-sudo mv Scholara-0.1.0-alpha.6-x86_64.AppImage /opt/scholara.AppImage
+sudo mv Scholara-0.1.0-alpha.7-x86_64.AppImage /opt/scholara.AppImage
 sudo ln -s /opt/scholara.AppImage /usr/local/bin/scholara
 
 # The desktop entry lives inside the image; copy it out to register it.
 mkdir -p ~/.local/share/applications ~/.local/share/icons/hicolor/512x512/apps
 cp /opt/scholara.AppDir/scholara.desktop ~/.local/share/applications/ 2>/dev/null || \
-  (cd /tmp && ./Scholara-0.1.0-alpha.6-x86_64.AppImage --appimage-extract >/dev/null && \
+  (cd /tmp && ./Scholara-0.1.0-alpha.7-x86_64.AppImage --appimage-extract >/dev/null && \
    cp /tmp/squashfs-root/scholara.desktop ~/.local/share/applications/ && \
    cp /tmp/squashfs-root/scholara.png ~/.local/share/icons/hicolor/512x512/apps/scholara.png)
 ```
@@ -176,8 +179,8 @@ daemon is copied to `~/.local/share/scholara/bin/scholara-d` on first run.
 
 ### Windows — portable ZIP
 
-Grab `Scholara-0.1.0-alpha.6-windows-x64.zip` from the
-[releases page](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.6),
+Grab `Scholara-0.1.0-alpha.7-windows-x64.zip` from the
+[releases page](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.7),
 unzip it anywhere, and run `scholara-desktop.exe`. No installer and no
 system packages: the daemon, the CLI (`scholara.exe`, `scholara-mcp.exe`)
 and `pdfium.dll` are in the same folder. The ZIP is unsigned, so Windows
@@ -188,9 +191,9 @@ needs `SCHOLARA_PDFIUM_LIB` pointing at the folder holding `pdfium.dll`).
 
 ### macOS — app bundle (Apple Silicon and Intel)
 
-Grab `Scholara-0.1.0-alpha.6-macos-arm64.zip` (Apple Silicon) or
-`Scholara-0.1.0-alpha.6-macos-x86_64.zip` (Intel) from the
-[releases page](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.6),
+Grab `Scholara-0.1.0-alpha.7-macos-arm64.zip` (Apple Silicon) or
+`Scholara-0.1.0-alpha.7-macos-x86_64.zip` (Intel) from the
+[releases page](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.7),
 unzip, and drag `Scholara.app` to `/Applications`. A `cli/` folder with
 `scholara`, `scholara-d` and `scholara-mcp` sits next to the app. The
 bundle is ad-hoc signed, not notarized: on first launch after downloading,
@@ -199,6 +202,69 @@ right-click the app → *Open*, or run `xattr -cr /Applications/Scholara.app`.
 To build the same bundle yourself: `bash scripts/package-macos.sh <target>`
 (`aarch64-apple-darwin` or `x86_64-apple-darwin`, needs
 `SCHOLARA_PDFIUM_LIB` pointing at the folder holding `libpdfium.dylib`).
+
+### Linux ARM64 — Raspberry Pi, ARM servers and laptops
+
+Grab `scholara-v0.1.0-alpha.7-aarch64-unknown-linux-gnu.tar.gz` from the
+[releases page](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.7)
+(CLI, daemon and MCP — there is no ARM64 desktop build yet):
+
+```bash
+tar xzf scholara-v0.1.0-alpha.7-aarch64-unknown-linux-gnu.tar.gz
+cd scholara-v0.1.0-alpha.7-aarch64-unknown-linux-gnu
+./scholara --help
+```
+
+### Android — Termux (CLI + daemon on your phone)
+
+The `aarch64-linux-android` build is a Bionic binary: it runs in
+[Termux](https://termux.dev) on ARM64 Android devices (a glibc build
+cannot exec on Android at all). The desktop GPUI app does not run on
+Android — use the CLI in Termux, or the APK viewer below.
+
+```bash
+# In Termux (install it from termux.dev or F-Droid, not the Play Store):
+mkdir -p ~/scholara-bin && cd ~/scholara-bin
+curl -fLO https://github.com/Zul-Qarnain/scholara/releases/download/v0.1.0-alpha.7/scholara-v0.1.0-alpha.7-aarch64-linux-android.tar.gz
+tar xzf scholara-v0.1.0-alpha.7-aarch64-linux-android.tar.gz
+cp scholara-v0.1.0-alpha.7-aarch64-linux-android/scholara \
+   scholara-v0.1.0-alpha.7-aarch64-linux-android/scholara-d \
+   scholara-v0.1.0-alpha.7-aarch64-linux-android/scholara-mcp \
+   "$PREFIX/bin/"
+scholara --help
+```
+
+Install into `$PREFIX/bin` (Termux's own prefix), **not** `/sdcard` —
+Android makes `execve` from shared storage impossible. Two Termux
+notes: (1) there is no PDFium on Android builds, so PDF text extraction
+uses the built-in pure-Rust fallback (text yes, page images no);
+(2) Android 12+ may kill long-running background processes ("phantom
+process" limits) — keep Termux in the foreground while `scholara-d`
+runs, and exempt Termux from battery optimisation.
+
+### Android app (APK) — read-only library viewer
+
+`Scholara-android-v0.1.0-alpha.7.apk` on the
+[releases page](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.7)
+is a small native app (Java shell + the Rust `scholara-db` core over
+JNI) for ARM64 Android phones/tablets. GPUI has no Android backend
+today, so this is **not** the desktop app: it is a read-only viewer —
+browse and title-search a library, open a paper's abstract/DOI — with
+a bundled *example* library (fake placeholder papers) so it works on
+first launch. No editing, notes, PDF reader, sync or import yet; debug
+signed (there is no release keystore in CI).
+
+Install it:
+
+1. Download the APK on the phone.
+2. Allow installs from unknown sources for your browser/files app:
+   *Settings → Apps → Special app access → Install unknown apps*.
+3. Open the downloaded APK and tap **Install**. (Android may warn that
+   the app is debug-signed/unverified — that is expected for this
+   alpha; the source is here in `android/` + `crates/scholara-android`.)
+
+ARM64 (`arm64-v8a`) devices only: it will not install on x86_64
+emulators.
 
 ### From source (all platforms)
 

@@ -7,6 +7,23 @@ All notable changes to Scholara are documented here, following
 ## [Unreleased]
 
 ### Added
+- **ARM64 headless builds.** Tagged releases now attach
+  `scholara-<tag>-aarch64-unknown-linux-gnu.tar.gz` (Raspberry Pi, ARM
+  servers/laptops; built + smoke-run on a native `ubuntu-24.04-arm`
+  runner) and `scholara-<tag>-aarch64-linux-android.tar.gz`
+  (Android/Termux: Bionic target, API 24+, cross-compiled with the NDK;
+  a glibc build cannot exec on Android at all). Android builds use the
+  pure-Rust PDF text fallback (pdfium-render has no Android bindings).
+- **Android app (APK).** `Scholara-android-<tag>.apk`: a read-only
+  library viewer (Java shell + the `scholara-android` Rust JNI bridge
+  over `scholara-db`) for ARM64 Android. GPUI has no Android backend,
+  so this is not the desktop UI — browse/search titles and read
+  abstracts against the bundled example library; no editing, sync or
+  import yet, debug-signed. Built by `.github/workflows/android.yml`.
+- The `release` workflow now also runs on manual dispatch (build-only,
+  publish stays tag-gated) so target changes are validated pre-tag.
+
+### Added
 - **Windows and macOS desktop packages.** Tagged releases now attach a
   portable Windows ZIP (`Scholara-<version>-windows-x64.zip`: desktop app,
   daemon, CLI/MCP and a bundled `pdfium.dll`, no installer) and macOS app
