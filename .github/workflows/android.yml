@@ -136,32 +136,26 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Boot emulator, install, screenshot every screen
-        run: |
-          set -euo pipefail
-          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          SDM="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)"
-          yes | "$SDM" --licenses >/dev/null || true
-          "$SDM" "platform-tools" "emulator" "platforms;android-35" "system-images;android-35;google_apis;x86_64"
-          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
-          echo no | avdmanager create avd -n scholara -k "system-images;android-35;google_apis;x86_64" --force
-          emulator -avd scholara -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect &
-          adb wait-for-device
-          for i in $(seq 1 60); do
-            [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = "1" ] && break
-            sleep 5
-          done
-          adb shell getprop sys.boot_completed
-          APK="$(ls dist/Scholara-android-*.apk | head -1)"
-          adb install -r "$APK"
-          mkdir -p screenshots
-          for screen in library sidebar details add palette settings; do
-            adb shell am force-stop org.scholara.android
-            adb shell am start -n org.scholara.android/.MainActivity --es screen "$screen"
-            sleep 4
-            adb exec-out screencap -p > "screenshots/android-$screen.png"
-            ls -lh "screenshots/android-$screen.png"
-          done
-          adb shell dumpsys activity activities | grep -m1 -A2 org.scholara.android || true
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            APK="$(ls dist/Scholara-android-*.apk | head -1)"
+            adb install -r "$APK"
+            mkdir -p screenshots
+            for screen in library sidebar details add palette settings; do
+              adb shell am force-stop org.scholara.android
+              adb shell am start -n org.scholara.android/.MainActivity --es screen "$screen"
+              sleep 4
+              adb exec-out screencap -p > "screenshots/android-$screen.png"
+              ls -lh "screenshots/android-$screen.png"
+            done
+            adb shell dumpsys activity activities | grep -m1 -A2 org.scholara.android || true
       - uses: actions/upload-artifact@v4
         with:
           name: scholara-android-screenshots
