@@ -23,7 +23,8 @@
 <p align="center">
   <a href="https://github.com/Zul-Qarnain/scholara/actions/workflows/ci.yml"><img src="https://github.com/Zul-Qarnain/scholara/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/version-0.1.0--alpha.5-orange.svg" alt="0.1.0-alpha.5" />
+  <img src="https://img.shields.io/badge/version-0.1.0--alpha.6-orange.svg" alt="0.1.0-alpha.6" />
+  <a href="https://builtwithrust.com/projects/scholara"><img src="https://img.shields.io/badge/listed%20on-Built%20with%20Rust-orange.svg" alt="Listed on Built with Rust" /></a>
 </p>
 
 ![Scholara desktop app](docs/screenshots/scholara-desktop.png)
@@ -52,9 +53,11 @@ for contributors.
 | Platform | Desktop app | CLI, daemon, MCP |
 |---|---|---|
 | Linux x86-64 | AppImage | Yes |
-| Windows x86-64 | Not yet | Yes |
-| macOS (Apple Silicon) | Not yet | Yes |
-| macOS (Intel x86-64) | Not yet | Yes (from the next tagged release) |
+| Windows x86-64 | Portable ZIP (bundled PDFium) | Yes |
+| macOS (Apple Silicon) | `Scholara.app` ZIP (ad-hoc signed) | Yes |
+| macOS (Intel x86-64) | `Scholara.app` ZIP (ad-hoc signed) | Yes |
+
+Scholara is listed on [Built with Rust](https://builtwithrust.com/projects/scholara).
 
 MCP tools: `search_library`, `search_full_text`, `get_item`, `get_paper` (alias), `add_paper` (full rich metadata), `get_citation_graph`, `citation_graph` (alias; related-item and duplicate-group edges — Scholara stores no extracted reference lists, so it never invents citations), `export_bibliography`, `compare_papers`, `get_paper_chunks`, `create_annotation`, `format_citation`. `get_item`/`get_paper` also return related items, attachments and an annotations summary.
 
@@ -130,12 +133,12 @@ Full rules in [`AGENTS.md`](AGENTS.md), specs in [`docs/specs/`](docs/specs/).
 
 ### Linux — AppImage (recommended)
 
-Grab [`Scholara-0.1.0-alpha.5-x86_64.AppImage`](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.5)
+Grab [`Scholara-0.1.0-alpha.6-x86_64.AppImage`](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.6)
 from the [releases page](https://github.com/Zul-Qarnain/scholara/releases):
 
 ```bash
-chmod +x Scholara-0.1.0-alpha.5-x86_64.AppImage
-./Scholara-0.1.0-alpha.5-x86_64.AppImage
+chmod +x Scholara-0.1.0-alpha.6-x86_64.AppImage
+./Scholara-0.1.0-alpha.6-x86_64.AppImage
 ```
 
 It runs on any modern x86-64 Linux — Arch, Ubuntu, Fedora, Debian, openSUSE —
@@ -157,13 +160,13 @@ screenshots and packages the AppImage as an artifact.
 To install it into your menu:
 
 ```bash
-sudo mv Scholara-0.1.0-alpha.5-x86_64.AppImage /opt/scholara.AppImage
+sudo mv Scholara-0.1.0-alpha.6-x86_64.AppImage /opt/scholara.AppImage
 sudo ln -s /opt/scholara.AppImage /usr/local/bin/scholara
 
 # The desktop entry lives inside the image; copy it out to register it.
 mkdir -p ~/.local/share/applications ~/.local/share/icons/hicolor/512x512/apps
 cp /opt/scholara.AppDir/scholara.desktop ~/.local/share/applications/ 2>/dev/null || \
-  (cd /tmp && ./Scholara-0.1.0-alpha.5-x86_64.AppImage --appimage-extract >/dev/null && \
+  (cd /tmp && ./Scholara-0.1.0-alpha.6-x86_64.AppImage --appimage-extract >/dev/null && \
    cp /tmp/squashfs-root/scholara.desktop ~/.local/share/applications/ && \
    cp /tmp/squashfs-root/scholara.png ~/.local/share/icons/hicolor/512x512/apps/scholara.png)
 ```
@@ -171,11 +174,39 @@ cp /opt/scholara.AppDir/scholara.desktop ~/.local/share/applications/ 2>/dev/nul
 Your library lives in `~/.local/share/scholara/library.sqlite`, and the
 daemon is copied to `~/.local/share/scholara/bin/scholara-d` on first run.
 
+### Windows — portable ZIP
+
+Grab `Scholara-0.1.0-alpha.6-windows-x64.zip` from the
+[releases page](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.6),
+unzip it anywhere, and run `scholara-desktop.exe`. No installer and no
+system packages: the daemon, the CLI (`scholara.exe`, `scholara-mcp.exe`)
+and `pdfium.dll` are in the same folder. The ZIP is unsigned, so Windows
+SmartScreen may warn on first run — choose *More info → Run anyway*.
+
+To build the same ZIP yourself: `scripts/package-windows.ps1` (PowerShell,
+needs `SCHOLARA_PDFIUM_LIB` pointing at the folder holding `pdfium.dll`).
+
+### macOS — app bundle (Apple Silicon and Intel)
+
+Grab `Scholara-0.1.0-alpha.6-macos-arm64.zip` (Apple Silicon) or
+`Scholara-0.1.0-alpha.6-macos-x86_64.zip` (Intel) from the
+[releases page](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.6),
+unzip, and drag `Scholara.app` to `/Applications`. A `cli/` folder with
+`scholara`, `scholara-d` and `scholara-mcp` sits next to the app. The
+bundle is ad-hoc signed, not notarized: on first launch after downloading,
+right-click the app → *Open*, or run `xattr -cr /Applications/Scholara.app`.
+
+To build the same bundle yourself: `bash scripts/package-macos.sh <target>`
+(`aarch64-apple-darwin` or `x86_64-apple-darwin`, needs
+`SCHOLARA_PDFIUM_LIB` pointing at the folder holding `libpdfium.dylib`).
+
 ### From source (all platforms)
 
 **Prerequisites:** Rust 1.85+ (`rustup`), C compiler, Git, and the
 [PDFium](https://github.com/bblanchon/pdfium-binaries) shared library
-(`libpdfium.so`) — the PDF reader links against it at run time.
+(`libpdfium.so` on Linux, `pdfium.dll` on Windows, `libpdfium.dylib` on
+macOS) — the PDF reader links against it at run time. The packaged builds
+find it next to the executable, so this only matters for source builds.
 
 ```bash
 git clone https://github.com/Zul-Qarnain/scholara.git
@@ -195,6 +226,8 @@ Binaries land in `target/release/`: `scholara-desktop`, `scholara-d`,
 Run it:
 
 ```bash
+# Linux source builds: point the loader at the PDFium lib folder.
+# Packaged builds on every OS find PDFium next to the executable.
 export LD_LIBRARY_PATH=/path/to/pdfium/lib:$LD_LIBRARY_PATH
 ./target/release/scholara-desktop --db ~/library.sqlite
 ```
@@ -398,7 +431,9 @@ just verify-all        # the above + the GPUI desktop build
 CI runs the headless gate on **ubuntu, windows and macos** for every push to
 `main`, and a second workflow builds the GPUI desktop app on ubuntu: it
 lints `scholara-ui`, builds it, runs the real window under Xvfb and uploads
-screenshots, then packages the AppImage.
+screenshots, then packages the AppImage. On tagged releases (or manual
+dispatch) it also builds the Windows desktop ZIP and the macOS bundles
+(Apple Silicon and Intel) and attaches every package to the release.
 
 ---
 
@@ -425,11 +460,11 @@ compared with Zotero, with good first areas marked.
 This is an **alpha**, not production software:
 
 - PDFium is a run-time shared library, not vendored into the source tree
-  (it *is* bundled in the AppImage).
-- No `#[gpui::test]` coverage for `crates/scholara-ui`: the window is built,
-  linted and smoke-tested under Xvfb by the `desktop` workflow, and the
-  theme/logo/settings helpers have unit tests, but there is still no
-  automated test of the window's behaviour.
+  (it *is* bundled in the AppImage, the Windows ZIP and the macOS `.app`).
+- The `#[gpui::test]` window tests (#15) cover opening the window on a
+  seeded library, the command palette and the delete-confirmation dialog;
+  interactive flows beyond those are still exercised mainly by the Xvfb
+  smoke test in the `desktop` workflow.
 - Duplicate detection groups by DOI and by normalised title; it does not yet
   compare author lists or publication years.
 - The similarity search uses deterministic feature-hashed embeddings (384-dim
@@ -454,7 +489,8 @@ This is an **alpha**, not production software:
 
 Roadmap order: neural embeddings →
 plugin support. GitHub Releases publishing is done: a tagged build attaches
-the AppImage to the release automatically. Tracked in
+the AppImage, the Windows desktop ZIP, the macOS bundles and the CLI/daemon/MCP
+tarballs automatically. Tracked in
 [`CHANGELOG.md`](CHANGELOG.md) and the specs.
 
 ---

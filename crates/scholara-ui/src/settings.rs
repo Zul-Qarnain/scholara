@@ -152,28 +152,76 @@ impl SyncTransport {
 
 /// The file the settings live in.
 ///
-/// `$XDG_CONFIG_HOME/scholara/settings.json`, falling back to
-/// `~/.config/scholara/settings.json`.
+/// `$XDG_CONFIG_HOME/scholara/settings.json` when that variable is set
+/// (honoured on every platform so tests can isolate the settings); otherwise
+/// `%APPDATA%\scholara\settings.json` on Windows,
+/// `~/Library/Application Support/scholara/settings.json` on macOS, and
+/// `~/.config/scholara/settings.json` on Linux and the BSDs.
 pub fn config_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| {
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."));
-            home.join(".config")
-        });
+    {
+        return xdg.join("scholara").join("settings.json");
+    }
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|home| PathBuf::from(home).join("AppData").join("Roaming"))
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let base = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".config"))
+        .unwrap_or_else(|| PathBuf::from("."));
     base.join("scholara").join("settings.json")
+}
+
+/// Where pre-alpha.6 builds put the settings on every platform:
+/// `~/.config/scholara/settings.json`. Kept so `load` can adopt an
+/// existing file when the platform path above first appears (macOS/
+/// Windows), instead of silently orphaning the user's preferences.
+fn legacy_config_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".config")
+                .join("scholara")
+                .join("settings.json")
+        })
 }
 
 /// Read the settings.
 ///
 /// A missing or unreadable file is not an error: the app simply starts with
 /// the defaults. Preferences are never worth refusing to start over.
+///
+/// When the platform-default file does not exist yet but a pre-alpha.6
+/// `~/.config/…` file does, that file is adopted (copied over once) so
+/// macOS/Windows users keep their settings across the move.
 pub fn load() -> Settings {
     let path = config_path();
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let text = std::fs::read_to_string(&path).ok().or_else(|| {
+        let legacy = legacy_config_path()?;
+        let text = std::fs::read_to_string(&legacy).ok()?;
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, &text);
+        Some(text)
+    });
+    let Some(text) = text else {
         return Settings::default();
     };
     match serde_json::from_str::<Settings>(&text) {

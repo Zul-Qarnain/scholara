@@ -22,11 +22,7 @@ fn usage() -> ! {
 }
 
 fn default_socket() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        return PathBuf::from(dir).join("scholara.sock");
-    }
-    let user = std::env::var("USER").unwrap_or_else(|_| "0".into());
-    PathBuf::from(format!("/tmp/scholara-{user}.sock"))
+    scholara_ipc::default_socket_path()
 }
 
 #[tokio::main]

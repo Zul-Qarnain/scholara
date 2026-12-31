@@ -6,6 +6,45 @@ All notable changes to Scholara are documented here, following
 
 ## [Unreleased]
 
+### Added
+- **Windows and macOS desktop packages.** Tagged releases now attach a
+  portable Windows ZIP (`Scholara-<version>-windows-x64.zip`: desktop app,
+  daemon, CLI/MCP and a bundled `pdfium.dll`, no installer) and macOS app
+  bundles for Apple Silicon and Intel (`Scholara-<version>-macos-<arch>.zip`:
+  ad-hoc-signed `Scholara.app` with sibling daemon and `libpdfium.dylib`,
+  plus a `cli/` folder), built by new `windows-desktop`/`macos-desktop`
+  jobs in the `desktop` workflow via `scripts/package-windows.ps1` and
+  `scripts/package-macos.sh`. The `desktop` release job publishes all
+  packages (AppImage + Windows + macOS) to the GitHub release.
+
+### Fixed
+- **Unified IPC socket resolution.** All socket defaults now route through
+  `scholara_ipc::default_socket_path` (XDG_RUNTIME_DIR → user temp dir),
+  and `scholara_ipc::is_listening` probes the real platform endpoint
+  (Unix socket / Windows named pipe) instead of the old always-true
+  non-Unix stub — the desktop app now correctly detects a listening
+  daemon on Windows.
+- **Platform-correct settings paths.** `settings.json` lives in
+  `%APPDATA%\scholara` on Windows and `~/Library/Application Support/scholara`
+  on macOS (honouring `XDG_CONFIG_HOME` everywhere), instead of the
+  Unix-only `~/.config` fallback.
+- **PDFium next to the executable.** The PDF backend now tries the
+  sibling `pdfium[.dll]`/`libpdfium.dylib` in the executable's own folder
+  before the system search path, so the Windows/macOS bundles (and any
+  portable folder) just work with no environment variable.
+- **No console flash on Windows.** Release builds of the desktop app set
+  `windows_subsystem = "windows"` and spawn the daemon with
+  `CREATE_NO_WINDOW`; debug builds keep the console for logs.
+- **Windows CI green on all three OSes.** The multi-tag filter test no
+  longer assumes ULID ids preserve insertion order (#37) and the CLI runs
+  PDF ingestion on a large-stack thread so a non-PDF `--pdf` input cannot
+  overflow the Windows stack (#38).
+
+### Docs
+- Listed on [Built with Rust](https://builtwithrust.com/projects/scholara);
+  the README platform table now shows Windows/macOS desktop packages and
+  gains per-OS install instructions.
+
 ### Fixed
 - **Desktop polish (issues #13, #14, #16, #17).** Moving a paper to
   the trash now asks first — from the inspector and from the

@@ -15,17 +15,13 @@ struct Args {
     /// Library database path.
     #[arg(long, default_value = "./library.sqlite")]
     db: PathBuf,
-    /// Socket path (default: $XDG_RUNTIME_DIR/scholara.sock or /tmp).
+    /// Socket path (default: platform socket, see `scholara_ipc::default_socket_path`).
     #[arg(long)]
     socket: Option<PathBuf>,
 }
 
 fn default_socket() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        return PathBuf::from(dir).join("scholara.sock");
-    }
-    let user = std::env::var("USER").unwrap_or_else(|_| "0".into());
-    PathBuf::from(format!("/tmp/scholara-{user}.sock"))
+    scholara_ipc::default_socket_path()
 }
 
 fn main() {

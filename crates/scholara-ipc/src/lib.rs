@@ -1400,6 +1400,61 @@ async fn sync_test_frame(req: &RpcRequest) -> Result<Vec<u8>, IpcError> {
     })
 }
 
+/// The default IPC endpoint path for this device.
+///
+/// Unix: `$XDG_RUNTIME_DIR/scholara.sock`, or a per-user file under the
+/// system temp directory. Windows: a path whose file stem becomes the
+/// named pipe (`scholara-<user>.sock` under the temp directory).
+pub fn default_socket_path() -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        return PathBuf::from(dir).join("scholara.sock");
+    }
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "0".into());
+    // A domain-qualified Windows user (`DOMAIN\name`) would otherwise put
+    // a bogus folder in the path; the pipe name only ever uses the stem,
+    // but keep the path itself sane.
+    let user = user.rsplit('\\').next().unwrap_or(&user);
+    // Unix keeps the historical `/tmp` fallback on purpose: the macOS
+    // `$TMPDIR` differs between a GUI login and SSH, and if the client and
+    // the daemon resolved different socket paths the client would spawn a
+    // SECOND `scholara-d` — two read-write opens of one library, breaking
+    // single-writer discipline. Windows is immune (named pipes are keyed
+    // by stem only), so only there does the temp dir matter.
+    #[cfg(unix)]
+    let dir = PathBuf::from("/tmp");
+    #[cfg(not(unix))]
+    let dir = std::env::temp_dir();
+    dir.join(format!("scholara-{user}.sock"))
+}
+
+/// Whether a daemon is accepting connections on `sock`.
+///
+/// Works for Unix domain sockets and Windows named pipes alike: it opens a
+/// real connection, so a stale Unix socket file reads as not listening and
+/// the named pipe on Windows is probed through the same endpoint mapping
+/// the client uses.
+///
+/// Synchronous-only: it builds (and blocks on) its own current-thread
+/// runtime, so it must never be called from inside a Tokio runtime. The
+/// desktop app calls it before GPUI starts; that is the intended use.
+pub fn is_listening(sock: &Path) -> bool {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return false;
+    };
+    rt.block_on(async {
+        matches!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), Client::connect(sock))
+                .await,
+            Ok(Ok(_))
+        )
+    })
+}
+
 /// Platform endpoint for a socket path: filesystem socket on Unix, named
 /// pipe derived from the file stem on Windows.
 fn endpoint_name(sock: &Path) -> std::io::Result<Name<'_>> {

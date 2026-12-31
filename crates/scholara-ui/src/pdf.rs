@@ -1634,11 +1634,7 @@ async fn load_annotations(socket: &Path, item_id: &str) -> Result<Vec<Annotation
 ///
 /// The desktop binary uses the same path to find (and to start) the daemon.
 pub fn socket_path() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        return PathBuf::from(dir).join("scholara.sock");
-    }
-    let user = std::env::var("USER").unwrap_or_else(|_| "0".into());
-    PathBuf::from(format!("/tmp/scholara-{user}.sock"))
+    scholara_ipc::default_socket_path()
 }
 
 /// Unix millis.

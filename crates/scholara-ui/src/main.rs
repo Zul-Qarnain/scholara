@@ -7,6 +7,10 @@
 //! The app opens the library READ-ONLY; `scholara-d` remains the single writer
 //! and is started automatically when nobody is listening on its socket.
 
+// A release build on Windows is a GUI app: no console window pops up behind
+// the desktop window. Debug builds keep the console for logs and panics.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -145,6 +149,16 @@ fn ensure_daemon(db_path: &Path) -> Option<String> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    // Windows: scholara-d is a console binary, and the desktop app is a GUI
+    // (release builds set `windows_subsystem = "windows"` above), so spawning
+    // it normally would flash a console window behind the app. CREATE_NO_WINDOW
+    // keeps the daemon invisible; its stdio is already nulled.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
 
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -181,20 +195,11 @@ fn ensure_daemon(db_path: &Path) -> Option<String> {
 /// Whether a daemon is listening on the socket.
 ///
 /// The socket file can be left behind by a daemon that died, so the
-/// connection is what decides.
+/// connection is what decides. The IPC client maps the path to the
+/// platform endpoint (Unix socket, Windows named pipe), so the same probe
+/// works on every desktop OS.
 fn daemon_is_listening(socket: &Path) -> bool {
-    if !socket.exists() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        std::os::unix::net::UnixStream::connect(socket).is_ok()
-    }
-    #[cfg(not(unix))]
-    {
-        // Windows uses a named pipe, which has no file to stat.
-        true
-    }
+    scholara_ipc::is_listening(socket)
 }
 
 /// The `scholara-d` binary to start.

@@ -744,6 +744,20 @@ pub mod pdfium_backend {
                         return Ok(Pdfium::new(bindings));
                     }
                 }
+                // Packaged Windows and macOS builds ship the shared library
+                // next to the executable (the AppImage sets the env var and
+                // keeps it outside the mount). Try the sibling before the
+                // system search path so a self-contained bundle just works.
+                if let Ok(exe) = std::env::current_exe()
+                    && let Some(dir) = exe.parent()
+                {
+                    let sibling = Pdfium::pdfium_platform_library_name_at_path(dir);
+                    if sibling.is_file()
+                        && let Ok(bindings) = Pdfium::bind_to_library(&sibling)
+                    {
+                        return Ok(Pdfium::new(bindings));
+                    }
+                }
                 Pdfium::bind_to_system_library()
                     .map(Pdfium::new)
                     .map_err(|e| e.to_string())

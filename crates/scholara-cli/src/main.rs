@@ -47,7 +47,7 @@ struct Cli {
 enum Cmd {
     /// Run the IPC daemon in the foreground (same as `scholara-d`).
     Serve {
-        /// Socket path (default: $XDG_RUNTIME_DIR/scholara.sock or /tmp).
+        /// Socket path (default: platform socket, see `scholara_ipc::default_socket_path`).
         #[arg(long)]
         socket: Option<PathBuf>,
     },
@@ -1167,11 +1167,7 @@ fn now_ms() -> i64 {
 }
 
 fn default_socket() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        return PathBuf::from(dir).join("scholara.sock");
-    }
-    let user = std::env::var("USER").unwrap_or_else(|_| "0".into());
-    PathBuf::from(format!("/tmp/scholara-{user}.sock"))
+    scholara_ipc::default_socket_path()
 }
 
 /// Connect to the running daemon, with an actionable error when it is down.

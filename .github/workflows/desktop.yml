@@ -1,7 +1,9 @@
 name: desktop
 
-# The desktop app (GPUI) is a Linux-first, native window. It is built and
-# smoke-tested here on every push to `main`, and packaged as an AppImage.
+# The desktop app (GPUI) is built and smoke-tested here on every push to
+# `main`, and packaged as a Linux AppImage on every run. Windows and macOS
+# desktop packages are built on tagged releases (and manual dispatches, which
+# is how a packaging change is validated before tagging).
 #
 # The Codespace used to do this job; GitHub Actions does it now, so the
 # pipeline no longer depends on a machine that can be shut down.
@@ -177,9 +179,123 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  windows-desktop:
+    name: package the Windows desktop ZIP
+    # GPUI builds on Windows/macOS are the expensive part, so they run only
+    # where their output ships: tagged releases and manual dispatches
+    # (dispatch is also how a change is validated before tagging).
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+
+      - name: Fetch PDFium
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:GITHUB_WORKSPACE ".pdfium"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          curl.exe -fsSL -o pdfium-win.tgz https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-windows-x64.tgz
+          tar xzf pdfium-win.tgz -C $dir
+          $found = Get-ChildItem -Recurse $dir -Filter pdfium.dll | Select-Object -First 1
+          if (-not $found) { throw "pdfium.dll is not in the archive" }
+          "SCHOLARA_PDFIUM_LIB=$($found.DirectoryName)" >> $env:GITHUB_ENV
+          Write-Host "PDFium: $($found.FullName)"
+
+      - name: Clippy (the desktop crate on Windows)
+        run: cargo clippy -p scholara-ui --all-targets -- -D warnings
+
+      - name: Package
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scholara-windows-desktop
+          path: dist/Scholara-*-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  macos-desktop:
+    name: package the macOS desktop (${{ matrix.target }})
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Intel Macs are cross-compiled on the Apple Silicon runner
+          # (GitHub's Intel runners are retired), like the CLI release.
+          - target: aarch64-apple-darwin
+            arch: arm64
+            pdfium: pdfium-mac-arm64.tgz
+          - target: x86_64-apple-darwin
+            arch: x86_64
+            pdfium: pdfium-mac-x64.tgz
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+
+      - name: Fetch PDFium
+        run: |
+          set -euo pipefail
+          mkdir -p "$PDFIUM_DIR"
+          curl -fsSL -o /tmp/pdfium.tgz \
+            "https://github.com/bblanchon/pdfium-binaries/releases/latest/download/${{ matrix.pdfium }}"
+          tar xzf /tmp/pdfium.tgz -C "$PDFIUM_DIR"
+          FOUND="$(find "$PDFIUM_DIR" -name 'libpdfium.dylib' | head -1)"
+          if [ -z "$FOUND" ]; then
+            echo "libpdfium.dylib is not in the archive" >&2
+            exit 1
+          fi
+          echo "SCHOLARA_PDFIUM_LIB=$(dirname "$FOUND")" >> "$GITHUB_ENV"
+          echo "PDFium: $FOUND"
+          lipo -info "$FOUND"
+
+      - name: Clippy (the desktop crate, native arch)
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: cargo clippy -p scholara-ui --all-targets -- -D warnings
+
+      - name: Package
+        run: bash scripts/package-macos.sh ${{ matrix.target }} dist
+        env:
+          SCHOLARA_PDFIUM_LIB: ${{ env.SCHOLARA_PDFIUM_LIB }}
+
+      - name: Check the bundle
+        run: |
+          set -euo pipefail
+          PKG="$(ls -d dist/Scholara-*-macos-*)"
+          test -x "$PKG/Scholara.app/Contents/MacOS/scholara-desktop"
+          test -x "$PKG/Scholara.app/Contents/MacOS/scholara-d"
+          test -f "$PKG/Scholara.app/Contents/MacOS/libpdfium.dylib"
+          lipo -info "$PKG/Scholara.app/Contents/MacOS/scholara-desktop"
+          lipo -info "$PKG/Scholara.app/Contents/MacOS/libpdfium.dylib"
+          ls -lh dist/Scholara-*-macos-*.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scholara-macos-${{ matrix.arch }}
+          path: dist/Scholara-*-macos-*.zip
+          if-no-files-found: error
+          retention-days: 30
+
   release:
-    name: publish the AppImage
-    needs: appimage
+    name: publish the desktop packages
+    needs: [appimage, windows-desktop, macos-desktop]
     # Only a tagged build is published: a push to `main` must not replace
     # the asset of a release that people have already downloaded.
     if: startsWith(github.ref, 'refs/tags/v')
@@ -192,7 +308,22 @@ jobs:
           name: scholara-appimage
           path: dist
 
-      - name: Attach the image to the release
+      - uses: actions/download-artifact@v4
+        with:
+          name: scholara-windows-desktop
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: scholara-macos-arm64
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: scholara-macos-x86_64
+          path: dist
+
+      - name: Attach the packages to the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
@@ -202,13 +333,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          IMAGE="$(realpath "$(ls dist/Scholara-*.AppImage)")"
-          ls -lh "$IMAGE"
+          ls -lh dist/Scholara-*.AppImage dist/Scholara-*-windows-x64.zip dist/Scholara-*-macos-*.zip
           # The release may already exist -- a rebuild of the same tag then
-          # replaces the asset instead of failing.
+          # replaces the assets instead of failing.
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" "$IMAGE" --title "$TAG" --generate-notes
+            gh release create "$TAG" dist/Scholara-*.AppImage dist/Scholara-*-windows-x64.zip dist/Scholara-*-macos-*.zip --title "$TAG" --generate-notes
           else
-            gh release upload "$TAG" "$IMAGE" --clobber
+            gh release upload "$TAG" dist/Scholara-*.AppImage dist/Scholara-*-windows-x64.zip dist/Scholara-*-macos-*.zip --clobber
           fi
           echo "published to $TAG"
