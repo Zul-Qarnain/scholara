@@ -161,11 +161,14 @@ struct TopBar: View {
                     .font(.system(size: 16, weight: .bold))
                     .foregroundColor(palette.text)
                     .lineLimit(1)
-                Text("v0.1.0-alpha.8 · local-first · \(themeLabel)")
+                Text("v0.1.0-alpha.8")
                     .font(.system(size: 9))
                     .foregroundColor(palette.textMuted)
                     .lineLimit(1)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text("local-first · \(themeLabel)")
+                    .font(.system(size: 9))
+                    .foregroundColor(palette.textMuted)
+                    .lineLimit(1)
             }
             .frame(width: 96, alignment: .leading)
 
