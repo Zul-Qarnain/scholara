@@ -54,7 +54,7 @@ impl LibraryNativeInterface for LibraryAPI {
             usize::try_from(limit.max(1)).unwrap_or(50),
             non_empty(&query),
         );
-        Ok(JString::from_str(env, &json)?)
+        JString::from_str(env, &json)
     }
 
     fn native_get_item<'local>(
@@ -64,7 +64,7 @@ impl LibraryNativeInterface for LibraryAPI {
         id: JString<'local>,
     ) -> Result<JString<'local>, Self::Error> {
         let json = get_item_json(&jstring(env, &db_path), &jstring(env, &id));
-        Ok(JString::from_str(env, &json)?)
+        JString::from_str(env, &json)
     }
 }
 
