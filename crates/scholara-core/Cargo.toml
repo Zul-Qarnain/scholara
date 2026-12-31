@@ -7,7 +7,6 @@ license.workspace = true
 [dependencies]
 scholara-ai = { path = "../scholara-ai" }
 scholara-db = { path = "../scholara-db" }
-scholara-pdf = { path = "../scholara-pdf" }
 scholara-ingest = { path = "../scholara-ingest" }
 scholara-models = { path = "../scholara-models" }
 scholara-sync = { path = "../scholara-sync" }
@@ -17,3 +16,12 @@ ulid = { workspace = true }
 reqwest = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+scholara-pdf = { path = "../scholara-pdf" }
+
+# pdfium-render ships no Android bindings, so Android headless builds use
+# scholara-pdf's pure-Rust fallback (text extraction/indexing, no
+# rasterising) instead of the PDFium backend.
+[target.'cfg(target_os = "android")'.dependencies]
+scholara-pdf = { path = "../scholara-pdf", default-features = false }

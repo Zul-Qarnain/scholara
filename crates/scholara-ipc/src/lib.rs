@@ -1421,10 +1421,13 @@ pub fn default_socket_path() -> PathBuf {
     // the daemon resolved different socket paths the client would spawn a
     // SECOND `scholara-d` — two read-write opens of one library, breaking
     // single-writer discipline. Windows is immune (named pipes are keyed
-    // by stem only), so only there does the temp dir matter.
-    #[cfg(unix)]
+    // by stem only), so only there does the temp dir matter. Android is
+    // the exception in the other direction: there is no `/tmp`, and Termux
+    // sets `$TMPDIR` (`$PREFIX/tmp`) consistently for every process it
+    // launches, so the temp dir is the consistent choice there.
+    #[cfg(all(unix, not(target_os = "android")))]
     let dir = PathBuf::from("/tmp");
-    #[cfg(not(unix))]
+    #[cfg(not(all(unix, not(target_os = "android"))))]
     let dir = std::env::temp_dir();
     dir.join(format!("scholara-{user}.sock"))
 }
