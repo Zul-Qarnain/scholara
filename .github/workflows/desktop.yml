@@ -201,7 +201,7 @@ jobs:
         run: |
           $dir = Join-Path $env:GITHUB_WORKSPACE ".pdfium"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          curl.exe -fsSL -o pdfium-win.tgz https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-windows-x64.tgz
+          curl.exe -fsSL -o pdfium-win.tgz https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz
           tar xzf pdfium-win.tgz -C $dir
           $found = Get-ChildItem -Recurse $dir -Filter pdfium.dll | Select-Object -First 1
           if (-not $found) { throw "pdfium.dll is not in the archive" }
@@ -278,7 +278,7 @@ jobs:
       - name: Check the bundle
         run: |
           set -euo pipefail
-          PKG="$(ls -d dist/Scholara-*-macos-*)"
+          PKG="$(ls -d dist/Scholara-*-macos-*/)"; PKG="${PKG%/}"
           test -x "$PKG/Scholara.app/Contents/MacOS/scholara-desktop"
           test -x "$PKG/Scholara.app/Contents/MacOS/scholara-d"
           test -f "$PKG/Scholara.app/Contents/MacOS/libpdfium.dylib"

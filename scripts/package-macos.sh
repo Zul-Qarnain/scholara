@@ -37,7 +37,10 @@ say() { printf '\n==> %s\n' "$*"; }
 
 # ---------------------------------------------------------------- build ----
 say "Building release binaries for $TARGET"
-cargo build --release --locked --target "$TARGET" \
+# No --locked: the lockfile was generated on Linux/ARM, and the Intel cross
+# build legitimately needs target-specific crates it does not mention yet
+# (cargo refuses with --locked instead of resolving them).
+cargo build --release --target "$TARGET" \
   -p scholara-ui -p scholara-cli -p scholara-mcp
 
 # ----------------------------------------------------------------- pdfium ---
