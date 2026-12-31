@@ -45,10 +45,16 @@ jobs:
             echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
             export ANDROID_HOME=/usr/local/lib/android/sdk
           fi
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          SDM="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)"
+          if [ -z "$SDM" ]; then
+            echo "sdkmanager not found under $ANDROID_HOME/cmdline-tools" >&2
+            find "$ANDROID_HOME" -maxdepth 3 | head -20 >&2
+            exit 1
+          fi
+          yes | "$SDM" --licenses >/dev/null || true
+          "$SDM" "platforms;android-35" "build-tools;35.0.0"
           if [ ! -d "$ANDROID_HOME/ndk" ] || [ -z "$(ls -A "$ANDROID_HOME/ndk")" ]; then
-            sdkmanager "ndk;27.2.12479018"
+            "$SDM" "ndk;27.2.12479018"
           fi
           ls "$ANDROID_HOME/ndk"
 
