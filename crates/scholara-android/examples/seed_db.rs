@@ -20,25 +20,28 @@ fn now_millis() -> i64 {
         .unwrap_or(1_700_000_000_000)
 }
 
-fn example(
-    db: &mut LibraryDb,
+struct SeedPaper {
     item_type: ItemType,
-    title: &str,
-    date: &str,
+    title: &'static str,
+    date: &'static str,
     year: i32,
-    venue: &str,
-    authors: &[(&str, &str)],
-    summary: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut item = Item::new(item_type, title, now_millis())?;
-    item.date = Some(date.to_string());
-    item.year = Some(year);
-    item.container_title = Some(venue.to_string());
+    venue: &'static str,
+    authors: &'static [(&'static str, &'static str)],
+    summary: &'static str,
+}
+
+fn example(db: &mut LibraryDb, paper: &SeedPaper) -> Result<(), Box<dyn std::error::Error>> {
+    let mut item = Item::new(paper.item_type.clone(), paper.title, now_millis())?;
+    item.date = Some(paper.date.to_string());
+    item.year = Some(paper.year);
+    item.container_title = Some(paper.venue.to_string());
     item.abstract_text = Some(format!(
         "Fake example record bundled with the Scholara Android app so the \
-         library screen is not empty on first launch. {summary}"
+         library screen is not empty on first launch. {}",
+        paper.summary
     ));
-    item.creators = authors
+    item.creators = paper
+        .authors
         .iter()
         .map(|(given, family)| Creator {
             id: Ulid::new().to_string(),
@@ -60,33 +63,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     example(
         &mut db,
-        ItemType::JournalArticle,
+        &SeedPaper {
+            item_type: ItemType::JournalArticle,
         "Example Paper Alpha: Getting Started with Scholara",
         "2024",
         2024,
         "Journal of Example Studies",
         &[("Ada", "Example"), ("Alan", "Sample")],
         "Explains, in invented terms, what a local-first reference manager does.",
+        },
     )?;
     example(
         &mut db,
-        ItemType::ConferencePaper,
+        &SeedPaper {
+            item_type: ItemType::ConferencePaper,
         "Example Paper Beta: Syncing a Library Between Devices",
         "2025",
         2025,
         "Proceedings of the Imaginary Systems Conference",
         &[("Grace", "Placeholder")],
         "An invented walkthrough of folder-based group sync.",
+        },
     )?;
     example(
         &mut db,
-        ItemType::Book,
+        &SeedPaper {
+            item_type: ItemType::Book,
         "Example Book Gamma: A Field Guide to Personal Libraries",
         "2023",
         2023,
         "Example Press",
         &[("Edsger", "Mockauthor")],
         "A made-up book about organising papers, included as a third example.",
+        },
     )?;
 
     // Dropping the only connection checkpoints the WAL into the main file.
