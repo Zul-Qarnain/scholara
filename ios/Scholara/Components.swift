@@ -38,7 +38,7 @@ struct BarButton: View {
                 .foregroundColor(palette.text)
                 .lineLimit(1)
                 .fixedSize()
-                .padding(.horizontal, 7)
+                .padding(.horizontal, 6)
                 .padding(.vertical, 8)
                 .background(palette.buttonBg)
                 .cornerRadius(8)
@@ -162,12 +162,12 @@ struct TopBar: View {
                     .foregroundColor(palette.text)
                     .lineLimit(1)
                 Text("v0.1.0-alpha.8 · local-first · \(themeLabel)")
-                    .font(.system(size: 10))
+                    .font(.system(size: 9))
                     .foregroundColor(palette.textMuted)
-                    .lineLimit(2)
+                    .lineLimit(1)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(width: 74, alignment: .leading)
+            .frame(width: 96, alignment: .leading)
 
             Spacer(minLength: 0)
 
