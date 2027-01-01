@@ -54,6 +54,7 @@ struct ContentView: View {
 
             ZStack(alignment: .top) {
                 VStack(spacing: 0) {
+                    palette.barBg.frame(height: max(geometry.safeAreaInsets.top, 54))
                     TopBar(
                         palette: palette,
                         width: width,
@@ -135,6 +136,7 @@ struct ContentView: View {
                     )
                 }
                 .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
+                .background(palette.appBg)
 
                 // Edge-swipe affordance (left 24pt strip).
                 if !permanentDrawer, !showSidebar {
