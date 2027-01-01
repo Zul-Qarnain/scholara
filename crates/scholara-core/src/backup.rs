@@ -587,14 +587,26 @@ fn install_file(src: &Path, dest: &Path) -> Result<(), BackupError> {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = dest.with_extension(format!("restore-tmp-{}", std::process::id()));
-    std::fs::copy(src, &tmp)?;
+    std::fs::copy(src, &tmp).map_err(|e| {
+        BackupError::Io(std::io::Error::new(
+            e.kind(),
+            format!("copy {} -> {}: {e}", src.display(), tmp.display()),
+        ))
+    })?;
     {
         let file = std::fs::File::open(&tmp)?;
         file.sync_all()?;
     }
-    rename_over(&tmp, dest).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })?;
+    rename_over(&tmp, dest)
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+        .map_err(|e| {
+            BackupError::Io(std::io::Error::new(
+                e.kind(),
+                format!("install {} -> {}: {e}", tmp.display(), dest.display()),
+            ))
+        })?;
     Ok(())
 }
 
