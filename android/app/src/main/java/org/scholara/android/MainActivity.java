@@ -1196,6 +1196,8 @@ public class MainActivity extends Activity
                 - Ui.dp(this, 14 + 14 + 48 + 10);
         if (title.getPaint().measureText(titleText) > titleWidthPx) {
             title.setMinLines(2);
+            title.setMinimumHeight(
+                    (int) (title.getTextSize() * 2.75f) + Ui.dp(this, 4));
         }
         titleRow.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
