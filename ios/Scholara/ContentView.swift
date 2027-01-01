@@ -53,8 +53,6 @@ struct ContentView: View {
             let widePanes = width >= 840
 
             ZStack(alignment: .top) {
-                palette.appBg.ignoresSafeArea()
-
                 VStack(spacing: 0) {
                     TopBar(
                         palette: palette,
@@ -136,7 +134,6 @@ struct ContentView: View {
                         onSettings: { screen = .settings }
                     )
                 }
-                .padding(.top, geometry.safeAreaInsets.top)
                 .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
 
                 // Edge-swipe affordance (left 24pt strip).
