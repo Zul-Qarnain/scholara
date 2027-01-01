@@ -4,6 +4,40 @@ All notable changes to Scholara are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-alpha.10] — 2027-01-01
+
+### Fixed
+- **Mobile black bars gone (Android + iOS).** The window is painted the
+  theme colour edge-to-edge and the status/navigation bars are tinted
+  to match (Midnight and Parchment alike), with the shell kept inside
+  the safe area — no more black shade above the top bar or below the
+  bottom navigation on a real phone.
+- **Mobile navigation polish.** Drawer and bottom-nav icons, labels
+  and alignment cleaned up; a Library pill makes "home" obvious, and
+  Back from Queue/Trash/a collection/search returns to the Library
+  before it exits.
+
+### Added
+- **Real add-by-identifier on mobile.** DOI / arXiv ID / ISBN / PMID
+  now fetch real metadata on Android and iOS (Crossref, OpenAlex,
+  arXiv, Open Library, PubMed — e.g. `10.48550/arXiv.1706.03762`
+  resolves to *Attention Is All You Need*, Vaswani et al. 2017).
+  Duplicates are blocked with a clear message instead of a second
+  copy; the offline "save identifier only" path stays as an explicit
+  fallback.
+- **Select all / Deselect all everywhere.** Multi-select gains
+  Select all + Deselect all on Android, iOS and desktop.
+- **Automatic updates in every app.** Desktop, CLI, Android and iOS
+  check GitHub Releases (once a day by default, toggle in Settings,
+  manual "Check for updates" too) and ask before doing anything —
+  never a silent install. Android downloads the APK, verifies its
+  SHA-256 and hands it to the system installer; the Linux AppImage
+  and CLI replace themselves in place with a backup kept; Windows
+  and macOS get a verified download. `scholara update [--check]
+  [--yes]` does the same from the terminal. The Settings row is
+  redesigned with a download-badge icon, a real switch and a status
+  line. Details: `docs/UPDATES.md`.
+
 ## [0.1.0-alpha.9] — 2027-01-01
 
 ### Added

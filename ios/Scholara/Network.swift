@@ -12,7 +12,7 @@ import FoundationNetworking
 // notifies and opens the release page; nothing is silent.
 
 enum ScholaraVersion {
-    static let current = "0.1.0-alpha.9"
+    static let current = "0.1.0-alpha.10"
     static let userAgent =
         "Scholara/\(current) (iOS; +https://github.com/Zul-Qarnain/scholara)"
     static let releasesAPI =

@@ -37,7 +37,7 @@ smuggle files onto disk through restore.
   "format": "scholara-backup",
   "version": 1,
   "created_at": "2027-01-01T10:13:36Z",
-  "app_version": "0.1.0-alpha.9"
+  "app_version": "0.1.0-alpha.10"
 }
 ```
 

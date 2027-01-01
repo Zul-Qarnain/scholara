@@ -16,6 +16,8 @@ struct LibraryView: View {
     let onSync: () -> Void
     /// Papers were moved to Trash; host shows the Undo snackbar.
     let onTrashed: ([String]) -> Void
+    /// CI screenshot routing: start with every visible paper ticked.
+    var startSelectAll: Bool = false
 
     @State private var selection: Set<String> = []
     @State private var confirmTrash = false
@@ -130,6 +132,11 @@ struct LibraryView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
+        }
+        .onAppear {
+            if startSelectAll && selection.isEmpty {
+                selection = Set(papers.map { $0.id })
+            }
         }
         .alert("Move to Trash?", isPresented: $confirmTrash) {
             Button("Cancel", role: .cancel) {}

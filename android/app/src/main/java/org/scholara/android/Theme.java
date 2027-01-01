@@ -25,7 +25,7 @@ import java.util.List;
 public final class Theme {
 
     /** Shown in the drawer footer and Settings; keep in step with the APK. */
-    public static final String VERSION = "0.1.0-alpha.9";
+    public static final String VERSION = "0.1.0-alpha.10";
 
     private static final String PREFS = "scholara";
     private static final String KEY_THEME = "theme";

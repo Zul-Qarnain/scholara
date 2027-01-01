@@ -93,6 +93,16 @@ public class MainActivity extends Activity
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         theme = Theme.load(this);
+        // CI screenshot routing may pin a built-in theme for one launch
+        // (status-bar tint proof); normal launches never pass this.
+        String themeExtra = getIntent().getStringExtra("theme");
+        if ("parchment".equals(themeExtra)) {
+            theme = Theme.parchment();
+        } else if ("midnight".equals(themeExtra)) {
+            theme = Theme.midnight();
+        } else if ("ink".equals(themeExtra)) {
+            theme = Theme.ink();
+        }
         Store.migrateManualItems(this);
         // CI screenshot routing may ask for the labelled demo library;
         // normal launches never seed anything.
@@ -152,9 +162,53 @@ public class MainActivity extends Activity
             case "trash":
                 setScope("trash", "", "Trash");
                 break;
+            case "select-all":
+                // CI screenshot routing: every visible paper ticked, so
+                // the Select all / Deselect all row is on screen.
+                for (JSONObject item : scopedItems()) {
+                    selected.add(item.optString("id"));
+                }
+                renderAll();
+                break;
+            case "doi":
+                fetchDoiForScreenshot();
+                break;
             default:
                 break;
         }
+    }
+
+    /**
+     * CI screenshot routing only: really fetch the Attention Is All You
+     * Need DOI through the same Metadata path the Add dialog uses,
+     * insert it (or open the existing copy), and show its details.
+     */
+    private void fetchDoiForScreenshot() {
+        String doi = "10.48550/arXiv.1706.03762";
+        JSONObject duplicate = Metadata.findDuplicate(this, "DOI", doi);
+        if (duplicate != null) {
+            openItem(duplicate.optString("id"));
+            return;
+        }
+        Metadata.fetch("DOI", doi, new Metadata.Callback() {
+            @Override
+            public void onFetched(MobileLogic.FetchedPaper paper) {
+                if (isFinishing()) {
+                    return;
+                }
+                String id = Dialogs.addFetched(MainActivity.this, paper);
+                loadData();
+                renderAll();
+                openItem(id);
+            }
+
+            @Override
+            public void onError(String message) {
+                if (!isFinishing()) {
+                    Ui.toast(MainActivity.this, message);
+                }
+            }
+        });
     }
 
     @Override

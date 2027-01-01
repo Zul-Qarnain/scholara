@@ -31,6 +31,7 @@ struct ContentView: View {
     @State private var settingsFocusBackup = false
     @State private var settingsThemeEditor = false
     @State private var deleteConfirmFirst = false
+    @State private var selectAllFirst = false
     @State private var undoIds: [String] = []
     @State private var toast: String? = nil
     @State private var availableUpdate: ReleaseInfo? = nil
@@ -359,7 +360,8 @@ struct ContentView: View {
                 onAdd: { addManuallyFirst = false; showAdd = true },
                 onImport: { showImport = true },
                 onSync: { showSyncInfo() },
-                onTrashed: { ids in undoIds = ids }
+                onTrashed: { ids in undoIds = ids },
+                startSelectAll: selectAllFirst
             )
         case .details:
             DetailsView(
@@ -493,8 +495,32 @@ struct ContentView: View {
             scope = .readingQueue
         case "trash":
             scope = .trash
+        case "select-all":
+            selectAllFirst = true
+        case "doi":
+            fetchDoiForScreenshot()
         default:
             break
+        }
+    }
+
+    /// CI screenshot routing only: really fetch the Attention Is All
+    /// You Need DOI through the same MetadataFetcher path the Add
+    /// sheet uses, insert it (or open the existing copy), and show
+    /// its details.
+    private func fetchDoiForScreenshot() {
+        let doi = "10.48550/arXiv.1706.03762"
+        if let existing = store.findDuplicate(kind: .doi, value: doi) {
+            selectedId = existing.id
+            screen = .details
+            return
+        }
+        MetadataFetcher.fetch(kind: .doi, value: doi) { result in
+            if case .success(let paper) = result {
+                let added = store.addFetched(paper)
+                selectedId = added.id
+                screen = .details
+            }
         }
     }
 

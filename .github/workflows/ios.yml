@@ -102,6 +102,14 @@ jobs:
           shot settings 1 settings
           shot add 1 add
           shot palette 1 palette
+          shot select-all 1 select-all
+          # Real DOI fetch (Attention Is All You Need) — network
+          # round-trip, so this one waits longer before the shot.
+          xcrun simctl terminate "$SIM_UDID" org.scholara.ios || true
+          SIMCTL_CHILD_SCHOLARA_SCREEN="doi" SIMCTL_CHILD_SCHOLARA_DEMO="1" \
+            xcrun simctl launch "$SIM_UDID" org.scholara.ios
+          sleep 15
+          xcrun simctl io "$SIM_UDID" screenshot "screenshots/ios-doi.png"
           # Prove the other two palettes render, not just Midnight
           # (Parchment also proves the ink logo is visible).
           for theme in parchment ink; do
