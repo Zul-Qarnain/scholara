@@ -4,6 +4,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteException;
 import android.database.sqlite.SQLiteOpenHelper;
 
 import org.json.JSONArray;
@@ -12,7 +13,9 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -31,16 +34,31 @@ import java.util.UUID;
  * <p>First launch creates an <em>empty</em> library. Example papers
  * exist only behind the explicitly labelled demo action in Settings
  * (see {@link ExampleLibrary}).
+ *
+ * <p>Write failures are signalled, never swallowed: {@link #insert}
+ * and {@link #update} throw {@link IllegalStateException} when no row
+ * was written, so the UI cannot toast "Saved" for a write that did
+ * not happen.
  */
 public final class LocalDb extends SQLiteOpenHelper {
 
     public static final String DB_NAME = "library.sqlite";
-    private static final int DB_VERSION = 1;
+    /** Schema version; backup restore refuses anything else. */
+    public static final int DB_VERSION = 1;
+
+    /** The exact items columns, in schema order (restore validation). */
+    public static final String[] ITEM_COLUMNS = {
+            "id", "title", "creators", "creator_list", "year", "date",
+            "container_title", "doi", "url", "abstract_text", "item_type",
+            "tags", "collections", "is_favorite", "reading_status",
+            "priority", "deleted", "seq"};
 
     private static LocalDb instance;
+    private static Context appContext;
 
     private LocalDb(Context context) {
         super(context.getApplicationContext(), DB_NAME, null, DB_VERSION);
+        appContext = context.getApplicationContext();
     }
 
     public static synchronized LocalDb get(Context context) {
@@ -92,13 +110,35 @@ public final class LocalDb extends SQLiteOpenHelper {
         // columns here instead of dropping the user's library.
     }
 
+    @Override
+    public void onDowngrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+        // A newer library file must never be silently recreated empty
+        // by Android's corruption handling; refuse loudly instead.
+        throw new SQLiteException("Library database version " + oldVersion
+                + " is newer than this app supports (" + newVersion + ").");
+    }
+
+    /**
+     * Flush the WAL into the main file so a copied library.sqlite is
+     * complete on its own. The cursor is actually stepped — merely
+     * opening and closing the raw query does not run the pragma.
+     */
+    public void checkpointWal() {
+        try (Cursor cursor = getWritableDatabase()
+                .rawQuery("PRAGMA wal_checkpoint(FULL)", null)) {
+            if (cursor.moveToFirst()) {
+                cursor.getInt(0);
+            }
+        }
+    }
+
     // ------------------------------------------------------------ read
 
     /** Every paper, trashed included, oldest first (seq order). */
     public List<JSONObject> allItems() {
         List<JSONObject> items = new ArrayList<>();
-        try (Cursor cursor = getReadableDatabase().query("items", null, null, null,
-                null, null, "seq ASC")) {
+        try (Cursor cursor = getReadableDatabase().query("items", null, null,
+                null, null, null, "seq ASC")) {
             while (cursor.moveToNext()) {
                 items.add(rowToJson(cursor));
             }
@@ -107,8 +147,8 @@ public final class LocalDb extends SQLiteOpenHelper {
     }
 
     public JSONObject item(String id) {
-        try (Cursor cursor = getReadableDatabase().query("items", null, "id = ?",
-                new String[]{id}, null, null, null)) {
+        try (Cursor cursor = getReadableDatabase().query("items", null,
+                "id = ?", new String[]{id}, null, null, null)) {
             return cursor.moveToFirst() ? rowToJson(cursor) : null;
         }
     }
@@ -120,35 +160,47 @@ public final class LocalDb extends SQLiteOpenHelper {
         }
     }
 
+    /** Read by column name, never positionally. */
     private JSONObject rowToJson(Cursor cursor) {
         JSONObject item = new JSONObject();
         try {
-            item.put("id", cursor.getString(0));
-            item.put("title", cursor.getString(1));
-            item.put("creators", cursor.getString(2));
-            item.put("creator_list", parseArray(cursor.getString(3)));
-            if (cursor.isNull(4)) {
+            item.put("id", text(cursor, "id"));
+            item.put("title", text(cursor, "title"));
+            item.put("creators", text(cursor, "creators"));
+            item.put("creator_list", parseArray(text(cursor, "creator_list")));
+            int yearColumn = cursor.getColumnIndexOrThrow("year");
+            if (cursor.isNull(yearColumn)) {
                 item.put("year", JSONObject.NULL);
             } else {
-                item.put("year", cursor.getInt(4));
+                int year = cursor.getInt(yearColumn);
+                item.put("year", year > 0 ? year : JSONObject.NULL);
             }
-            item.put("date", cursor.getString(5));
-            item.put("container_title", cursor.getString(6));
-            item.put("doi", cursor.getString(7));
-            item.put("url", cursor.getString(8));
-            item.put("abstract_text", cursor.getString(9));
-            item.put("item_type", cursor.getString(10));
-            item.put("tags", parseArray(cursor.getString(11)));
-            item.put("collections", parseArray(cursor.getString(12)));
-            item.put("is_favorite", cursor.getInt(13) != 0);
-            item.put("reading_status", cursor.getString(14));
-            item.put("priority", cursor.getInt(15));
-            item.put("deleted", cursor.getInt(16) != 0);
-            item.put("_seq", cursor.getInt(17));
+            item.put("date", text(cursor, "date"));
+            item.put("container_title", text(cursor, "container_title"));
+            item.put("doi", text(cursor, "doi"));
+            item.put("url", text(cursor, "url"));
+            item.put("abstract_text", text(cursor, "abstract_text"));
+            item.put("item_type", text(cursor, "item_type"));
+            item.put("tags", parseArray(text(cursor, "tags")));
+            item.put("collections", parseArray(text(cursor, "collections")));
+            item.put("is_favorite", integer(cursor, "is_favorite") != 0);
+            item.put("reading_status", text(cursor, "reading_status"));
+            item.put("priority", integer(cursor, "priority"));
+            item.put("deleted", integer(cursor, "deleted") != 0);
+            item.put("_seq", integer(cursor, "seq"));
         } catch (JSONException ignored) {
             // Column values are plain strings/ints/arrays.
         }
         return item;
+    }
+
+    private static String text(Cursor cursor, String column) {
+        String value = cursor.getString(cursor.getColumnIndexOrThrow(column));
+        return value == null ? "" : value;
+    }
+
+    private static int integer(Cursor cursor, String column) {
+        return cursor.getInt(cursor.getColumnIndexOrThrow(column));
     }
 
     private static JSONArray parseArray(String raw) {
@@ -162,7 +214,8 @@ public final class LocalDb extends SQLiteOpenHelper {
     // ----------------------------------------------------------- write
 
     private int nextSeq(SQLiteDatabase db) {
-        try (Cursor cursor = db.rawQuery("SELECT COALESCE(MAX(seq), 0) FROM items", null)) {
+        try (Cursor cursor = db.rawQuery(
+                "SELECT COALESCE(MAX(seq), 0) FROM items", null)) {
             return (cursor.moveToFirst() ? cursor.getInt(0) : 0) + 1;
         }
     }
@@ -173,26 +226,44 @@ public final class LocalDb extends SQLiteOpenHelper {
             values.put("id", item.optString("id"));
         }
         values.put("title", Ui.str(item, "title"));
-        values.put("creators", Ui.str(item, "creators"));
-        values.put("creator_list", Ui.array(item, "creator_list").toString());
-        if (item.isNull("year")) {
+        String creators = Ui.str(item, "creators");
+        values.put("creators", creators);
+        JSONArray creatorList = Ui.array(item, "creator_list");
+        if (creatorList.length() == 0 && !creators.trim().isEmpty()) {
+            // Regenerate from the creators string rather than storing
+            // an empty list that citations would read as no authors.
+            creatorList = Store.creatorList(creators);
+        }
+        values.put("creator_list", creatorList.toString());
+        int year = item.isNull("year") ? 0 : item.optInt("year");
+        if (year <= 0 || year >= 10000) {
             values.putNull("year");
         } else {
-            values.put("year", item.optInt("year"));
+            values.put("year", year);
         }
         values.put("date", Ui.str(item, "date"));
         values.put("container_title", Ui.str(item, "container_title"));
-        values.put("doi", Ui.str(item, "doi"));
+        // A pasted doi.org URL / doi: prefix is stored as the bare DOI.
+        String doi = Ui.str(item, "doi");
+        String normalisedDoi = MobileLogic.normaliseDoi(doi);
+        values.put("doi", normalisedDoi.isEmpty() ? doi.trim() : normalisedDoi);
         values.put("url", Ui.str(item, "url"));
         values.put("abstract_text", Ui.str(item, "abstract_text"));
         String type = Ui.str(item, "item_type");
-        values.put("item_type", type.isEmpty() ? "journal_article" : type);
+        if (type.isEmpty()) {
+            type = Ui.str(item, "type");
+        }
+        values.put("item_type", type.isEmpty() ? "journal_article"
+                : type.replace('-', '_'));
         values.put("tags", Ui.array(item, "tags").toString());
         values.put("collections", Ui.array(item, "collections").toString());
         values.put("is_favorite", item.optBoolean("is_favorite", false) ? 1 : 0);
         String status = item.optString("reading_status", "unread");
-        values.put("reading_status", status.isEmpty() ? "unread" : status);
-        values.put("priority", item.optInt("priority", 0));
+        values.put("reading_status",
+                ("reading".equals(status) || "read".equals(status))
+                        ? status : "unread");
+        values.put("priority",
+                Math.max(0, Math.min(3, item.optInt("priority", 0))));
         values.put("deleted", item.optBoolean("deleted", false) ? 1 : 0);
         return values;
     }
@@ -200,6 +271,8 @@ public final class LocalDb extends SQLiteOpenHelper {
     /**
      * Insert one paper (id assigned when absent) and return its id.
      * The record shape matches the list/detail JSON the UI renders.
+     *
+     * @throws IllegalStateException when the row was not written.
      */
     public String insert(JSONObject item) {
         SQLiteDatabase db = getWritableDatabase();
@@ -213,15 +286,35 @@ public final class LocalDb extends SQLiteOpenHelper {
             }
         }
         ContentValues values = values(item, true);
-        values.put("seq", nextSeq(db));
-        db.insertWithOnConflict("items", null, values, SQLiteDatabase.CONFLICT_REPLACE);
+        // Preserve an explicit order (restore/migration) when present.
+        int seq = item.optInt("_seq", 0);
+        values.put("seq", seq > 0 ? seq : nextSeq(db));
+        long row = db.insertWithOnConflict("items", null, values,
+                SQLiteDatabase.CONFLICT_REPLACE);
+        if (row < 0) {
+            throw new IllegalStateException(
+                    "Could not save the paper to the library.");
+        }
         return id;
     }
 
-    /** Replace the stored fields of one paper (edit/star/reading/tags). */
+    /**
+     * Replace the stored fields of one paper (edit/star/reading/tags).
+     *
+     * @throws IllegalStateException when no such paper exists, so a
+     *         stale screen cannot silently "save" into the void.
+     */
     public void update(String id, JSONObject item) {
-        getWritableDatabase().update("items", values(item, false), "id = ?",
-                new String[]{id});
+        if (updateChecked(id, item) == 0) {
+            throw new IllegalStateException(
+                    "That paper is no longer in the library.");
+        }
+    }
+
+    /** As {@link #update}, returning rows changed instead of throwing. */
+    public int updateChecked(String id, JSONObject item) {
+        return getWritableDatabase().update("items", values(item, false),
+                "id = ?", new String[]{id});
     }
 
     /** Move papers to Trash ({@code deleted=true}) or restore them. */
@@ -243,30 +336,74 @@ public final class LocalDb extends SQLiteOpenHelper {
         }
     }
 
-    /** Permanently delete rows. There is no undo past this call. */
+    /**
+     * Permanently delete rows. There is no undo past this call.
+     * Device-local data for each deleted id (note, attachment names,
+     * overlay) is purged too, so it cannot resurrect if a paper with
+     * the same id is added again.
+     */
     public void deletePermanently(List<String> ids) {
         if (ids.isEmpty()) {
             return;
         }
         SQLiteDatabase db = getWritableDatabase();
+        List<String> deleted = new ArrayList<>();
         db.beginTransaction();
         try {
             for (String id : ids) {
-                db.delete("items", "id = ?", new String[]{id});
+                if (db.delete("items", "id = ?", new String[]{id}) > 0) {
+                    deleted.add(id);
+                }
             }
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
         }
+        purgeLocalData(deleted);
     }
 
     /** Permanently delete everything currently in Trash. */
     public int emptyTrash() {
-        return getWritableDatabase().delete("items", "deleted != 0", null);
+        List<String> ids = new ArrayList<>();
+        try (Cursor cursor = getReadableDatabase().query("items",
+                new String[]{"id"}, "deleted != 0", null, null, null, null)) {
+            while (cursor.moveToNext()) {
+                ids.add(cursor.getString(0));
+            }
+        }
+        int removed = getWritableDatabase()
+                .delete("items", "deleted != 0", null);
+        if (removed > 0) {
+            purgeLocalData(ids);
+        }
+        return removed;
     }
 
-    /** Replace the whole library (cross-platform backup restore). */
+    private void purgeLocalData(List<String> ids) {
+        if (appContext == null) {
+            return;
+        }
+        for (String id : ids) {
+            Store.purgePaperData(appContext, id);
+        }
+    }
+
+    /**
+     * Replace the whole library (cross-platform backup restore).
+     * Transactional: any failure rolls back to the previous library.
+     * List order becomes seq order, so callers sort by addedOrder.
+     *
+     * @throws IllegalArgumentException on duplicate paper ids.
+     */
     public void replaceAll(List<JSONObject> items) {
+        Set<String> seen = new HashSet<>();
+        for (JSONObject item : items) {
+            String id = item.optString("id");
+            if (!id.isEmpty() && !seen.add(id)) {
+                throw new IllegalArgumentException(
+                        "Backup contains duplicate paper id " + id + ".");
+            }
+        }
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
@@ -282,13 +419,64 @@ public final class LocalDb extends SQLiteOpenHelper {
                 }
                 ContentValues values = values(item, true);
                 values.put("seq", seq++);
-                db.insertWithOnConflict("items", null, values,
+                long row = db.insertWithOnConflict("items", null, values,
                         SQLiteDatabase.CONFLICT_REPLACE);
+                if (row < 0) {
+                    throw new IllegalStateException(
+                            "Could not restore paper "
+                                    + item.optString("id") + ".");
+                }
             }
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
         }
+    }
+
+    // ----------------------------------------------------- collections
+
+    /** Rename a collection in every paper's membership list. */
+    public int renameCollectionInItems(String oldName, String newName) {
+        return rewriteCollections(oldName, newName);
+    }
+
+    /** Remove a collection from every paper's membership list. */
+    public int removeCollectionFromItems(String name) {
+        return rewriteCollections(name, null);
+    }
+
+    private int rewriteCollections(String from, String to) {
+        int changed = 0;
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            for (JSONObject item : allItems()) {
+                JSONArray collections = Ui.array(item, "collections");
+                JSONArray next = new JSONArray();
+                boolean touched = false;
+                for (int i = 0; i < collections.length(); i++) {
+                    String entry = collections.optString(i);
+                    if (entry.equals(from)) {
+                        touched = true;
+                        if (to != null) {
+                            next.put(to);
+                        }
+                    } else if (!entry.isEmpty()) {
+                        next.put(entry);
+                    }
+                }
+                if (touched) {
+                    ContentValues values = new ContentValues();
+                    values.put("collections", next.toString());
+                    changed += db.update("items", values, "id = ?",
+                            new String[]{item.optString("id")});
+                }
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+        return changed;
     }
 
     // ------------------------------------------------------------ meta
@@ -305,7 +493,10 @@ public final class LocalDb extends SQLiteOpenHelper {
         ContentValues values = new ContentValues();
         values.put("key", key);
         values.put("value", value);
-        getWritableDatabase().insertWithOnConflict("meta", null, values,
-                SQLiteDatabase.CONFLICT_REPLACE);
+        long row = getWritableDatabase().insertWithOnConflict("meta", null,
+                values, SQLiteDatabase.CONFLICT_REPLACE);
+        if (row < 0) {
+            throw new IllegalStateException("Could not save library metadata.");
+        }
     }
 }
