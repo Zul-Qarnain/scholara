@@ -10,8 +10,8 @@ android {
         applicationId = "org.scholara.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.0-alpha.10"
+        versionCode = 5
+        versionName = "0.1.0-alpha.11"
 
         // arm64-v8a is the phone build; x86_64 is for the CI emulator
         // screenshot job. Both need a matching cargo-ndk target in

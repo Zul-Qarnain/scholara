@@ -23,7 +23,7 @@
 <p align="center">
   <a href="https://github.com/Zul-Qarnain/scholara/actions/workflows/ci.yml"><img src="https://github.com/Zul-Qarnain/scholara/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/version-0.1.0--alpha.10-orange.svg" alt="0.1.0-alpha.10" />
+  <img src="https://img.shields.io/badge/version-0.1.0--alpha.11-orange.svg" alt="0.1.0-alpha.11" />
   <a href="https://builtwithrust.com/projects/scholara"><img src="https://img.shields.io/badge/listed%20on-Built%20with%20Rust-orange.svg" alt="Listed on Built with Rust" /></a>
 </p>
 
@@ -137,12 +137,12 @@ Full rules in [`AGENTS.md`](AGENTS.md), specs in [`docs/specs/`](docs/specs/).
 
 ### Linux — AppImage (recommended)
 
-Grab [`Scholara-0.1.0-alpha.10-x86_64.AppImage`](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.10)
+Grab [`Scholara-0.1.0-alpha.11-x86_64.AppImage`](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.11)
 from the [releases page](https://github.com/Zul-Qarnain/scholara/releases):
 
 ```bash
-chmod +x Scholara-0.1.0-alpha.10-x86_64.AppImage
-./Scholara-0.1.0-alpha.10-x86_64.AppImage
+chmod +x Scholara-0.1.0-alpha.11-x86_64.AppImage
+./Scholara-0.1.0-alpha.11-x86_64.AppImage
 ```
 
 It runs on any modern x86-64 Linux — Arch, Ubuntu, Fedora, Debian, openSUSE —
@@ -164,13 +164,13 @@ screenshots and packages the AppImage as an artifact.
 To install it into your menu:
 
 ```bash
-sudo mv Scholara-0.1.0-alpha.10-x86_64.AppImage /opt/scholara.AppImage
+sudo mv Scholara-0.1.0-alpha.11-x86_64.AppImage /opt/scholara.AppImage
 sudo ln -s /opt/scholara.AppImage /usr/local/bin/scholara
 
 # The desktop entry lives inside the image; copy it out to register it.
 mkdir -p ~/.local/share/applications ~/.local/share/icons/hicolor/512x512/apps
 cp /opt/scholara.AppDir/scholara.desktop ~/.local/share/applications/ 2>/dev/null || \
-  (cd /tmp && ./Scholara-0.1.0-alpha.10-x86_64.AppImage --appimage-extract >/dev/null && \
+  (cd /tmp && ./Scholara-0.1.0-alpha.11-x86_64.AppImage --appimage-extract >/dev/null && \
    cp /tmp/squashfs-root/scholara.desktop ~/.local/share/applications/ && \
    cp /tmp/squashfs-root/scholara.png ~/.local/share/icons/hicolor/512x512/apps/scholara.png)
 ```
@@ -180,8 +180,8 @@ daemon is copied to `~/.local/share/scholara/bin/scholara-d` on first run.
 
 ### Windows — portable ZIP
 
-Grab `Scholara-0.1.0-alpha.10-windows-x64.zip` from the
-[releases page](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.10),
+Grab `Scholara-0.1.0-alpha.11-windows-x64.zip` from the
+[releases page](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.11),
 unzip it anywhere, and run `scholara-desktop.exe`. No installer and no
 system packages: the daemon, the CLI (`scholara.exe`, `scholara-mcp.exe`)
 and `pdfium.dll` are in the same folder. The ZIP is unsigned, so Windows
@@ -192,9 +192,9 @@ needs `SCHOLARA_PDFIUM_LIB` pointing at the folder holding `pdfium.dll`).
 
 ### macOS — app bundle (Apple Silicon and Intel)
 
-Grab `Scholara-0.1.0-alpha.10-macos-arm64.zip` (Apple Silicon) or
-`Scholara-0.1.0-alpha.10-macos-x86_64.zip` (Intel) from the
-[releases page](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.10),
+Grab `Scholara-0.1.0-alpha.11-macos-arm64.zip` (Apple Silicon) or
+`Scholara-0.1.0-alpha.11-macos-x86_64.zip` (Intel) from the
+[releases page](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.11),
 unzip, and drag `Scholara.app` to `/Applications`. A `cli/` folder with
 `scholara`, `scholara-d` and `scholara-mcp` sits next to the app. The
 bundle is ad-hoc signed, not notarized: on first launch after downloading,
@@ -206,13 +206,13 @@ To build the same bundle yourself: `bash scripts/package-macos.sh <target>`
 
 ### Linux ARM64 — Raspberry Pi, ARM servers and laptops
 
-Grab `scholara-v0.1.0-alpha.10-aarch64-unknown-linux-gnu.tar.gz` from the
-[releases page](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.10)
+Grab `scholara-v0.1.0-alpha.11-aarch64-unknown-linux-gnu.tar.gz` from the
+[releases page](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.11)
 (CLI, daemon and MCP — there is no ARM64 desktop build yet):
 
 ```bash
-tar xzf scholara-v0.1.0-alpha.10-aarch64-unknown-linux-gnu.tar.gz
-cd scholara-v0.1.0-alpha.10-aarch64-unknown-linux-gnu
+tar xzf scholara-v0.1.0-alpha.11-aarch64-unknown-linux-gnu.tar.gz
+cd scholara-v0.1.0-alpha.11-aarch64-unknown-linux-gnu
 ./scholara --help
 ```
 
@@ -226,11 +226,11 @@ Android — use the CLI in Termux, or the APK viewer below.
 ```bash
 # In Termux (install it from termux.dev or F-Droid, not the Play Store):
 mkdir -p ~/scholara-bin && cd ~/scholara-bin
-curl -fLO https://github.com/Zul-Qarnain/scholara/releases/download/v0.1.0-alpha.10/scholara-v0.1.0-alpha.10-aarch64-linux-android.tar.gz
-tar xzf scholara-v0.1.0-alpha.10-aarch64-linux-android.tar.gz
-cp scholara-v0.1.0-alpha.10-aarch64-linux-android/scholara \
-   scholara-v0.1.0-alpha.10-aarch64-linux-android/scholara-d \
-   scholara-v0.1.0-alpha.10-aarch64-linux-android/scholara-mcp \
+curl -fLO https://github.com/Zul-Qarnain/scholara/releases/download/v0.1.0-alpha.11/scholara-v0.1.0-alpha.11-aarch64-linux-android.tar.gz
+tar xzf scholara-v0.1.0-alpha.11-aarch64-linux-android.tar.gz
+cp scholara-v0.1.0-alpha.11-aarch64-linux-android/scholara \
+   scholara-v0.1.0-alpha.11-aarch64-linux-android/scholara-d \
+   scholara-v0.1.0-alpha.11-aarch64-linux-android/scholara-mcp \
    "$PREFIX/bin/"
 scholara --help
 ```
@@ -245,8 +245,8 @@ runs, and exempt Termux from battery optimisation.
 
 ### Android app (APK) — Scholara on your phone
 
-`Scholara-android-v0.1.0-alpha.10.apk` on the
-[releases page](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.10)
+`Scholara-android-v0.1.0-alpha.11.apk` on the
+[releases page](https://github.com/Zul-Qarnain/scholara/releases/tag/v0.1.0-alpha.11)
 is a native app (Java shell; the Rust core is bundled over JNI for
 future sync) with the **mobile v3 interface** — hamburger drawer,
 bottom navigation, library cards, inspector, command palette and
@@ -256,8 +256,8 @@ The library **starts empty** and lives in the app's own writable
 SQLite file: add manually, by identifier, or import BibTeX/RIS;
 delete/trash/restore, single-file backup export/restore and custom
 themes all work on-device. Example papers load only from the
-labelled demo action in Settings. Sync and identifier metadata
-fetching are not wired to the core yet and say so in the app.
+labelled demo action in Settings. Identifier metadata fetching works on-device. Sync is not wired
+yet and says so in the app.
 Debug-signed (there is no release keystore in CI).
 
 Install it:
@@ -273,7 +273,7 @@ ARM64 (`arm64-v8a`) phones/tablets, plus `x86_64` for emulators.
 
 ### iOS app — simulator build (unsigned)
 
-`Scholara-ios-simulator-v0.1.0-alpha.10.zip` on the releases page is the
+`Scholara-ios-simulator-v0.1.0-alpha.11.zip` on the releases page is the
 same UI as a SwiftUI app (`ios/`), built for the iOS Simulator. There
 is no paid Apple Developer account behind this project, so there is
 **no signed device build and no TestFlight** — the zip runs in Xcode's

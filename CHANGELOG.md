@@ -4,6 +4,43 @@ All notable changes to Scholara are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-alpha.11] - 2027-01-01
+
+### Fixed
+- **Mobile backup and restore safety (Android + iOS).** Restore now
+  validates the archive before touching the live library, swaps data
+  atomically with rollback, keeps reachable safety copies, preserves
+  notes in both directions, and reports the true paper count. A
+  corrupt iOS library file is preserved aside instead of being
+  silently replaced with an empty library.
+- **Duplicate and cancellation handling.** Duplicate checks now use
+  DOI, arXiv, ISBN-10/13 and PMID keys together, including trashed
+  papers. Cancelling an identifier fetch really cancels it, and the
+  offline save path rechecks duplicates.
+- **Mobile state and layout.** Android keeps screen state across
+  rotation, card titles stay readable at font scale 1.3, and
+  edge-to-edge cutout, window background and navigation bar handling
+  were hardened. iOS now follows Dynamic Type, keeps dialogs clear of
+  the keyboard and Dynamic Island, and fixes selection, routing,
+  search and undo state.
+- **Collections on mobile.** Papers can be assigned to collections on
+  Android and iOS, with rename and delete for collections and saved
+  searches. Demo data, queue order, theme handling, import reports
+  and Android/iOS behaviour were brought back into parity.
+- **CI screenshot checks.** Android and iOS screenshot jobs now assert
+  expected text and screen distinctness, so blank or wrong screens
+  fail the build instead of passing silently.
+
+### Known limits
+- iOS is still an unsigned Simulator build. There is no IPA or
+  TestFlight build.
+- Mobile sync and PDF attachment storage are not wired yet. Backups
+  are not encrypted.
+- The Android black-edge code paths were fixed, but proof on a
+  physical phone is still pending device details and a retest.
+- Typed text in an Android dialog can still be lost on rotation,
+  even though the screens themselves restore.
+
 ## [0.1.0-alpha.10] — 2027-01-01
 
 ### Fixed

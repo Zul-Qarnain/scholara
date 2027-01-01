@@ -8,6 +8,7 @@ engineer the codebase first. If a row here disagrees with the code, the
 code wins and this file has a bug; please fix it in your PR.
 
 - Last audited: 2026-12-29, against Scholara `0.1.0-alpha.3`; updated
+  2027-01-01 for the alpha.11 mobile bug-fix release, and
   2026-12-30 for alpha.4 and the unreleased Phase 3 work (saved
   searches, PDF passage search, tag management, empty trash, metadata
   editing, reading queue, retraction checks, related items, RSS/Atom
@@ -32,11 +33,20 @@ code wins and this file has a bug; please fix it in your PR.
   effort means reaching a tested, wired first version, not full parity
   with Zotero.
 
-## Recently landed in 0.1.0-alpha.3, alpha.4 and Unreleased
+## Recently landed in 0.1.0-alpha.3, alpha.4, alpha.11 and Unreleased
 
 These were gaps in the audit and have since been implemented; the
 Unreleased items are on `main` but not in a tagged release yet. See
 the [changelog](../CHANGELOG.md).
+
+### In 0.1.0-alpha.11
+
+- **Mobile bug-fix release.** Android and iOS backup/restore safety,
+  multi-key duplicate checks, cancellable identifier fetch, rotation
+  state, Dynamic Type and font-scale layout, collections assignment,
+  theme and import fixes, and CI screenshot assertions. Mobile sync
+  and PDF attachment storage remain unwired, and iOS remains an
+  unsigned Simulator build.
 
 ### Unreleased (Phase 3)
 

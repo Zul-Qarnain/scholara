@@ -24,7 +24,7 @@ enum ScholaraVersion {
            !bundle.trimmingCharacters(in: .whitespaces).isEmpty {
             return bundle.trimmingCharacters(in: .whitespaces)
         }
-        return "0.1.0-alpha.10"
+        return "0.1.0-alpha.11"
     }()
     static let userAgent =
         "Scholara/\(current) (iOS; +https://github.com/Zul-Qarnain/scholara)"
