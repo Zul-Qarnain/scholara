@@ -16,13 +16,26 @@ struct LibraryView: View {
     let onSync: () -> Void
     /// Papers were moved to Trash; host shows the Undo snackbar.
     let onTrashed: ([String]) -> Void
-    /// CI screenshot routing: start with every visible paper ticked.
-    var startSelectAll: Bool = false
+    var onToast: (String) -> Void = { _ in }
+    var onSelectionChange: (Bool) -> Void = { _ in }
+    /// One-shot (CI routing): select all once, then consumed/reset.
+    @Binding var startSelectAll: Bool
+
+    private enum Confirm: Identifiable {
+        case trash([String])
+        case permanent([String])
+        case emptyTrash
+        var id: String {
+            switch self {
+            case .trash(let ids): return "trash-" + ids.sorted().joined()
+            case .permanent(let ids): return "perm-" + ids.sorted().joined()
+            case .emptyTrash: return "empty"
+            }
+        }
+    }
 
     @State private var selection: Set<String> = []
-    @State private var confirmTrash = false
-    @State private var confirmPermanent = false
-    @State private var confirmEmptyTrash = false
+    @State private var confirm: Confirm? = nil
 
     private var palette: Palette { store.palette }
     private var papers: [Paper] {
@@ -33,51 +46,64 @@ struct LibraryView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 0) {
+            // Sticky header: heading / sort / selection actions stay
+            // put while the cards scroll underneath.
+            VStack(alignment: .leading, spacing: 10) {
                 if !selection.isEmpty {
                     selectionBar
                 } else {
                     Text("\(scope.label) · \(papers.count) \(papers.count == 1 ? "paper" : "papers")")
-                        .font(.system(size: 20, weight: .bold))
+                        .font(.app(20, weight: .bold))
                         .foregroundColor(palette.text)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                        .lineLimit(2)
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             Text("Sort")
-                                .font(.system(size: 13))
+                                .font(.app(13))
                                 .foregroundColor(palette.textFaint)
-                                .frame(height: 40)
+                                .frame(minHeight: 48)
                             ForEach(SortMode.allCases, id: \.self) { mode in
                                 SortChip(palette: palette, title: mode.label,
                                          selected: sort == mode) {
                                     sort = mode
                                 }
                             }
+                            BarButton(palette: palette, title: "Select",
+                                      enabled: !papers.isEmpty) {
+                                if let first = papers.first {
+                                    selection = [first.id]
+                                }
+                            }
                         }
                     }
 
                     if scope == .trash, !papers.isEmpty {
-                        HStack {
-                            Spacer()
-                            BarButton(palette: palette, title: "Empty Trash") {
-                                confirmEmptyTrash = true
-                            }
+                        BarButton(palette: palette, title: "Empty Trash",
+                                  destructive: true, fullWidth: true) {
+                            confirm = .emptyTrash
                         }
                     }
                 }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
+            .background(palette.appBg)
+
+            ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
 
                 if isEmptyLibrary {
                     emptyLibrary
                 } else if papers.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(emptyTitle)
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(.app(16, weight: .semibold))
                             .foregroundColor(palette.text)
                         Text(emptyMessage)
-                            .font(.system(size: 14))
+                            .font(.app(14))
                             .foregroundColor(palette.textMuted)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -110,106 +136,150 @@ struct LibraryView: View {
                                 store.update(updated)
                             }
                         )
-                        .contextMenu {
-                            Button("Select") { toggle(paper.id) }
-                            if paper.isTrashed {
-                                Button("Restore from Trash") {
-                                    store.restore(ids: [paper.id])
-                                }
-                                Button("Delete forever", role: .destructive) {
-                                    selection = [paper.id]
-                                    confirmPermanent = true
-                                }
-                            } else {
-                                Button("Move to Trash", role: .destructive) {
-                                    selection = [paper.id]
-                                    confirmTrash = true
-                                }
-                            }
+                        // Long-press selects (no context menu racing it);
+                        // VoiceOver gets the same actions explicitly.
+                        .accessibilityAction(named: "Select") {
+                            toggle(paper.id)
+                        }
+                        .accessibilityAction(
+                            named: paper.isTrashed
+                                ? "Delete forever" : "Move to Trash") {
+                            confirm = paper.isTrashed
+                                ? .permanent([paper.id])
+                                : .trash([paper.id])
                         }
                     }
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 14)
-        }
-        .onAppear {
-            if startSelectAll && selection.isEmpty {
-                selection = Set(papers.map { $0.id })
+            .padding(.top, 4)
+            .padding(.bottom, 28)
             }
+            .scrollDismissesKeyboard(.interactively)
         }
-        .onChange(of: startSelectAll) { wanted in
-            // CI routing flips this after the view has appeared.
-            if wanted && selection.isEmpty {
-                selection = Set(papers.map { $0.id })
-            }
+        .background(palette.appBg)
+        .onAppear { consumeSelectAll() }
+        .onChange(of: startSelectAll) { _ in consumeSelectAll() }
+        .onChange(of: scope) { _ in selection = [] }
+        .onChange(of: query) { _ in pruneSelection() }
+        .onChange(of: papers.map { $0.id }) { _ in pruneSelection() }
+        .onChange(of: selection.isEmpty) { empty in
+            onSelectionChange(!empty)
         }
-        .alert("Move to Trash?", isPresented: $confirmTrash) {
-            Button("Cancel", role: .cancel) {}
-            Button("Move to Trash", role: .destructive) {
-                let ids = Array(selection)
-                store.moveToTrash(ids: ids)
-                selection = []
-                onTrashed(ids)
+        .alert(item: $confirm) { confirm in
+            switch confirm {
+            case .trash(let ids):
+                return Alert(
+                    title: Text(ids.count == 1
+                        ? "Move \u{201C}\(title(of: ids[0]))\u{201D} to Trash?"
+                        : "Move \(ids.count) papers to Trash?"),
+                    message: Text("They leave the library but stay in Trash on this device, where they can be restored or deleted forever."),
+                    primaryButton: .destructive(Text("Move to Trash")) {
+                        store.moveToTrash(ids: ids)
+                        selection.subtract(ids)
+                        onTrashed(ids)
+                    },
+                    secondaryButton: .cancel())
+            case .permanent(let ids):
+                return Alert(
+                    title: Text(ids.count == 1
+                        ? "Delete \u{201C}\(title(of: ids[0]))\u{201D} forever?"
+                        : "Delete \(ids.count) papers forever?"),
+                    message: Text("This permanently deletes them from this device's library. This cannot be undone."),
+                    primaryButton: .destructive(Text("Delete forever")) {
+                        store.deletePermanently(ids: ids)
+                        selection.subtract(ids)
+                        onToast(ids.count == 1
+                            ? "Deleted forever."
+                            : "Deleted \(ids.count) papers forever.")
+                    },
+                    secondaryButton: .cancel())
+            case .emptyTrash:
+                let count = store.scopedPapers(.trash).count
+                return Alert(
+                    title: Text("Empty Trash?"),
+                    message: Text("All \(count) \(count == 1 ? "paper" : "papers") in Trash will be permanently deleted from this device. This cannot be undone."),
+                    primaryButton: .destructive(Text("Empty Trash")) {
+                        let removed = store.emptyTrash()
+                        selection = []
+                        onToast(removed == 0
+                            ? "Trash is already empty."
+                            : "Permanently deleted \(removed) \(removed == 1 ? "paper" : "papers").")
+                    },
+                    secondaryButton: .cancel())
             }
-        } message: {
-            Text("They leave the library but stay in Trash on this device, where they can be restored or deleted forever.")
-        }
-        .alert("Delete forever?", isPresented: $confirmPermanent) {
-            Button("Cancel", role: .cancel) {}
-            Button("Delete forever", role: .destructive) {
-                store.deletePermanently(ids: Array(selection))
-                selection = []
-            }
-        } message: {
-            Text("This permanently deletes them from this device's library. This cannot be undone.")
-        }
-        .alert("Empty Trash?", isPresented: $confirmEmptyTrash) {
-            Button("Cancel", role: .cancel) {}
-            Button("Empty Trash", role: .destructive) {
-                _ = store.emptyTrash()
-                selection = []
-            }
-        } message: {
-            Text("Every paper in Trash will be permanently deleted from this device. This cannot be undone.")
         }
     }
 
     private var selectionBar: some View {
-        VStack(alignment: .leading, spacing: 8) {
-        HStack(spacing: 8) {
-            IconButton(palette: palette, glyph: "✕", label: "Clear selection") {
-                selection = []
-            }
-            Text("\(selection.count) selected")
-                .font(.system(size: 16, weight: .bold))
-                .foregroundColor(palette.text)
-                .lineLimit(1)
-            Spacer(minLength: 0)
-            if scope == .trash {
-                BarButton(palette: palette, title: "Restore") {
-                    store.restore(ids: Array(selection))
+        let allSelected = !papers.isEmpty
+            && papers.allSatisfy { selection.contains($0.id) }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                IconButton(palette: palette, glyph: "✕",
+                           label: "Clear selection") {
                     selection = []
                 }
-                BarButton(palette: palette, title: "Delete forever") {
-                    confirmPermanent = true
+                Text("\(selection.count) selected")
+                    .font(.app(16, weight: .bold))
+                    .foregroundColor(palette.text)
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: 8) {
+                BarButton(palette: palette,
+                          title: allSelected ? "All selected ✓" : "Select all",
+                          fullWidth: true, enabled: !allSelected) {
+                    // Union with the current selection, never replace it.
+                    selection.formUnion(papers.map { $0.id })
+                }
+                BarButton(palette: palette, title: "Deselect all",
+                          fullWidth: true) {
+                    selection = []
+                }
+            }
+            if scope == .trash {
+                HStack(spacing: 8) {
+                    BarButton(palette: palette, title: "Restore",
+                              fullWidth: true) {
+                        let ids = Array(selection)
+                        store.restore(ids: ids)
+                        selection = []
+                        onToast(ids.count == 1
+                            ? "Restored from Trash."
+                            : "Restored \(ids.count) papers from Trash.")
+                    }
+                    BarButton(palette: palette, title: "Delete forever",
+                              destructive: true, fullWidth: true) {
+                        confirm = .permanent(Array(selection))
+                    }
+                }
+                BarButton(palette: palette, title: "Empty Trash",
+                          destructive: true, fullWidth: true) {
+                    confirm = .emptyTrash
                 }
             } else {
-                BarButton(palette: palette, title: "Move to Trash") {
-                    confirmTrash = true
+                BarButton(palette: palette, title: "Move to Trash",
+                          destructive: true, fullWidth: true) {
+                    confirm = .trash(Array(selection))
                 }
             }
         }
-        HStack(spacing: 8) {
-            BarButton(palette: palette, title: "Select all") {
-                selection = Set(papers.map { $0.id })
-            }
-            BarButton(palette: palette, title: "Deselect all") {
-                selection = []
-            }
-            Spacer(minLength: 0)
-        }
-        }
+    }
+
+    private func title(of id: String) -> String {
+        store.paper(id: id)?.title ?? "this paper"
+    }
+
+    private func consumeSelectAll() {
+        guard startSelectAll else { return }
+        startSelectAll = false
+        selection = Set(papers.map { $0.id })
+    }
+
+    private func pruneSelection() {
+        let visible = Set(papers.map { $0.id })
+        selection.formIntersection(visible)
     }
 
     private var emptyLibrary: some View {
@@ -217,16 +287,16 @@ struct LibraryView: View {
             LogoBadge(palette: palette, size: 84)
                 .padding(.top, 28)
             Text("Your library is empty")
-                .font(.system(size: 24, weight: .bold))
+                .font(.app(24, weight: .bold))
                 .foregroundColor(palette.text)
                 .multilineTextAlignment(.center)
             Text("Scholara is local-first. No account needed — your papers stay on your devices, sync is optional.")
-                .font(.system(size: 15))
+                .font(.app(15))
                 .foregroundColor(palette.textMuted)
                 .multilineTextAlignment(.center)
             Button(action: onAdd) {
                 Text("＋  Add by identifier")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.app(16, weight: .semibold))
                     .foregroundColor(palette.onAccent)
                     .frame(maxWidth: .infinity, minHeight: 52)
                     .background(palette.accent)
@@ -236,7 +306,7 @@ struct LibraryView: View {
             .padding(.top, 10)
             Button(action: onImport) {
                 Text("Import library (BibTeX / RIS)")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.app(16, weight: .semibold))
                     .foregroundColor(palette.text)
                     .frame(maxWidth: .infinity, minHeight: 52)
                     .background(palette.buttonBg)
@@ -244,8 +314,8 @@ struct LibraryView: View {
             }
             .buttonStyle(.plain)
             Button(action: onSync) {
-                Text("Set up sync")
-                    .font(.system(size: 16, weight: .semibold))
+                Text("Sync (not available yet)")
+                    .font(.app(16, weight: .semibold))
                     .foregroundColor(palette.text)
                     .frame(maxWidth: .infinity, minHeight: 52)
                     .background(palette.buttonBg)
@@ -253,7 +323,7 @@ struct LibraryView: View {
             }
             .buttonStyle(.plain)
             Text("Tap ☰ any time for Collections, Tags and Reading Queue.")
-                .font(.system(size: 13))
+                .font(.app(13))
                 .foregroundColor(palette.textFaint)
                 .multilineTextAlignment(.center)
                 .padding(.top, 6)
@@ -296,8 +366,10 @@ struct LibraryView: View {
             return "Everything is read."
         case .duplicates:
             return "Records sharing a DOI would appear here."
-        case .collection:
-            return "No papers filed here yet."
+        case .collection(let name):
+            return "No papers filed in \u{201C}\(name)\u{201D} yet. Open a paper and use Filed in to add it."
+        case .unfiled:
+            return "Every paper is filed in a collection. Papers with no collection would appear here."
         case .tag(let name):
             return "No papers carry #\(name) yet."
         case .savedSearch:
@@ -308,7 +380,9 @@ struct LibraryView: View {
     }
 }
 
-/// One paper card; long-press starts multi-select.
+/// One paper card. The card body is a real button with a combined
+/// VoiceOver label; the star is a separate sibling button so the two
+/// never race. Long-press (only) starts/toggles multi-selection.
 struct PaperCard: View {
     let palette: Palette
     let paper: Paper
@@ -319,65 +393,96 @@ struct PaperCard: View {
     let onLongPress: () -> Void
     let onStar: () -> Void
 
+    private var priorityLabel: String {
+        paper.priority > 0
+            ? "\(paper.readingStatus.label) · P\(paper.priority)"
+            : paper.readingStatus.label
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .top, spacing: 6) {
-                if selecting {
-                    Text(inSelection ? "☑" : "☐")
-                        .font(.system(size: 24))
-                        .foregroundColor(inSelection ? palette.accent : palette.textFaint)
-                }
-                Text(paper.title)
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundColor(palette.text)
-                    .multilineTextAlignment(.leading)
-                    .lineLimit(2)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button(action: onStar) {
-                    Text(paper.isFavorite ? "★" : "☆")
-                        .font(.system(size: 24))
-                        .foregroundColor(paper.isFavorite
-                                         ? palette.accent : palette.textFaint)
-                        .frame(width: 48, height: 48)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(paper.isFavorite ? "Unstar" : "Star")
-            }
-            Text(paper.metaLine)
-                .font(.system(size: 13))
-                .foregroundColor(palette.textMuted)
-                .lineLimit(1)
-                .truncationMode(.tail)
-            if !paper.venue.isEmpty {
-                Text(paper.venue)
-                    .font(.system(size: 13))
-                    .foregroundColor(palette.textFaint)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            HStack(spacing: 8) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(paper.tags, id: \.self) { tag in
-                            TagPill(palette: palette, title: "#\(tag)")
+        HStack(alignment: .top, spacing: 4) {
+            Button(action: onTap) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .top, spacing: 6) {
+                        if selecting {
+                            Text(inSelection ? "☑" : "☐")
+                                .font(.app(24))
+                                .foregroundColor(inSelection
+                                                 ? palette.accent
+                                                 : palette.textFaint)
+                                .accessibilityHidden(true)
                         }
+                        Text(paper.title)
+                            .font(.app(16, weight: .bold))
+                            .foregroundColor(palette.text)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(2)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if !paper.metaLine.isEmpty {
+                        Text(paper.metaLine)
+                            .font(.app(13))
+                            .foregroundColor(palette.textMuted)
+                            .lineLimit(2)
+                            .truncationMode(.tail)
+                    }
+                    if !paper.venue.isEmpty {
+                        Text(paper.venue)
+                            .font(.app(13))
+                            .foregroundColor(palette.textFaint)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    HStack(spacing: 8) {
+                        if !paper.tags.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(paper.tags, id: \.self) { tag in
+                                        TagPill(palette: palette,
+                                                title: "#\(tag)")
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        Text(priorityLabel)
+                            .font(.app(12))
+                            .foregroundColor(paper.readingStatus == .read
+                                             ? palette.textFaint
+                                             : palette.tagText)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.trailing)
                     }
                 }
-                Spacer(minLength: 0)
-                Text(paper.priority > 0
-                     ? "\(paper.readingStatus.label) · P\(paper.priority)"
-                     : paper.readingStatus.label)
-                    .font(.system(size: 12))
-                    .foregroundColor(paper.readingStatus == .read
-                                     ? palette.textFaint : palette.tagText)
-                    .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(accessibilityText)
+            .accessibilityAddTraits(inSelection ? [.isSelected] : [])
+            .accessibilityHint(selecting
+                ? "Double tap to toggle selection"
+                : "Double tap to open details. Long press to select.")
+
+            Button(action: onStar) {
+                Text(paper.isFavorite ? "★" : "☆")
+                    .font(.app(24))
+                    .foregroundColor(paper.isFavorite
+                                     ? palette.accent : palette.textFaint)
+                    .frame(minWidth: 48, minHeight: 48)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(paper.isFavorite
+                                ? "Unstar \(paper.title)"
+                                : "Star \(paper.title)")
+            .accessibilityAddTraits(paper.isFavorite ? [.isSelected] : [])
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.leading, 14)
+        .padding(.trailing, 4)
+        .padding(.vertical, 10)
         .background(inSelection || selected ? palette.cardActiveBg : palette.cardBg)
         .cornerRadius(10)
         .overlay(
@@ -386,8 +491,24 @@ struct PaperCard: View {
                         lineWidth: inSelection || selected ? 1.5 : 1)
         )
         .contentShape(Rectangle())
-        .onTapGesture { onTap() }
-        .onLongPressGesture { onLongPress() }
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45)
+                .onEnded { _ in onLongPress() }
+        )
+    }
+
+    private var accessibilityText: String {
+        var parts = [paper.title]
+        if !paper.authorsLine.isEmpty { parts.append(paper.authorsLine) }
+        if paper.year > 0 { parts.append(String(paper.year)) }
+        if !paper.type.isEmpty { parts.append(paper.type) }
+        if !paper.venue.isEmpty { parts.append(paper.venue) }
+        parts.append(priorityLabel)
+        if paper.isFavorite { parts.append("Starred") }
+        if !paper.tags.isEmpty {
+            parts.append("Tags: " + paper.tags.joined(separator: ", "))
+        }
+        return parts.joined(separator: ". ")
     }
 }
 
@@ -404,11 +525,16 @@ struct SidebarView: View {
     var topInset: CGFloat = 0
     var bottomInset: CGFloat = 0
     let onClose: () -> Void
+    var onSelectScope: (Scope) -> Void = { _ in }
     let onSync: () -> Void
     let onAddFeed: () -> Void
     let onAddCollection: () -> Void
     let onAddSavedSearch: () -> Void
     let onSettings: () -> Void
+    var onRenameCollection: (String) -> Void = { _ in }
+    var onDeleteCollection: (String) -> Void = { _ in }
+    var onRenameSavedSearch: (SavedSearch) -> Void = { _ in }
+    var onDeleteSavedSearch: (SavedSearch) -> Void = { _ in }
 
     private var palette: Palette { store.palette }
 
@@ -419,11 +545,11 @@ struct SidebarView: View {
                     LogoBadge(palette: palette, size: 38)
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Scholara")
-                            .font(.system(size: 17, weight: .bold))
+                            .font(.app(17, weight: .bold))
                             .foregroundColor(palette.text)
                             .lineLimit(1)
                         Text("My Library · local-first")
-                            .font(.system(size: 12))
+                            .font(.app(12))
                             .foregroundColor(palette.textMuted)
                             .lineLimit(1)
                     }
@@ -458,9 +584,18 @@ struct SidebarView: View {
                         note("No collections yet.")
                     }
                     ForEach(store.collectionNames, id: \.self) { name in
-                        row(icon: "chevron.right", title: name,
+                        row(icon: "folder", title: name,
                             target: .collection(name),
                             count: countText(.collection(name)))
+                            .contextMenu {
+                                Button("Rename collection…") {
+                                    onRenameCollection(name)
+                                }
+                                Button("Delete collection",
+                                       role: .destructive) {
+                                    onDeleteCollection(name)
+                                }
+                            }
                     }
                 }
 
@@ -473,6 +608,15 @@ struct SidebarView: View {
                         row(icon: "magnifyingglass", title: search.name,
                             target: .savedSearch(search.name),
                             count: countText(.savedSearch(search.name)))
+                            .contextMenu {
+                                Button("Rename saved search…") {
+                                    onRenameSavedSearch(search)
+                                }
+                                Button("Delete saved search",
+                                       role: .destructive) {
+                                    onDeleteSavedSearch(search)
+                                }
+                            }
                     }
                 }
 
@@ -490,12 +634,15 @@ struct SidebarView: View {
                             HStack(spacing: 8) {
                                 ForEach(store.allTags, id: \.self) { tag in
                                     Button {
-                                        scope = .tag(tag)
-                                        onClose()
+                                        onSelectScope(.tag(tag))
                                     } label: {
                                         TagPill(palette: palette, title: "#\(tag)")
+                                            .frame(minHeight: 48)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
+                                    .accessibilityAddTraits(
+                                        scope == .tag(tag) ? [.isSelected] : [])
                                 }
                             }
                         }
@@ -507,10 +654,10 @@ struct SidebarView: View {
                     Button(action: onSync) {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("Not set up")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.app(15, weight: .semibold))
                                 .foregroundColor(palette.text)
-                            Text("Open Sync to join a group")
-                                .font(.system(size: 13))
+                            Text("Sync (not available yet) — use Backup to move your library")
+                                .font(.app(13))
                                 .foregroundColor(palette.textMuted)
                         }
                         .frame(maxWidth: .infinity, minHeight: 48,
@@ -528,12 +675,15 @@ struct SidebarView: View {
 
                 Button(action: onSettings) {
                     HStack(spacing: 8) {
-                        Text("⚙  Settings")
-                            .font(.system(size: 15))
+                        Image(systemName: "gearshape")
+                            .font(.app(19))
+                            .foregroundColor(palette.text)
+                        Text("Settings")
+                            .font(.app(15))
                             .foregroundColor(palette.text)
                         Spacer(minLength: 0)
                         Text("v\(ScholaraVersion.current)")
-                            .font(.system(size: 12))
+                            .font(.app(12))
                             .foregroundColor(palette.textFaint)
                     }
                     .frame(minHeight: 52)
@@ -543,14 +693,14 @@ struct SidebarView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, topInset + 14)
-            .padding(.bottom, bottomInset + 20)
+            .padding(.bottom, bottomInset + 28)
         }
         .background(palette.panelBg)
     }
 
     private func note(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 14))
+            .font(.app(14))
             .foregroundColor(palette.textFaint)
             .padding(.vertical, 4)
     }
@@ -573,23 +723,22 @@ struct SidebarView: View {
                      count: String?) -> some View {
         let selected = scope == target
         return Button {
-            scope = target
-            onClose()
+            onSelectScope(target)
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: icon)
-                    .font(.system(size: 20))
+                    .font(.app(20))
                     .foregroundColor(selected ? palette.text : palette.textMuted)
                     .frame(width: 28, height: 28)
                 Text(title)
-                    .font(.system(size: 15, weight: selected ? .bold : .regular))
+                    .font(.app(15, weight: selected ? .bold : .regular))
                     .foregroundColor(selected ? palette.text : palette.textMuted)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
                 if let count = count {
                     Text(count)
-                        .font(.system(size: 13))
+                        .font(.app(13))
                         .foregroundColor(palette.textFaint)
                 }
             }
@@ -600,5 +749,7 @@ struct SidebarView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(count.map { "\(title), \($0) papers" } ?? title)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 }

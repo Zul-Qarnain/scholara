@@ -17,11 +17,15 @@ integration:
   in Documents): papers, collections, saved searches, custom themes
   and the theme choice. Delete to Trash, restore, permanent delete
   and empty trash really mutate it, with confirmation and Undo.
-- **Add by identifier** validates DOI / arXiv / ISBN / PMID shapes
-  locally and saves the paper immediately (no metadata invented);
-  resolving metadata and fetching a legal open-access PDF is the Rust
-  ingest crate's job and is not wired here. Manual add and BibTeX/RIS
-  import (file picker or paste) work locally.
+- **Add by identifier** really fetches metadata (no API key):
+  Crossref then OpenAlex for DOIs, the arXiv API for arXiv ids and
+  10.48550/arXiv.* DOIs, Open Library then Google Books for ISBNs,
+  PubMed for PMIDs. Duplicates are blocked on every normalised
+  identifier key, including trashed papers; a failed fetch offers an
+  explicit save-identifier-only fallback. Fetching a legal
+  open-access PDF is still the Rust ingest crate's job and is not
+  wired here. Manual add and BibTeX/RIS import (file picker or paste)
+  work locally.
 - **Backup** exports/imports the single-file backup zip (manifest +
   library.json + settings.json) through the file picker/share sheet,
   with a safety copy before restore. Android backups restore from
@@ -29,8 +33,13 @@ integration:
 - **Custom themes** are edited in-app (all 18 roles, hex + swatches,
   live preview, contrast warning) and import/export as JSON in the
   shape shared with Android.
-- **Sync, feeds, PDF attachments and update checks** show a dialog
-  saying they are not wired on iOS yet, instead of pretending to work.
+- **Sync, feeds and PDF attachments** are labelled not available
+  yet and show a dialog saying they are not wired on iOS yet, instead
+  of pretending to work.
+- **Update checks** are real: GitHub Releases, automatically at most
+  once per 24 hours when the Settings toggle is on (default on), plus
+  a manual Check for updates any time. iOS notifies and opens the
+  release page — it never installs silently.
 - The command palette searches titles and abstracts, the stand-in for
   the desktop's in-PDF search until the core is linked.
 - CI builds an **unsigned simulator build** (`CODE_SIGNING_ALLOWED=NO`).
@@ -49,8 +58,8 @@ crates, the way Android links them over JNI:
    `crates/scholara-android`).
 2. Migrate the local `library.json` into the core's `library.sqlite`
    (or sync it) instead of keeping a phone-only store.
-3. Wire identifier resolution, sync, feeds and attachments to the
-   core and delete the "not wired yet" dialogs.
+3. Wire sync, feeds and attachments to the core and delete the
+   "not wired yet" dialogs.
 4. Only then consider signing/TestFlight — that needs a paid Apple
    Developer account and is a maintainer decision, not a CI default.
 
@@ -83,15 +92,21 @@ launches the app, screenshots every screen, and uploads the zipped `.app`
 plus the screenshots as artifacts. On a tag it also attaches the simulator
 zip to the GitHub release (mirroring the Android publish job).
 
-Screenshot routing is built into the app for CI: set `SCHOLARA_SCREEN` to
-`empty`, `drawer`, `library`, `details`, `delete`, `backup`,
-`theme-editor`, `add`, `palette` or `settings` (and optionally
-`SCHOLARA_THEME` to `midnight`, `parchment` or `ink`, and
-`SCHOLARA_DEMO=1` to load the labelled example library) as an
-environment variable — via simctl that is
-`SIMCTL_CHILD_SCHOLARA_SCREEN=details xcrun simctl launch <udid> org.scholara.ios`
-— or as a launch argument (`SCHOLARA_SCREEN=details`). Unset, the app opens
-on the library in the remembered theme, as normal.
+Screenshot routing is built into the app for CI and is **debug-only**
+(release builds ignore it; it must never mutate a real library): set
+`SCHOLARA_SCREEN` to `empty`, `drawer` (alias `sidebar`), `library`,
+`details`, `delete`, `backup`, `theme-editor`, `add`, `import`,
+`palette`, `search`, `queue`, `trash`, `select-all`, `settings`,
+`settings-updates` or `doi` (really fetches the Attention Is All You
+Need DOI into the demo library) — and optionally `SCHOLARA_THEME` to
+`midnight`, `parchment` or `ink`, and `SCHOLARA_DEMO=1` to load the
+labelled example library (the canonical 6 papers, identical to
+Android) — as an environment variable, via simctl that is
+`SIMCTL_CHILD_SCHOLARA_SCREEN=details xcrun simctl launch <udid> org.scholara.ios`,
+or as a launch argument (`SCHOLARA_SCREEN=details`). Unset, the app opens
+on the library in the remembered theme, as normal. CI asserts every
+routed screenshot differs byte-wise from the library shot, so a route
+that silently does nothing fails the job.
 
 ## Layout
 

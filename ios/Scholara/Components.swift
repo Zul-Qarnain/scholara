@@ -1,4 +1,16 @@
 import SwiftUI
+import UIKit
+
+extension Font {
+    /// Dynamic-Type-scaled app font: the point size is the size at the
+    /// default (.large) content size and grows/shrinks with the user's
+    /// system text size, unlike a fixed `.system(size:)`.
+    static func app(_ size: CGFloat, weight: Font.Weight = .regular,
+                    design: Font.Design = .default) -> Font {
+        let base = Font.system(size: size, relativeTo: .body).weight(weight)
+        return design == .monospaced ? base.monospaced() : base
+    }
+}
 
 // Shared pieces of the mobile v3 shell — identical layout, labels and
 // tokens on Android: hamburger + logo + one-line title + icon actions
@@ -86,18 +98,28 @@ struct IconButton: View {
     let palette: Palette
     let glyph: String
     let label: String
+    var systemName: String? = nil
+    var enabled: Bool = true
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Text(glyph)
-                .font(.system(size: 24))
-                .foregroundColor(palette.text)
-                .lineLimit(1)
-                .frame(width: 48, height: 48)
-                .contentShape(Rectangle())
+            Group {
+                if let systemName = systemName {
+                    Image(systemName: systemName)
+                        .font(.app(21, weight: .medium))
+                } else {
+                    Text(glyph)
+                        .font(.app(24))
+                }
+            }
+            .foregroundColor(enabled ? palette.text : palette.textFaint)
+            .lineLimit(1)
+            .frame(minWidth: 48, minHeight: 48)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(!enabled)
         .accessibilityLabel(label)
     }
 }
@@ -106,20 +128,29 @@ struct IconButton: View {
 struct BarButton: View {
     let palette: Palette
     let title: String
+    var destructive: Bool = false
+    var fullWidth: Bool = false
+    var enabled: Bool = true
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(palette.text)
-                .lineLimit(1)
+                .font(.app(14, weight: .semibold))
+                .foregroundColor(!enabled ? palette.textFaint
+                                 : destructive ? Color(hex: 0xf87171)
+                                 : palette.text)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
                 .padding(.horizontal, 14)
-                .frame(minHeight: 48)
+                .padding(.vertical, 6)
+                .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 48)
                 .background(palette.buttonBg)
                 .cornerRadius(8)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(!enabled)
     }
 }
 
@@ -128,16 +159,19 @@ struct AccentButton: View {
     let palette: Palette
     let title: String
     var enabled: Bool = true
+    var fullWidth: Bool = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.app(15, weight: .semibold))
                 .foregroundColor(enabled ? palette.onAccent : palette.textFaint)
-                .lineLimit(1)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
                 .padding(.horizontal, 18)
-                .frame(minHeight: 48)
+                .padding(.vertical, 6)
+                .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 48)
                 .background(enabled ? palette.accent : palette.buttonBg)
                 .cornerRadius(8)
         }
@@ -153,24 +187,26 @@ struct SectionLabel: View {
 
     var body: some View {
         Text(title)
-            .font(.system(size: 11, weight: .semibold))
+            .font(.app(11, weight: .semibold))
             .foregroundColor(palette.textFaint)
             .kerning(0.6)
     }
 }
 
-/// A #tag pill, 48pt touch target.
+/// A #tag pill (compact visual height; tappable uses wrap it in a
+/// 48pt frame).
 struct TagPill: View {
     let palette: Palette
     let title: String
 
     var body: some View {
         Text(title)
-            .font(.system(size: 13, weight: .medium))
+            .font(.app(13, weight: .medium))
             .foregroundColor(palette.tagText)
             .lineLimit(1)
-            .padding(.horizontal, 14)
-            .frame(minHeight: 48)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .frame(minHeight: 32)
             .background(palette.tagBg)
             .cornerRadius(999)
     }
@@ -183,27 +219,63 @@ struct StyledTextField: View {
     @Binding var text: String
     var mono: Bool = false
     var autoCapitalize: Bool = true
+    var label: String? = nil
+    var keyboard: UIKeyboardType = .default
+    var autoFocus: Bool = false
+    var showClear: Bool = false
+    var enabled: Bool = true
     var onSubmit: (() -> Void)? = nil
 
+    @FocusState private var focused: Bool
+
     var body: some View {
-        ZStack(alignment: .leading) {
-            if text.isEmpty {
-                Text(placeholder)
-                    .font(mono ? .system(size: 14, design: .monospaced)
-                               : .system(size: 15))
-                    .foregroundColor(palette.textFaint)
-                    .lineLimit(1)
+        HStack(spacing: 4) {
+            ZStack(alignment: .leading) {
+                if text.isEmpty {
+                    Text(placeholder)
+                        .font(mono ? .app(14, design: .monospaced) : .app(15))
+                        .foregroundColor(palette.textFaint)
+                        .lineLimit(1)
+                        .accessibilityHidden(true)
+                }
+                TextField("", text: $text)
+                    .font(mono ? .app(14, design: .monospaced) : .app(15))
+                    .foregroundColor(enabled ? palette.text : palette.textFaint)
+                    .autocorrectionDisabled(!autoCapitalize)
+                    .keyboardType(keyboard)
+                    .focused($focused)
+                    .disabled(!enabled)
+                    .submitLabel(.done)
+                    .onSubmit {
+                        focused = false
+                        onSubmit?()
+                    }
+                    .textInputAutocapitalization(autoCapitalize ? .sentences : .never)
+                    .accessibilityLabel(label ?? placeholder)
             }
-            TextField("", text: $text)
-                .font(mono ? .system(size: 14, design: .monospaced)
-                           : .system(size: 15))
-                .foregroundColor(palette.text)
-                .autocorrectionDisabled(!autoCapitalize)
-                .onSubmit { onSubmit?() }
-                .textInputAutocapitalization(autoCapitalize ? .sentences : .never)
+            if showClear, !text.isEmpty {
+                Button {
+                    text = ""
+                    focused = true
+                } label: {
+                    Text("✕")
+                        .font(.app(15, weight: .semibold))
+                        .foregroundColor(palette.textMuted)
+                        .frame(minWidth: 48, minHeight: 48)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear text")
+            }
         }
-        .padding(.horizontal, 12)
+        .padding(.leading, 12)
+        .padding(.trailing, showClear && !text.isEmpty ? 0 : 12)
         .frame(minHeight: 48)
+        .onAppear {
+            if autoFocus {
+                DispatchQueue.main.async { focused = true }
+            }
+        }
         .background(palette.codeBg)
         .cornerRadius(8)
         .overlay(
@@ -213,7 +285,7 @@ struct StyledTextField: View {
     }
 }
 
-/// A sort chip: every chip exactly 40pt tall, same 14pt horizontal
+/// A sort chip: at least 48pt tall, same 14pt horizontal
 /// padding and 13pt label, selected one outlined in accent.
 /// Identical on Android.
 struct SortChip: View {
@@ -225,12 +297,12 @@ struct SortChip: View {
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 13, weight: selected ? .bold : .semibold))
+                .font(.app(13, weight: selected ? .bold : .semibold))
                 .foregroundColor(palette.text)
                 .lineLimit(1)
-                .fixedSize()
                 .padding(.horizontal, 14)
-                .frame(height: 40)
+                .padding(.vertical, 6)
+                .frame(minHeight: 48)
                 .background(selected ? palette.cardActiveBg : palette.buttonBg)
                 .cornerRadius(8)
                 .overlay(
@@ -241,6 +313,7 @@ struct SortChip: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 }
 
@@ -259,21 +332,33 @@ struct TopBar: View {
     let onBackup: () -> Void
     let onSettings: () -> Void
     let onSearch: () -> Void
+    /// Permanent-drawer widths: the hamburger is honestly disabled.
+    var drawerEnabled: Bool = true
+    /// Selection mode disables the top-bar actions.
+    var actionsEnabled: Bool = true
 
     @State private var showOverflow = false
 
     var body: some View {
         HStack(alignment: .center, spacing: 0) {
             IconButton(palette: palette, glyph: "☰",
-                       label: "Open navigation drawer", action: onDrawer)
+                       label: drawerEnabled
+                           ? "Open navigation drawer"
+                           : "Navigation drawer is always visible",
+                       enabled: drawerEnabled, action: onDrawer)
             Button(action: onDrawer) {
                 LogoBadge(palette: palette, size: 36)
+                    .frame(minWidth: 48, minHeight: 48)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Scholara")
+            .disabled(!drawerEnabled)
+            .accessibilityLabel(drawerEnabled
+                                ? "Scholara, open navigation drawer"
+                                : "Scholara")
 
             Text("Scholara")
-                .font(.system(size: 19, weight: .bold))
+                .font(.app(19, weight: .bold))
                 .foregroundColor(palette.text)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -283,23 +368,27 @@ struct TopBar: View {
             Spacer(minLength: 0)
 
             IconButton(palette: palette, glyph: "＋",
-                       label: "Add paper", action: onAdd)
+                       label: "Add paper", enabled: actionsEnabled,
+                       action: onAdd)
             if width >= 360 {
                 IconButton(palette: palette, glyph: "⌕",
-                           label: "Search", action: onSearch)
+                           label: "Search", systemName: "magnifyingglass",
+                           enabled: actionsEnabled, action: onSearch)
             }
-            IconButton(palette: palette, glyph: "⋮", label: "More actions") {
+            IconButton(palette: palette, glyph: "⋮", label: "More actions",
+                       enabled: actionsEnabled) {
                 showOverflow = true
             }
         }
         .padding(.horizontal, 4)
-        .frame(height: 56)
+        .frame(minHeight: 56)
         .background(palette.barBg)
         .confirmationDialog("Scholara", isPresented: $showOverflow,
                             titleVisibility: .visible) {
+            Button("Search") { onSearch() }
             Button("Command palette") { onPalette() }
             Button("Import BibTeX / RIS") { onImport() }
-            Button("Sync") { onSync() }
+            Button("Sync (not available yet)") { onSync() }
             Button("Backup") { onBackup() }
             Button("Settings") { onSettings() }
             Button("Cancel", role: .cancel) {}
@@ -322,47 +411,53 @@ struct BottomNav: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 0) {
-            item(glyph: "▤", label: "Library", key: "library", action: onLibrary)
-            item(glyph: "⌕", label: "Search", key: "search", action: onSearch)
+            item(systemName: "books.vertical", label: "Library",
+                 key: "library", action: onLibrary)
+            item(systemName: "magnifyingglass", label: "Search",
+                 key: "search", action: onSearch)
 
             Button(action: onAdd) {
                 Text("＋")
-                    .font(.system(size: 28, weight: .bold))
+                    .font(.app(28, weight: .bold))
                     .foregroundColor(palette.onAccent)
                     .lineLimit(1)
                     .frame(width: 52, height: 52)
                     .background(palette.accent)
                     .clipShape(Circle())
+                    .frame(maxWidth: .infinity, minHeight: 56)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Add paper")
-            .frame(maxWidth: .infinity, minHeight: 56)
 
-            item(glyph: "☰", label: "Queue", key: "queue", action: onQueue)
-            item(glyph: "⚙", label: "Settings", key: "settings", action: onSettings)
+            item(systemName: "list.bullet", label: "Queue",
+                 key: "queue", action: onQueue)
+            item(systemName: "gearshape", label: "Settings",
+                 key: "settings", action: onSettings)
         }
         .padding(.horizontal, 4)
-        .padding(.vertical, 4)
-        .frame(height: 64)
+        .padding(.vertical, 2)
+        .frame(minHeight: 60)
         .background(palette.barBg)
     }
 
     /// 24pt glyph in a fixed 28pt box over a 12pt label in a fixed
     /// 16pt box, centred in a 56pt cell — baselines line up across
     /// tabs. The selected tab (Library is home) gets a filled pill.
-    private func item(glyph: String, label: String, key: String,
+    private func item(systemName: String, label: String, key: String,
                       action: @escaping () -> Void) -> some View {
         let isActive = active == key
         return Button(action: action) {
-            VStack(spacing: 0) {
-                Text(glyph)
-                    .font(.system(size: 24, weight: isActive ? .bold : .regular))
+            VStack(spacing: 1) {
+                Image(systemName: systemName)
+                    .font(.app(21, weight: isActive ? .bold : .regular))
                     .lineLimit(1)
-                    .frame(height: 28)
+                    .frame(minHeight: 26)
                 Text(label)
-                    .font(.system(size: 12, weight: isActive ? .bold : .regular))
-                    .lineLimit(1)
-                    .frame(height: 16)
+                    .font(.app(12, weight: isActive ? .bold : .regular))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .frame(minHeight: 15)
             }
             .foregroundColor(isActive ? palette.accent : palette.textMuted)
             .frame(maxWidth: .infinity, minHeight: 56)
@@ -372,6 +467,7 @@ struct BottomNav: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label == "Library" ? "Library (home)" : label)
+        .accessibilityAddTraits(isActive ? [.isSelected] : [])
     }
 }
 
@@ -379,23 +475,35 @@ struct BottomNav: View {
 struct UndoSnackbar: View {
     let palette: Palette
     let message: String
+    var onDismiss: (() -> Void)? = nil
     let onUndo: () -> Void
 
     var body: some View {
         HStack(spacing: 10) {
             Text(message)
-                .font(.system(size: 14))
+                .font(.app(14))
                 .foregroundColor(palette.text)
                 .lineLimit(2)
             Spacer(minLength: 0)
             Button(action: onUndo) {
                 Text("Undo")
-                    .font(.system(size: 15, weight: .bold))
+                    .font(.app(15, weight: .bold))
                     .foregroundColor(palette.accent)
                     .frame(minWidth: 56, minHeight: 48)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            if let onDismiss = onDismiss {
+                Button(action: onDismiss) {
+                    Text("✕")
+                        .font(.app(15, weight: .semibold))
+                        .foregroundColor(palette.textMuted)
+                        .frame(minWidth: 48, minHeight: 48)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss")
+            }
         }
         .padding(.leading, 16)
         .padding(.trailing, 8)

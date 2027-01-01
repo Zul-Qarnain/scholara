@@ -14,6 +14,7 @@ struct AddView: View {
     /// Prefilled identifier (screenshot routing only; normally empty).
     let prefill: String
     var startManually: Bool = false
+    var maxHeight: CGFloat = 640
     let onClose: () -> Void
     let onAdded: (String) -> Void
 
@@ -22,15 +23,20 @@ struct AddView: View {
     @State private var notice: String? = nil
     @State private var fetching = false
     @State private var fetchError: String? = nil
-    /// Save-identifier-only is offered after a failed fetch, never
-    /// after a duplicate block.
-    @State private var offerSaveOnly = false
+    /// Save-identifier-only is bound to the identifier whose fetch
+    /// actually failed — never to whatever is typed later.
+    @State private var failedKind: IdentifierKind? = nil
+    @State private var failedValue: String? = nil
+    /// Generation guard: cancelling (or superseding) a fetch makes
+    /// its completion a no-op.
+    @State private var fetchGeneration = 0
     // Manual form.
     @State private var title = ""
     @State private var authors = ""
     @State private var year = ""
     @State private var venue = ""
     @State private var doi = ""
+    @State private var tags = ""
     @State private var type = "journal-article"
     @State private var formError: String? = nil
 
@@ -39,15 +45,17 @@ struct AddView: View {
     private var identifierValid: Bool { kind != nil }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if manual {
-                manualForm
-            } else {
-                identifierForm
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if manual {
+                    manualForm
+                } else {
+                    identifierForm
+                }
             }
+            .padding(18)
         }
-        .padding(18)
-        .frame(maxWidth: 520)
+        .frame(maxWidth: 520, maxHeight: maxHeight)
         .background(palette.panelBg)
         .cornerRadius(14)
         .overlay(
@@ -55,65 +63,97 @@ struct AddView: View {
                 .stroke(palette.border, lineWidth: 1)
         )
         .padding(.horizontal, 18)
+        .scrollDismissesKeyboard(.interactively)
         .onAppear {
             if identifier.isEmpty { identifier = prefill }
             if startManually { manual = true }
         }
+        .onDisappear { cancelFetch() }
+        .onChange(of: identifier) { _ in
+            // Editing clears a stale error / save-only offer.
+            if !fetching {
+                fetchError = nil
+                failedKind = nil
+                failedValue = nil
+            }
+        }
+    }
+
+    private func cancelFetch() {
+        fetchGeneration += 1
+        fetching = false
+    }
+
+    private func close() {
+        cancelFetch()
+        onClose()
     }
 
     @ViewBuilder
     private var identifierForm: some View {
         Text("Add by identifier")
-            .font(.system(size: 19, weight: .bold))
+            .font(.app(19, weight: .bold))
             .foregroundColor(palette.text)
         Text("Paste a DOI, arXiv ID, ISBN or PMID (a doi.org link works too). Scholara fetches the title, authors and year from Crossref, arXiv, Open Library or PubMed and saves the paper to this device.")
-            .font(.system(size: 14))
+            .font(.app(14))
             .foregroundColor(palette.textMuted)
             .fixedSize(horizontal: false, vertical: true)
 
-        StyledTextField(palette: palette, placeholder: "10.0000/example.alpha",
-                        text: $identifier, mono: true, autoCapitalize: false)
+        StyledTextField(palette: palette, placeholder: "DOI, arXiv ID, ISBN or PMID",
+                        text: $identifier, mono: true, autoCapitalize: false,
+                        label: "Identifier", keyboard: .URL,
+                        autoFocus: true, showClear: true,
+                        enabled: !fetching) {
+            if identifierValid && !fetching { fetchAndAdd() }
+        }
 
         if fetching {
             HStack(spacing: 10) {
                 ProgressView()
                 Text("Fetching metadata…")
-                    .font(.system(size: 13))
+                    .font(.app(13))
                     .foregroundColor(palette.textMuted)
             }
         } else if let fetchError = fetchError {
             Text(fetchError)
-                .font(.system(size: 13))
+                .font(.app(13))
                 .foregroundColor(Color(hex: 0xf87171))
                 .fixedSize(horizontal: false, vertical: true)
-            if offerSaveOnly {
+            if let failedKind = failedKind, let failedValue = failedValue {
             BarButton(palette: palette,
-                      title: "Save identifier only (no metadata)") {
-                guard let kind = kind else { return }
-                let paper = store.addByIdentifier(
-                    kind: kind,
-                    value: IdentifierValidator.normalised(identifier))
+                      title: "Save identifier only (no metadata)",
+                      fullWidth: true) {
+                if let duplicate = store.findDuplicate(kind: failedKind,
+                                                       value: failedValue) {
+                    fetchError = "Already in your library: \u{201C}\(duplicate.title)\u{201D}. No second copy was added."
+                    self.failedKind = nil
+                    self.failedValue = nil
+                    return
+                }
+                let paper = store.addByIdentifier(kind: failedKind,
+                                                  value: failedValue)
                 onAdded(paper.id)
             }
             }
         } else if !identifier.trimmingCharacters(in: .whitespaces).isEmpty {
             if let kind = kind {
                 Text("Recognised as a \(kind.rawValue).")
-                    .font(.system(size: 13))
+                    .font(.app(13))
                     .foregroundColor(palette.accent)
             } else {
                 Text("That doesn't look like a DOI, arXiv ID, ISBN or PMID yet.")
-                    .font(.system(size: 13))
+                    .font(.app(13))
                     .foregroundColor(Color(hex: 0xf87171))
             }
         }
 
         HStack(spacing: 10) {
-            Spacer()
-            BarButton(palette: palette, title: "Cancel", action: onClose)
+            BarButton(palette: palette, title: "Cancel", fullWidth: true,
+                      action: close)
             AccentButton(palette: palette,
                          title: fetching ? "Fetching…" : "Add",
-                         enabled: identifierValid && !fetching) {
+                         enabled: identifierValid && !fetching,
+                         fullWidth: true) {
                 fetchAndAdd()
             }
         }
@@ -121,12 +161,15 @@ struct AddView: View {
         Divider().background(palette.border)
 
         Button {
+            cancelFetch()
             notice = nil
             manual = true
         } label: {
             Text("Add manually instead")
-                .font(.system(size: 14, weight: .medium))
+                .font(.app(14, weight: .medium))
                 .foregroundColor(palette.accent)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -134,41 +177,47 @@ struct AddView: View {
     @ViewBuilder
     private var manualForm: some View {
         Text("Add manually")
-            .font(.system(size: 19, weight: .bold))
+            .font(.app(19, weight: .bold))
             .foregroundColor(palette.text)
         if let notice = notice {
             Text(notice)
-                .font(.system(size: 13))
+                .font(.app(13))
                 .foregroundColor(palette.textMuted)
                 .fixedSize(horizontal: false, vertical: true)
         }
 
-        ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 SectionLabel(palette: palette, title: "TITLE")
-                StyledTextField(palette: palette, placeholder: "Paper title",
-                                text: $title)
+                StyledTextField(palette: palette, placeholder: "Paper title (required)",
+                                text: $title, label: "Title", autoFocus: true)
                 SectionLabel(palette: palette, title: "AUTHORS (SEMICOLON SEPARATED)")
                 StyledTextField(palette: palette,
                                 placeholder: "Example, Ada; Sample, Alan",
-                                text: $authors)
-                HStack(spacing: 10) {
+                                text: $authors, label: "Authors")
+                HStack(alignment: .top, spacing: 10) {
                     VStack(alignment: .leading, spacing: 6) {
                         SectionLabel(palette: palette, title: "YEAR")
-                        StyledTextField(palette: palette, placeholder: "2026",
-                                        text: $year, autoCapitalize: false)
+                        StyledTextField(palette: palette, placeholder: "Blank if unknown",
+                                        text: $year, autoCapitalize: false,
+                                        label: "Year", keyboard: .numberPad)
                     }
-                    .frame(width: 100)
+                    .frame(minWidth: 110, maxWidth: 150)
                     VStack(alignment: .leading, spacing: 6) {
                         SectionLabel(palette: palette, title: "VENUE")
                         StyledTextField(palette: palette,
                                         placeholder: "Journal / publisher",
-                                        text: $venue)
+                                        text: $venue, label: "Venue")
                     }
                 }
                 SectionLabel(palette: palette, title: "DOI (OPTIONAL)")
                 StyledTextField(palette: palette, placeholder: "10.0000/example",
-                                text: $doi, mono: true, autoCapitalize: false)
+                                text: $doi, mono: true, autoCapitalize: false,
+                                label: "DOI", keyboard: .URL)
+                SectionLabel(palette: palette, title: "TAGS (COMMA SEPARATED)")
+                StyledTextField(palette: palette,
+                                placeholder: "methods, reading",
+                                text: $tags, autoCapitalize: false,
+                                label: "Tags")
                 SectionLabel(palette: palette, title: "TYPE")
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -178,32 +227,35 @@ struct AddView: View {
                                 type = option
                             } label: {
                                 Text(option)
-                                    .font(.system(size: 13, weight: .semibold))
+                                    .font(.app(13, weight: .semibold))
                                     .foregroundColor(palette.text)
-                                    .fixedSize()
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 7)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .frame(minHeight: 48)
                                     .background(type == option ? palette.cardActiveBg
                                                                 : palette.buttonBg)
                                     .cornerRadius(8)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityAddTraits(
+                                type == option ? [.isSelected] : [])
                         }
                     }
                 }
-                if let formError = formError {
-                    Text(formError)
-                        .font(.system(size: 13))
-                        .foregroundColor(Color(hex: 0xf87171))
-                }
             }
+        if let formError = formError {
+            Text(formError)
+                .font(.app(13, weight: .semibold))
+                .foregroundColor(Color(hex: 0xf87171))
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(maxHeight: 380)
 
         HStack(spacing: 10) {
-            Spacer()
-            BarButton(palette: palette, title: "Cancel", action: onClose)
-            AccentButton(palette: palette, title: "Add paper") {
+            BarButton(palette: palette, title: "Cancel", fullWidth: true,
+                      action: close)
+            AccentButton(palette: palette, title: "Add paper",
+                         fullWidth: true) {
                 saveManual()
             }
         }
@@ -213,20 +265,33 @@ struct AddView: View {
         guard let kind = kind else { return }
         let value = IdentifierValidator.normalised(identifier)
         if let duplicate = store.findDuplicate(kind: kind, value: value) {
-            offerSaveOnly = false
+            failedKind = nil
+            failedValue = nil
             fetchError = "Already in your library: \u{201C}\(duplicate.title)\u{201D}. No second copy was added."
             return
         }
         fetching = true
         fetchError = nil
+        failedKind = nil
+        failedValue = nil
+        fetchGeneration += 1
+        let generation = fetchGeneration
         MetadataFetcher.fetch(kind: kind, value: value) { result in
+            // Cancelled or superseded while in flight: no effect.
+            guard generation == fetchGeneration else { return }
             fetching = false
             switch result {
             case .success(let fetched):
+                if let duplicate = store.findDuplicate(kind: kind,
+                                                       value: value) {
+                    fetchError = "Already in your library: \u{201C}\(duplicate.title)\u{201D}. No second copy was added."
+                    return
+                }
                 let paper = store.addFetched(fetched)
                 onAdded(paper.id)
             case .failure(let error):
-                offerSaveOnly = true
+                failedKind = kind
+                failedValue = value
                 fetchError = error.localizedDescription
             }
         }
@@ -241,18 +306,30 @@ struct AddView: View {
         let cleanYear = year.trimmingCharacters(in: .whitespaces)
         var yearValue = 0
         if !cleanYear.isEmpty {
-            guard let parsed = Int(cleanYear), parsed > 0 else {
-                formError = "Year must be a number, like 2026."
+            guard let parsed = Int(cleanYear), (1000...2100).contains(parsed)
+            else {
+                formError = "Year must be blank (unknown) or a year like 2026."
                 return
             }
             yearValue = parsed
         }
         let cleanDoi = IdentifierValidator.normalised(doi)
-        if !cleanDoi.isEmpty,
-           store.findDuplicate(kind: .doi, value: cleanDoi) != nil {
-            formError = "A paper with this DOI is already in your library. No second copy was added."
-            return
+        if !cleanDoi.isEmpty {
+            guard IdentifierValidator.kind(of: cleanDoi) == .doi else {
+                formError = "That DOI doesn't look valid (expected 10.xxxx/…). Clear it or fix it."
+                return
+            }
+            if let duplicate = store.findDuplicate(kind: .doi,
+                                                   value: cleanDoi) {
+                formError = "Already in your library: \u{201C}\(duplicate.title)\u{201D}. No second copy was added."
+                return
+            }
         }
+        formError = nil
+        var seenTags: Set<String> = []
+        let cleanTags = tags.split(separator: ",")
+            .map { DetailsView.normalisedTag(String($0)) }
+            .filter { !$0.isEmpty && seenTags.insert($0).inserted }
         let paper = store.addPaper(
             title: cleanTitle,
             authors: authors.split(separator: ";")
@@ -262,6 +339,7 @@ struct AddView: View {
             venue: venue.trimmingCharacters(in: .whitespaces),
             type: type,
             doi: cleanDoi,
+            tags: cleanTags,
             url: cleanDoi.isEmpty ? "" : "https://doi.org/\(cleanDoi)"
         )
         onAdded(paper.id)
@@ -285,6 +363,7 @@ struct PaletteView: View {
     @ObservedObject var store: LibraryStore
     /// Prefilled query (screenshot routing only; normally empty).
     let prefill: String
+    var maxHeight: CGFloat = 640
     let onClose: () -> Void
     let onOpenPaper: (String) -> Void
     let onCommand: (PaletteCommand) -> Void
@@ -302,57 +381,131 @@ struct PaletteView: View {
     }
 
     private var passages: [Passage] {
-        let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
+        let needle = query.trimmingCharacters(in: .whitespaces)
         guard !needle.isEmpty else { return [] }
         var results: [Passage] = []
         for paper in store.papers where !paper.isTrashed {
-            let abstract = paper.abstractText
-            if let range = abstract.lowercased().range(of: needle) {
-                results.append(Passage(paper: paper,
-                                       snippet: snippet(in: abstract, around: range)))
-            } else if paper.title.lowercased().contains(needle) {
-                results.append(Passage(paper: paper,
-                                       snippet: abstract.isEmpty ? paper.metaLine : abstract))
+            // Case-insensitive ranges on the original strings, so
+            // snippet indices always belong to the string they cut.
+            if let range = paper.abstractText.range(
+                of: needle, options: .caseInsensitive) {
+                results.append(Passage(
+                    paper: paper,
+                    snippet: snippet(in: paper.abstractText, around: range)))
+            } else if paper.title.range(of: needle,
+                                         options: .caseInsensitive) != nil
+                        || paper.authorsLine.range(
+                            of: needle, options: .caseInsensitive) != nil
+                        || paper.doi.range(of: needle,
+                                           options: .caseInsensitive) != nil
+                        || paper.tags.contains(where: {
+                            $0.range(of: needle,
+                                     options: .caseInsensitive) != nil
+                        }) {
+                results.append(Passage(
+                    paper: paper,
+                    snippet: paper.abstractText.isEmpty
+                        ? paper.metaLine : paper.abstractText))
             }
         }
         return results
     }
 
+    private struct Command: Identifiable {
+        let title: String
+        let icon: String
+        let action: PaletteCommand
+        var id: String { title }
+    }
+
+    private var allCommands: [Command] {
+        var commands: [Command] = [
+            Command(title: "Add by identifier…", icon: "plus.circle",
+                    action: .addByIdentifier),
+            Command(title: "Add manually…", icon: "square.and.pencil",
+                    action: .addManually),
+            Command(title: "Import BibTeX / RIS…", icon: "tray.and.arrow.down",
+                    action: .importLibrary),
+            Command(title: "Backup…", icon: "externaldrive",
+                    action: .backup),
+            Command(title: "Sync (not available yet)", icon: "arrow.triangle.2.circlepath",
+                    action: .syncNow),
+            Command(title: "Settings", icon: "gearshape", action: .settings),
+            Command(title: "New custom theme…", icon: "paintpalette",
+                    action: .newCustomTheme),
+        ]
+        for theme in ThemeId.allCases {
+            commands.append(Command(title: "Theme: \(theme.label)",
+                                    icon: "circle.lefthalf.filled",
+                                    action: .theme(theme.rawValue)))
+        }
+        for theme in store.customThemes {
+            commands.append(Command(title: "Theme: \(theme.name)",
+                                    icon: "circle.lefthalf.filled",
+                                    action: .theme("custom:" + theme.name)))
+        }
+        return commands
+    }
+
+    private var filteredCommands: [Command] {
+        let needle = query.trimmingCharacters(in: .whitespaces)
+        guard !needle.isEmpty else { return allCommands }
+        return allCommands.filter {
+            $0.title.range(of: needle, options: .caseInsensitive) != nil
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let foundPassages = passages
+        let commands = filteredCommands
+        let searching = !query.trimmingCharacters(in: .whitespaces).isEmpty
+        return VStack(alignment: .leading, spacing: 12) {
             StyledTextField(palette: palette,
-                            placeholder: "Search papers or type a command…",
-                            text: $query, autoCapitalize: false)
+                            placeholder: "Search papers, authors, DOI or a command…",
+                            text: $query, autoCapitalize: false,
+                            label: "Command palette search",
+                            autoFocus: true, showClear: true)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    if searching && foundPassages.isEmpty && commands.isEmpty {
+                        Text("No papers or commands match \u{201C}\(query)\u{201D}.")
+                            .font(.app(14))
+                            .foregroundColor(palette.textMuted)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                            .background(palette.cardBg)
+                            .cornerRadius(10)
+                    }
+
                     VStack(alignment: .leading, spacing: 8) {
                         SectionLabel(palette: palette, title: "PAPERS")
-                        if query.trimmingCharacters(in: .whitespaces).isEmpty {
-                            Text("Type to search titles and abstracts.")
-                                .font(.system(size: 14))
+                        if !searching {
+                            Text("Type to search titles, authors, DOIs, tags and abstracts.")
+                                .font(.app(14))
                                 .foregroundColor(palette.textMuted)
-                        } else if passages.isEmpty {
-                            Text("No passages match “\(query)”.")
-                                .font(.system(size: 14))
+                        } else if foundPassages.isEmpty {
+                            Text("No papers match \u{201C}\(query)\u{201D}.")
+                                .font(.app(14))
                                 .foregroundColor(palette.textMuted)
                         } else {
-                            ForEach(passages) { entry in
+                            ForEach(foundPassages) { entry in
                                 Button {
                                     onOpenPaper(entry.paper.id)
                                 } label: {
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(entry.paper.title)
-                                            .font(.system(size: 14, weight: .bold))
+                                            .font(.app(14, weight: .bold))
                                             .foregroundColor(palette.text)
                                             .multilineTextAlignment(.leading)
                                         Text(entry.snippet)
-                                            .font(.system(size: 13))
+                                            .font(.app(13))
                                             .foregroundColor(palette.textMuted)
                                             .multilineTextAlignment(.leading)
                                             .lineLimit(2)
                                     }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .frame(maxWidth: .infinity, minHeight: 48,
+                                           alignment: .leading)
                                     .padding(12)
                                     .background(palette.cardBg)
                                     .cornerRadius(10)
@@ -360,41 +513,34 @@ struct PaletteView: View {
                                         RoundedRectangle(cornerRadius: 10)
                                             .stroke(palette.border, lineWidth: 1)
                                     )
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                             }
                         }
                     }
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        SectionLabel(palette: palette, title: "COMMANDS")
-                            .padding(.bottom, 6)
-                        commandRow("Add by identifier…", highlighted: true) {
-                            onCommand(.addByIdentifier)
-                        }
-                        commandRow("Add manually…") { onCommand(.addManually) }
-                        commandRow("Import BibTeX / RIS…") { onCommand(.importLibrary) }
-                        commandRow("Backup…") { onCommand(.backup) }
-                        commandRow("Sync now") { onCommand(.syncNow) }
-                        commandRow("Settings") { onCommand(.settings) }
-                        commandRow("New custom theme…") { onCommand(.newCustomTheme) }
-                        ForEach(ThemeId.allCases, id: \.self) { theme in
-                            commandRow("Theme: \(theme.label)") {
-                                onCommand(.theme(theme.rawValue))
-                            }
-                        }
-                        ForEach(store.customThemes) { theme in
-                            commandRow("Theme: \(theme.name)") {
-                                onCommand(.theme("custom:" + theme.name))
+                    if !commands.isEmpty {
+                        VStack(alignment: .leading, spacing: 2) {
+                            SectionLabel(palette: palette, title: "COMMANDS")
+                                .padding(.bottom, 6)
+                            ForEach(Array(commands.enumerated()),
+                                    id: \.element.id) { index, command in
+                                commandRow(command.title, icon: command.icon,
+                                           highlighted: index == 0) {
+                                    onCommand(command.action)
+                                }
                             }
                         }
                     }
                 }
+                .padding(.bottom, 8)
             }
-            .frame(maxHeight: 480)
+            .frame(maxHeight: max(160, maxHeight - 110))
+            .scrollDismissesKeyboard(.interactively)
         }
         .padding(16)
-        .frame(maxWidth: 540)
+        .frame(maxWidth: 540, maxHeight: maxHeight)
         .background(palette.panelBg)
         .cornerRadius(14)
         .overlay(
@@ -407,17 +553,30 @@ struct PaletteView: View {
         }
     }
 
-    private func commandRow(_ title: String, highlighted: Bool = false,
+    private func commandRow(_ title: String, icon: String,
+                            highlighted: Bool = false,
                             action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title)
-                .font(.system(size: 15, weight: highlighted ? .semibold : .regular))
-                .foregroundColor(highlighted ? palette.text : palette.textMuted)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 12)
-                .frame(minHeight: 48)
-                .background(highlighted ? palette.cardActiveBg : Color.clear)
-                .cornerRadius(8)
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.app(18))
+                    .foregroundColor(highlighted ? palette.accent
+                                                 : palette.textMuted)
+                    .frame(minWidth: 28, minHeight: 28)
+                Text(title)
+                    .font(.app(15, weight: highlighted ? .semibold : .regular))
+                    .foregroundColor(highlighted ? palette.text
+                                                 : palette.textMuted)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, minHeight: 52)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+            .background(highlighted ? palette.cardActiveBg : Color.clear)
+            .cornerRadius(8)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -439,34 +598,46 @@ struct PaletteView: View {
 
 struct ImportView: View {
     @ObservedObject var store: LibraryStore
+    var maxHeight: CGFloat = 640
     let onClose: () -> Void
-    let onImported: (Int) -> Void
+    /// (added, skippedDuplicates)
+    let onImported: (Int, Int) -> Void
 
     @State private var paste = ""
     @State private var showFileImporter = false
     @State private var message: String? = nil
+    @ScaledMetric(relativeTo: .body) private var editorHeight: CGFloat = 150
 
     private var palette: Palette { store.palette }
 
     var body: some View {
+        ScrollView {
         VStack(alignment: .leading, spacing: 14) {
             Text("Import library")
-                .font(.system(size: 19, weight: .bold))
+                .font(.app(19, weight: .bold))
                 .foregroundColor(palette.text)
-            Text("Import BibTeX or RIS — pick a .bib/.ris file, or paste the text below. Papers are added to this device's library.")
-                .font(.system(size: 14))
+            Text("Import BibTeX or RIS — pick a .bib/.ris file, or paste the text below. Papers are added to this device's library; duplicates are skipped.")
+                .font(.app(14))
                 .foregroundColor(palette.textMuted)
                 .fixedSize(horizontal: false, vertical: true)
 
             ZStack(alignment: .topLeading) {
                 RoundedRectangle(cornerRadius: 8).fill(palette.codeBg)
+                if paste.isEmpty {
+                    Text("Paste BibTeX or RIS here…")
+                        .font(.app(13, design: .monospaced))
+                        .foregroundColor(palette.textFaint)
+                        .padding(12)
+                        .accessibilityHidden(true)
+                }
                 TextEditor(text: $paste)
-                    .font(.system(size: 13, design: .monospaced))
+                    .font(.app(13, design: .monospaced))
                     .foregroundColor(palette.text)
                     .scrollContentBackground(.hidden)
                     .padding(6)
+                    .accessibilityLabel("BibTeX or RIS text to import")
             }
-            .frame(height: 150)
+            .frame(minHeight: editorHeight)
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
                     .stroke(palette.border, lineWidth: 1)
@@ -474,28 +645,27 @@ struct ImportView: View {
 
             if let message = message {
                 Text(message)
-                    .font(.system(size: 13))
-                    .foregroundColor(palette.accent)
+                    .font(.app(13, weight: .semibold))
+                    .foregroundColor(Color(hex: 0xf87171))
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
-            HStack(spacing: 10) {
-                Spacer(minLength: 0)
-                BarButton(palette: palette, title: "Cancel", action: onClose)
-                BarButton(palette: palette, title: "Choose file") {
+            VStack(spacing: 10) {
+                AccentButton(palette: palette, title: "Import pasted",
+                             fullWidth: true) {
+                    runImport(paste)
+                }
+                BarButton(palette: palette, title: "Choose file",
+                          fullWidth: true) {
                     showFileImporter = true
                 }
-                AccentButton(palette: palette, title: "Import pasted") {
-                    let added = store.importText(paste)
-                    if added == 0 {
-                        message = "No BibTeX/RIS entries with a title found — nothing was imported."
-                    } else {
-                        onImported(added)
-                    }
-                }
+                BarButton(palette: palette, title: "Cancel",
+                          fullWidth: true, action: onClose)
             }
         }
         .padding(18)
-        .frame(maxWidth: 520)
+        }
+        .frame(maxWidth: 520, maxHeight: maxHeight)
         .background(palette.panelBg)
         .cornerRadius(14)
         .overlay(
@@ -503,6 +673,8 @@ struct ImportView: View {
                 .stroke(palette.border, lineWidth: 1)
         )
         .padding(.horizontal, 18)
+        .scrollDismissesKeyboard(.interactively)
+        .onChange(of: paste) { _ in message = nil }
         .fileImporter(isPresented: $showFileImporter,
                       allowedContentTypes: [.plainText, .data]) { result in
             switch result {
@@ -511,18 +683,25 @@ struct ImportView: View {
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 if let data = try? Data(contentsOf: url),
                    let text = String(data: data, encoding: .utf8) {
-                    let added = store.importText(text)
-                    if added == 0 {
-                        message = "No BibTeX/RIS entries with a title found — nothing was imported."
-                    } else {
-                        onImported(added)
-                    }
+                    runImport(text)
                 } else {
                     message = "Could not read that file as text."
                 }
-            case .failure:
-                message = "No file was chosen."
+            case .failure(let error):
+                // Cancelling the picker is not an error.
+                if (error as NSError).code != NSUserCancelledError {
+                    message = "Could not open that file."
+                }
             }
+        }
+    }
+
+    private func runImport(_ text: String) {
+        let report = store.importTextReporting(text)
+        if report.added == 0 && report.skippedDuplicates == 0 {
+            message = "No BibTeX/RIS entries with a title found — nothing was imported."
+        } else {
+            onImported(report.added, report.skippedDuplicates)
         }
     }
 }
@@ -571,26 +750,52 @@ struct ThemeDocument: FileDocument {
 /// Settings, mobile v3: Appearance (builtins + custom themes),
 /// Backup, Library (labelled demo, empty trash), About, Updates.
 /// Same sections and labels as Android.
+/// One-shot requests into Settings; consumed (reset to nil) after
+/// acting, so invoking one while already in Settings works and
+/// re-entering Settings never replays it.
+enum SettingsRequest: Equatable {
+    case backup
+    case updates
+    case newTheme
+}
+
 struct SettingsView: View {
     @ObservedObject var store: LibraryStore
     let onBack: () -> Void
-    /// CI screenshot routing: open the theme editor / backup at once.
-    var startWithThemeEditor: Bool = false
-    var focusBackup: Bool = false
-    var focusUpdates: Bool = false
+    @Binding var request: SettingsRequest?
+
+    private enum ActiveAlert: Identifiable {
+        case restore
+        case emptyTrash
+        case safetyRestore
+        case update
+        var id: String {
+            switch self {
+            case .restore: return "restore"
+            case .emptyTrash: return "emptyTrash"
+            case .safetyRestore: return "safetyRestore"
+            case .update: return "update"
+            }
+        }
+    }
 
     @State private var editingTheme: CustomTheme? = nil
+    @State private var themeEditorNonce = 0
     @State private var showThemeEditor = false
     @State private var showBackupExporter = false
+    @State private var backupDocument: BackupDocument? = nil
     @State private var showBackupImporter = false
     @State private var pendingRestore: Data? = nil
     @State private var restoreSummary = ""
-    @State private var confirmRestore = false
-    @State private var confirmEmptyTrash = false
-    @State private var message: String? = nil
+    @State private var activeAlert: ActiveAlert? = nil
+    @State private var appearanceMessage: String? = nil
+    @State private var backupMessage: String? = nil
+    @State private var libraryMessage: String? = nil
+    @State private var updateMessage: String? = nil
     @State private var autoCheckUpdates = UpdateChecker.autoCheckEnabled
     @State private var checkingUpdates = false
     @State private var availableUpdate: ReleaseInfo? = nil
+    @State private var lastChecked: Date? = UpdateChecker.lastCheck
 
     private var palette: Palette { store.palette }
 
@@ -602,7 +807,7 @@ struct SettingsView: View {
                         IconButton(palette: palette, glyph: "‹",
                                    label: "Back to library", action: onBack)
                         Text("Settings")
-                            .font(.system(size: 20, weight: .bold))
+                            .font(.app(20, weight: .bold))
                             .foregroundColor(palette.text)
                         Spacer(minLength: 0)
                     }
@@ -620,10 +825,11 @@ struct SettingsView: View {
                     }
                     Button {
                         editingTheme = nil
+                        themeEditorNonce += 1
                         showThemeEditor = true
                     } label: {
                         Text("＋  New custom theme")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.app(15, weight: .semibold))
                             .foregroundColor(palette.text)
                             .frame(maxWidth: .infinity, minHeight: 48)
                             .background(palette.buttonBg)
@@ -631,23 +837,32 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.plain)
                     Text("The theme is remembered on this device — it is a preference of this device, not library data. Custom themes can be exported and imported as JSON from the editor.")
-                        .font(.system(size: 13))
+                        .font(.app(13))
                         .foregroundColor(palette.textMuted)
                         .fixedSize(horizontal: false, vertical: true)
+                    if let appearanceMessage = appearanceMessage {
+                        Text(appearanceMessage)
+                            .font(.app(13, weight: .semibold))
+                            .foregroundColor(palette.accent)
+                    }
 
                     SectionLabel(palette: palette, title: "BACKUP")
                         .padding(.top, 10)
                         .id("backup")
                     Text("One backup file holds your library, settings and custom themes. Keep it somewhere safe; restoring replaces what is on this device (a safety copy is saved first).")
-                        .font(.system(size: 13))
+                        .font(.app(13))
                         .foregroundColor(palette.textMuted)
                         .fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 10) {
                         Button {
+                            // Generate the backup only when asked,
+                            // never during body rendering.
+                            backupDocument = BackupDocument(
+                                data: store.backupData())
                             showBackupExporter = true
                         } label: {
                             Text("Export backup")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.app(15, weight: .semibold))
                                 .foregroundColor(palette.onAccent)
                                 .frame(maxWidth: .infinity, minHeight: 48)
                                 .background(palette.accent)
@@ -658,7 +873,7 @@ struct SettingsView: View {
                             showBackupImporter = true
                         } label: {
                             Text("Restore backup")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.app(15, weight: .semibold))
                                 .foregroundColor(palette.text)
                                 .frame(maxWidth: .infinity, minHeight: 48)
                                 .background(palette.buttonBg)
@@ -666,17 +881,31 @@ struct SettingsView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    if let safetyURL = store.latestSafetyCopyURL() {
+                        BarButton(
+                            palette: palette,
+                            title: "Restore latest safety copy (\(safetyURL.lastPathComponent))",
+                            fullWidth: true) {
+                            activeAlert = .safetyRestore
+                        }
+                    }
+                    if let backupMessage = backupMessage {
+                        Text(backupMessage)
+                            .font(.app(13, weight: .semibold))
+                            .foregroundColor(palette.accent)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
 
                     SectionLabel(palette: palette, title: "LIBRARY")
                         .padding(.top, 10)
                     Button {
                         let added = store.loadExampleLibrary()
-                        message = added == 0
+                        libraryMessage = added == 0
                             ? "Example library is already loaded."
                             : "Loaded \(added) example papers (demo data)."
                     } label: {
                         Text("Load example library (demo)")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.app(15, weight: .semibold))
                             .foregroundColor(palette.text)
                             .frame(maxWidth: .infinity, minHeight: 48)
                             .background(palette.buttonBg)
@@ -684,14 +913,14 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.plain)
                     Text("Demo only: adds clearly-labelled example papers so you can look around. Your real library starts empty.")
-                        .font(.system(size: 13))
+                        .font(.app(13))
                         .foregroundColor(palette.textMuted)
                         .fixedSize(horizontal: false, vertical: true)
                     Button {
-                        confirmEmptyTrash = true
+                        activeAlert = .emptyTrash
                     } label: {
                         Text("Empty Trash")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.app(15, weight: .semibold))
                             .foregroundColor(palette.text)
                             .frame(maxWidth: .infinity, minHeight: 48)
                             .background(palette.buttonBg)
@@ -699,9 +928,9 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.plain)
 
-                    if let message = message {
-                        Text(message)
-                            .font(.system(size: 13))
+                    if let libraryMessage = libraryMessage {
+                        Text(libraryMessage)
+                            .font(.app(13, weight: .semibold))
                             .foregroundColor(palette.accent)
                     }
 
@@ -709,10 +938,10 @@ struct SettingsView: View {
                         .padding(.top, 10)
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Scholara v\(ScholaraVersion.current)")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.app(15, weight: .semibold))
                             .foregroundColor(palette.text)
                         Text("Local-first · no account needed")
-                            .font(.system(size: 13))
+                            .font(.app(13))
                             .foregroundColor(palette.textMuted)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -733,19 +962,21 @@ struct SettingsView: View {
                         DownloadBadge(palette: palette, size: 40)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Automatic updates")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.app(15, weight: .semibold))
                                 .foregroundColor(palette.text)
                             Text("Check GitHub Releases once a day. Nothing installs without your click.")
-                                .font(.system(size: 13))
+                                .font(.app(13))
                                 .foregroundColor(palette.textMuted)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer()
-                        Toggle("", isOn: $autoCheckUpdates)
+                        Toggle("Automatic updates", isOn: $autoCheckUpdates)
                             .labelsHidden()
                             .tint(palette.accent)
+                            .accessibilityLabel("Automatic updates")
                             .onChange(of: autoCheckUpdates) { enabled in
                                 UpdateChecker.autoCheckEnabled = enabled
+                                if enabled { checkForUpdates() }
                             }
                     }
                     .padding(12)
@@ -756,58 +987,67 @@ struct SettingsView: View {
                         RoundedRectangle(cornerRadius: 10)
                             .stroke(palette.border, lineWidth: 1)
                     )
-                    Text("Scholara v\(ScholaraVersion.current) · Last checked: \(UpdateChecker.lastCheck.map { $0.formatted(.iso8601.year().month().day()) } ?? "never")")
-                        .font(.system(size: 13))
+                    Text("Scholara v\(ScholaraVersion.current) · Last checked: \(lastChecked.map { $0.formatted(.iso8601.year().month().day()) } ?? "never")")
+                        .font(.app(13))
                         .foregroundColor(palette.textMuted)
                     BarButton(palette: palette,
                               title: checkingUpdates
-                                ? "Checking…" : "Check for updates") {
-                        checkingUpdates = true
-                        UpdateChecker.check { result in
-                            checkingUpdates = false
-                            switch result {
-                            case .success(let release):
-                                if let release = release {
-                                    availableUpdate = release
-                                } else {
-                                    message = "Scholara v\(ScholaraVersion.current) is up to date."
-                                }
-                            case .failure(let error):
-                                message = error.localizedDescription
-                            }
-                        }
+                                ? "Checking…" : "Check for updates",
+                              fullWidth: true,
+                              enabled: !checkingUpdates) {
+                        checkForUpdates()
+                    }
+                    if let updateMessage = updateMessage {
+                        Text(updateMessage)
+                            .font(.app(13, weight: .semibold))
+                            .foregroundColor(palette.accent)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 14)
+                .padding(.top, 14)
+                .padding(.bottom, 32)
             }
-            .onAppear {
-                if focusBackup {
-                    proxy.scrollTo("backup", anchor: .top)
-                }
-                if focusUpdates {
-                    proxy.scrollTo("updates", anchor: .top)
-                }
-                if startWithThemeEditor {
+            .scrollDismissesKeyboard(.interactively)
+            .task(id: request) {
+                guard let pending = request else { return }
+                // Let layout settle before scrolling to the anchor.
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard !Task.isCancelled else { return }
+                switch pending {
+                case .backup:
+                    withAnimation { proxy.scrollTo("backup", anchor: .top) }
+                case .updates:
+                    withAnimation { proxy.scrollTo("updates", anchor: .top) }
+                case .newTheme:
+                    editingTheme = nil
+                    themeEditorNonce += 1
                     showThemeEditor = true
                 }
+                if request == pending { request = nil }
             }
+            .onAppear { lastChecked = UpdateChecker.lastCheck }
         }
         .sheet(isPresented: $showThemeEditor) {
-            ThemeEditorView(store: store, existing: editingTheme) {
+            ThemeEditorView(store: store, existing: editingTheme,
+                            onMessage: { appearanceMessage = $0 }) {
                 showThemeEditor = false
             }
+            .id("\(editingTheme?.name ?? "new")-\(themeEditorNonce)")
         }
         .fileExporter(isPresented: $showBackupExporter,
-                      document: BackupDocument(data: store.backupData()),
+                      document: backupDocument ?? BackupDocument(data: Data()),
                       contentType: .zip,
                       defaultFilename: "scholara-backup.zip") { result in
             switch result {
             case .success:
-                message = "Backup exported."
-            case .failure:
-                message = "Backup export was cancelled."
+                backupMessage = "Backup exported."
+            case .failure(let error):
+                if (error as NSError).code != NSUserCancelledError {
+                    backupMessage = "Backup export failed."
+                }
             }
+            backupDocument = nil
         }
         .fileImporter(isPresented: $showBackupImporter,
                       allowedContentTypes: [.zip, .data]) { result in
@@ -819,54 +1059,94 @@ struct SettingsView: View {
                    let summary = store.backupSummary(data) {
                     pendingRestore = data
                     restoreSummary = summary
-                    confirmRestore = true
+                    activeAlert = .restore
                 } else {
-                    message = "That file is not a Scholara backup (manifest missing or unsupported)."
+                    backupMessage = "That file is not a Scholara backup (manifest missing or unsupported)."
                 }
-            case .failure:
-                message = "No file was chosen."
+            case .failure(let error):
+                if (error as NSError).code != NSUserCancelledError {
+                    backupMessage = "Could not open that file."
+                }
             }
         }
-        .alert("Restore this backup?", isPresented: $confirmRestore) {
-            Button("Cancel", role: .cancel) { pendingRestore = nil }
-            Button("Restore", role: .destructive) {
-                if let data = pendingRestore,
-                   let safety = store.applyRestore(data) {
-                    message = "Backup restored. Safety copy: \(safety)"
+        .alert(item: $activeAlert) { alert in
+            switch alert {
+            case .restore:
+                return Alert(
+                    title: Text("Restore this backup?"),
+                    message: Text(restoreSummary),
+                    primaryButton: .destructive(Text("Restore")) {
+                        if let data = pendingRestore,
+                           let safety = store.applyRestore(data) {
+                            backupMessage = "Backup restored. Safety copy: \(safety)"
+                        } else {
+                            backupMessage = "Restore failed — the backup could not be read."
+                        }
+                        pendingRestore = nil
+                    },
+                    secondaryButton: .cancel { pendingRestore = nil })
+            case .emptyTrash:
+                let count = store.scopedPapers(.trash).count
+                return Alert(
+                    title: Text("Empty Trash?"),
+                    message: Text("All \(count) \(count == 1 ? "paper" : "papers") in Trash will be permanently deleted from this device. This cannot be undone."),
+                    primaryButton: .destructive(Text("Empty Trash")) {
+                        let removed = store.emptyTrash()
+                        libraryMessage = removed == 0
+                            ? "Trash is already empty."
+                            : "Permanently deleted \(removed) \(removed == 1 ? "paper" : "papers")."
+                    },
+                    secondaryButton: .cancel())
+            case .safetyRestore:
+                return Alert(
+                    title: Text("Restore safety copy \(store.latestSafetyCopyURL()?.lastPathComponent ?? "")?"),
+                    message: Text("This replaces the library on this device with the safety copy saved before the last restore."),
+                    primaryButton: .destructive(Text("Restore safety copy")) {
+                        do {
+                            try store.restoreLatestSafetyCopy()
+                            backupMessage = "Safety copy restored."
+                        } catch {
+                            backupMessage = "Safety copy could not be restored: \(error.localizedDescription)"
+                        }
+                    },
+                    secondaryButton: .cancel())
+            case .update:
+                return Alert(
+                    title: Text("Update available"),
+                    message: Text(availableUpdate.map {
+                        "\($0.name.isEmpty ? "Scholara v" + $0.version : $0.name) is available (you have v\(ScholaraVersion.current)). Do you want to update?"
+                    } ?? ""),
+                    primaryButton: .default(Text("View release")) {
+                        if let release = availableUpdate,
+                           let url = URL(string: release.htmlUrl.isEmpty
+                                ? ScholaraVersion.releasesPage
+                                : release.htmlUrl) {
+                            UIApplication.shared.open(url)
+                        }
+                        availableUpdate = nil
+                    },
+                    secondaryButton: .cancel { availableUpdate = nil })
+            }
+        }
+    }
+
+    private func checkForUpdates() {
+        guard !checkingUpdates else { return }
+        checkingUpdates = true
+        updateMessage = nil
+        UpdateChecker.check { result in
+            checkingUpdates = false
+            lastChecked = UpdateChecker.lastCheck
+            switch result {
+            case .success(let release):
+                if let release = release {
+                    availableUpdate = release
+                    activeAlert = .update
                 } else {
-                    message = "Restore failed — the backup could not be read."
+                    updateMessage = "Scholara v\(ScholaraVersion.current) is up to date."
                 }
-                pendingRestore = nil
-            }
-        } message: {
-            Text(restoreSummary)
-        }
-        .alert("Empty Trash?", isPresented: $confirmEmptyTrash) {
-            Button("Cancel", role: .cancel) {}
-            Button("Empty Trash", role: .destructive) {
-                let removed = store.emptyTrash()
-                message = removed == 0
-                    ? "Trash is already empty."
-                    : "Permanently deleted \(removed) \(removed == 1 ? "paper" : "papers")."
-            }
-        } message: {
-            Text("Every paper in Trash will be permanently deleted from this device. This cannot be undone.")
-        }
-        .alert("Update available", isPresented: Binding(
-            get: { availableUpdate != nil },
-            set: { if !$0 { availableUpdate = nil } })) {
-            Button("Later", role: .cancel) { availableUpdate = nil }
-            Button("View release") {
-                if let release = availableUpdate,
-                   let url = URL(string: release.htmlUrl.isEmpty
-                        ? ScholaraVersion.releasesPage : release.htmlUrl) {
-                    UIApplication.shared.open(url)
-                }
-                availableUpdate = nil
-            }
-        } message: {
-            if let release = availableUpdate {
-                Text("\(release.name.isEmpty ? "Scholara v" + release.version : release.name) is available (you have v\(ScholaraVersion.current)). Do you want to update?")
+            case .failure(let error):
+                updateMessage = error.localizedDescription
             }
         }
     }
@@ -897,18 +1177,18 @@ struct SettingsView: View {
 
                     VStack(alignment: .leading, spacing: 3) {
                         Text(label)
-                            .font(.system(size: 16, weight: .bold))
+                            .font(.app(16, weight: .bold))
                             .foregroundColor(palette.text)
                             .lineLimit(1)
                         Text(subtitle)
-                            .font(.system(size: 13))
+                            .font(.app(13))
                             .foregroundColor(palette.textMuted)
                             .multilineTextAlignment(.leading)
                     }
                     Spacer(minLength: 0)
                     if selected {
                         Text("✓")
-                            .font(.system(size: 17, weight: .bold))
+                            .font(.app(17, weight: .bold))
                             .foregroundColor(palette.accent)
                     }
                 }
@@ -920,6 +1200,7 @@ struct SettingsView: View {
                 IconButton(palette: palette, glyph: "✎",
                            label: "Edit theme \(custom.name)") {
                     editingTheme = custom
+                    themeEditorNonce += 1
                     showThemeEditor = true
                 }
             }
@@ -933,6 +1214,8 @@ struct SettingsView: View {
                 .stroke(selected ? palette.accent : palette.border,
                         lineWidth: selected ? 1.5 : 1)
         )
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 }
 
@@ -945,15 +1228,49 @@ struct SettingsView: View {
 struct ThemeEditorView: View {
     @ObservedObject var store: LibraryStore
     let existing: CustomTheme?
+    var onMessage: (String) -> Void = { _ in }
     let onClose: () -> Void
 
-    @State private var name = ""
-    @State private var isDark = true
-    @State private var colors: [String: String] = [:]
+    @State private var name: String
+    @State private var isDark: Bool
+    @State private var colors: [String: String]
+    /// The theme this draft will replace on save. Cleared when a
+    /// theme JSON is imported, so import-save never deletes the
+    /// theme that happened to be open.
+    @State private var originalName: String?
     @State private var message: String? = nil
     @State private var confirmDelete = false
+    @State private var pendingOverwriteApply: Bool? = nil
     @State private var showExporter = false
+    @State private var exportDocument: ThemeDocument? = nil
     @State private var showImporter = false
+    @State private var swatchRole: String? = nil
+
+    init(store: LibraryStore, existing: CustomTheme?,
+         onMessage: @escaping (String) -> Void = { _ in },
+         onClose: @escaping () -> Void) {
+        self._store = ObservedObject(wrappedValue: store)
+        self.existing = existing
+        self.onMessage = onMessage
+        self.onClose = onClose
+        // Draft is seeded per presentation: editing starts from the
+        // theme, a new theme clones the currently active palette.
+        let start: CustomTheme
+        if let existing = existing {
+            start = existing
+        } else if store.selectedTheme.hasPrefix("custom:"),
+                  let active = store.customThemes.first(where: {
+                      "custom:" + $0.name == store.selectedTheme
+                  }) {
+            start = active
+        } else {
+            start = store.themeId.themeData
+        }
+        _name = State(initialValue: existing?.name ?? "")
+        _isDark = State(initialValue: start.isDark)
+        _colors = State(initialValue: start.colors)
+        _originalName = State(initialValue: existing?.name)
+    }
 
     private var palette: Palette { store.palette }
 
@@ -995,8 +1312,8 @@ struct ThemeEditorView: View {
                 HStack(spacing: 6) {
                     IconButton(palette: palette, glyph: "‹", label: "Back",
                                action: onClose)
-                    Text(existing == nil ? "New custom theme" : "Edit custom theme")
-                        .font(.system(size: 19, weight: .bold))
+                    Text(originalName == nil ? "New custom theme" : "Edit custom theme")
+                        .font(.app(19, weight: .bold))
                         .foregroundColor(palette.text)
                         .lineLimit(1)
                     Spacer(minLength: 0)
@@ -1004,13 +1321,14 @@ struct ThemeEditorView: View {
 
                 SectionLabel(palette: palette, title: "NAME")
                 StyledTextField(palette: palette, placeholder: "My theme",
-                                text: $name)
+                                text: $name, label: "Theme name")
 
                 Button {
                     isDark.toggle()
                 } label: {
                     Text("Dark theme: \(isDark ? "On" : "Off")")
-                        .font(.system(size: 15, weight: .semibold))
+                        .accessibilityLabel("Dark theme")
+                        .font(.app(15, weight: .semibold))
                         .foregroundColor(palette.text)
                         .frame(maxWidth: .infinity, minHeight: 48)
                         .background(palette.buttonBg)
@@ -1023,16 +1341,10 @@ struct ThemeEditorView: View {
 
                 if let warning = contrastWarning {
                     Text(warning)
-                        .font(.system(size: 13))
+                        .font(.app(13))
                         .foregroundColor(palette.accent)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if let message = message {
-                    Text(message)
-                        .font(.system(size: 13))
-                        .foregroundColor(palette.accent)
-                }
-
                 SectionLabel(palette: palette, title: "COLOURS")
                 ForEach(ThemeRoles.all, id: \.self) { role in
                     roleRow(role)
@@ -1040,39 +1352,16 @@ struct ThemeEditorView: View {
 
                 HStack(spacing: 10) {
                     Button {
-                        save(apply: false)
-                    } label: {
-                        Text("Save")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(palette.text)
-                            .frame(maxWidth: .infinity, minHeight: 48)
-                            .background(palette.buttonBg)
-                            .cornerRadius(8)
-                    }
-                    .buttonStyle(.plain)
-                    Button {
-                        save(apply: true)
-                    } label: {
-                        Text("Save & apply")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(palette.onAccent)
-                            .frame(maxWidth: .infinity, minHeight: 48)
-                            .background(palette.accent)
-                            .cornerRadius(8)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                HStack(spacing: 10) {
-                    Button {
                         if draft.isValid {
+                            exportDocument = ThemeDocument(
+                                text: draft.exportJSON())
                             showExporter = true
                         } else {
                             message = "Name the theme and fix any invalid hex colours first."
                         }
                     } label: {
                         Text("Export JSON")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.app(15, weight: .semibold))
                             .foregroundColor(palette.text)
                             .frame(maxWidth: .infinity, minHeight: 48)
                             .background(palette.buttonBg)
@@ -1083,7 +1372,7 @@ struct ThemeEditorView: View {
                         showImporter = true
                     } label: {
                         Text("Import JSON")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.app(15, weight: .semibold))
                             .foregroundColor(palette.text)
                             .frame(maxWidth: .infinity, minHeight: 48)
                             .background(palette.buttonBg)
@@ -1092,12 +1381,12 @@ struct ThemeEditorView: View {
                     .buttonStyle(.plain)
                 }
 
-                if existing != nil {
+                if originalName != nil {
                     Button {
                         confirmDelete = true
                     } label: {
-                        Text("Delete theme")
-                            .font(.system(size: 15, weight: .semibold))
+                        Text("Delete theme \u{201C}\(originalName ?? "")\u{201D}")
+                            .font(.app(15, weight: .semibold))
                             .foregroundColor(palette.text)
                             .frame(maxWidth: .infinity, minHeight: 48)
                             .background(palette.buttonBg)
@@ -1107,37 +1396,81 @@ struct ThemeEditorView: View {
                 }
             }
             .padding(16)
+            .padding(.bottom, 24)
         }
         .background(palette.appBg)
-        .onAppear {
-            if colors.isEmpty {
-                let start = existing ?? store.themeId.themeData
-                name = existing?.name ?? ""
-                isDark = start.isDark
-                colors = start.colors
+        .scrollDismissesKeyboard(.interactively)
+        .safeAreaInset(edge: .bottom) {
+            // Sticky Save bar: errors render here, next to Save.
+            VStack(alignment: .leading, spacing: 8) {
+                if let message = message {
+                    Text(message)
+                        .font(.app(13, weight: .semibold))
+                        .foregroundColor(Color(hex: 0xf87171))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 10) {
+                    BarButton(palette: palette, title: "Save",
+                              fullWidth: true) {
+                        save(apply: false)
+                    }
+                    AccentButton(palette: palette, title: "Save & apply",
+                                 fullWidth: true) {
+                        save(apply: true)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(palette.barBg)
+            .overlay(alignment: .top) {
+                Divider().background(palette.border)
             }
         }
-        .alert("Delete this theme?", isPresented: $confirmDelete) {
+        .alert("Delete theme \u{201C}\(originalName ?? "")\u{201D}?",
+               isPresented: $confirmDelete) {
             Button("Cancel", role: .cancel) {}
             Button("Delete", role: .destructive) {
-                if let existing = existing {
-                    store.deleteCustomTheme(named: existing.name)
+                if let originalName = originalName {
+                    store.deleteCustomTheme(named: originalName)
+                    onMessage("Deleted theme \u{201C}\(originalName)\u{201D}.")
                 }
                 onClose()
             }
         } message: {
             Text("It will be removed from this device. Export it first if you want to keep it.")
         }
+        .alert("Replace theme \u{201C}\(draft.name)\u{201D}?",
+               isPresented: Binding(
+                   get: { pendingOverwriteApply != nil },
+                   set: { if !$0 { pendingOverwriteApply = nil } })) {
+            Button("Cancel", role: .cancel) { pendingOverwriteApply = nil }
+            Button("Replace", role: .destructive) {
+                let apply = pendingOverwriteApply ?? false
+                pendingOverwriteApply = nil
+                performSave(apply: apply)
+            }
+        } message: {
+            Text("A custom theme named \u{201C}\(draft.name)\u{201D} already exists. Replacing it cannot be undone.")
+        }
+        .sheet(isPresented: Binding(
+            get: { swatchRole != nil },
+            set: { if !$0 { swatchRole = nil } })) {
+            swatchSheet
+        }
         .fileExporter(isPresented: $showExporter,
-                      document: ThemeDocument(text: draft.exportJSON()),
+                      document: exportDocument ?? ThemeDocument(text: ""),
                       contentType: .json,
                       defaultFilename: "\(draft.name).json") { result in
             switch result {
             case .success:
                 message = "Theme exported as JSON."
-            case .failure:
-                message = "Theme export was cancelled."
+            case .failure(let error):
+                if (error as NSError).code != NSUserCancelledError {
+                    message = "Theme export failed."
+                }
             }
+            exportDocument = nil
         }
         .fileImporter(isPresented: $showImporter,
                       allowedContentTypes: [.json, .plainText, .data]) { result in
@@ -1150,12 +1483,17 @@ struct ThemeEditorView: View {
                     name = imported.name
                     isDark = imported.isDark
                     colors = imported.colors
+                    // Importing detaches the draft from the theme
+                    // that was open: Save/Delete no longer target it.
+                    originalName = nil
                     message = "Theme imported — review it, then Save."
                 } else {
                     message = "That file is not a Scholara theme JSON (name, is_dark and all 18 colours are required)."
                 }
-            case .failure:
-                message = "No file was chosen."
+            case .failure(let error):
+                if (error as NSError).code != NSUserCancelledError {
+                    message = "Could not open that file."
+                }
             }
         }
     }
@@ -1166,23 +1504,23 @@ struct ThemeEditorView: View {
             HStack(spacing: 10) {
                 LogoBadge(palette: previewPalette, size: 36)
                 Text("Scholara")
-                    .font(.system(size: 17, weight: .bold))
+                    .font(.app(17, weight: .bold))
                     .foregroundColor(previewPalette.text)
                     .lineLimit(1)
             }
             VStack(alignment: .leading, spacing: 5) {
                 Text("Example paper title")
-                    .font(.system(size: 15, weight: .bold))
+                    .font(.app(15, weight: .bold))
                     .foregroundColor(previewPalette.text)
                     .lineLimit(2)
                 Text("Author, A. · 2026 · journal-article")
-                    .font(.system(size: 13))
+                    .font(.app(13))
                     .foregroundColor(previewPalette.textMuted)
                     .lineLimit(1)
                 HStack(spacing: 10) {
                     TagPill(palette: previewPalette, title: "#methods")
                     Text("Add")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.app(14, weight: .semibold))
                         .foregroundColor(previewPalette.onAccent)
                         .padding(.horizontal, 18)
                         .frame(minHeight: 48)
@@ -1198,6 +1536,7 @@ struct ThemeEditorView: View {
                     .stroke(previewPalette.border, lineWidth: 1)
             )
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
         .background(previewPalette.appBg)
         .cornerRadius(12)
@@ -1209,32 +1548,34 @@ struct ThemeEditorView: View {
 
     private func roleRow(_ role: String) -> some View {
         HStack(spacing: 12) {
-            Menu {
-                ForEach(Self.swatches, id: \.self) { hex in
-                    Button(hex) { colors[role] = hex }
-                }
+            Button {
+                swatchRole = role
             } label: {
                 RoundedRectangle(cornerRadius: 9)
                     .fill(Color(hexString: colors[role] ?? "#000000"))
-                    .frame(width: 48, height: 48)
+                    .frame(minWidth: 48, minHeight: 48)
                     .overlay(
                         RoundedRectangle(cornerRadius: 9)
-                            .stroke(palette.border, lineWidth: 1)
+                            .stroke(palette.textFaint, lineWidth: 1.5)
                     )
+                    .contentShape(Rectangle())
             }
-            .accessibilityLabel("\(ThemeRoles.labels[role] ?? role) swatch")
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+                "\(ThemeRoles.labels[role] ?? role) swatch, \(colors[role] ?? "")")
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(ThemeRoles.labels[role] ?? role)
-                    .font(.system(size: 15))
+                    .font(.app(15))
                     .foregroundColor(palette.text)
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
                 Text(role)
-                    .font(.system(size: 12))
+                    .font(.app(12))
                     .foregroundColor(palette.textFaint)
-                    .lineLimit(1)
+                    .lineLimit(2)
             }
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity, alignment: .leading)
             StyledTextField(
                 palette: palette,
                 placeholder: "#RRGGBB",
@@ -1243,10 +1584,63 @@ struct ThemeEditorView: View {
                     set: { colors[role] = $0 }
                 ),
                 mono: true,
-                autoCapitalize: false
+                autoCapitalize: false,
+                label: "\(ThemeRoles.labels[role] ?? role) hex colour"
             )
-            .frame(width: 124)
+            .frame(minWidth: 112, maxWidth: 150)
         }
+    }
+
+    private var swatchSheet: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 6) {
+                    Text(swatchRole.map {
+                        ThemeRoles.labels[$0] ?? $0
+                    } ?? "Colour")
+                        .font(.app(19, weight: .bold))
+                        .foregroundColor(palette.text)
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                    IconButton(palette: palette, glyph: "✕",
+                               label: "Close") { swatchRole = nil }
+                }
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 64), spacing: 12)],
+                    spacing: 12) {
+                    ForEach(Self.swatches, id: \.self) { hex in
+                        Button {
+                            if let role = swatchRole {
+                                colors[role] = hex
+                            }
+                            swatchRole = nil
+                        } label: {
+                            VStack(spacing: 6) {
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(Color(hexString: hex))
+                                    .frame(minWidth: 52, minHeight: 52)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10)
+                                            .stroke(palette.textFaint,
+                                                    lineWidth: 1.5)
+                                    )
+                                Text(hex)
+                                    .font(.app(11, design: .monospaced))
+                                    .foregroundColor(palette.textMuted)
+                                    .lineLimit(1)
+                            }
+                            .frame(minWidth: 64, minHeight: 84)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Use colour \(hex)")
+                    }
+                }
+            }
+            .padding(16)
+            .padding(.bottom, 24)
+        }
+        .background(palette.appBg)
     }
 
     private func save(apply: Bool) {
@@ -1256,10 +1650,37 @@ struct ThemeEditorView: View {
                 : "Every colour must be a hex value like #0A1018."
             return
         }
-        if let existing = existing, existing.name != draft.name {
-            store.deleteCustomTheme(named: existing.name)
+        if ThemeId.allCases.contains(where: {
+            $0.label.lowercased() == draft.name.lowercased()
+        }) {
+            message = "\u{201C}\(draft.name)\u{201D} is a built-in theme name — pick a different name."
+            return
         }
-        store.saveCustomTheme(draft, apply: apply)
+        // Overwriting a different existing theme needs confirmation.
+        if draft.name != originalName,
+           store.customThemes.contains(where: { $0.name == draft.name }) {
+            pendingOverwriteApply = apply
+            return
+        }
+        performSave(apply: apply)
+    }
+
+    private func performSave(apply: Bool) {
+        let wasSelected = originalName.map {
+            store.selectedTheme == "custom:" + $0
+        } ?? false
+        store.saveCustomTheme(draft, apply: apply || wasSelected)
+        if let originalName = originalName, originalName != draft.name {
+            store.deleteCustomTheme(named: originalName)
+            // Deleting the selected theme resets selection; a rename
+            // of the selected theme stays selected under its new name.
+            if wasSelected {
+                store.selectedTheme = "custom:" + draft.name
+            }
+        }
+        onMessage(apply || wasSelected
+                  ? "Saved and applied theme \u{201C}\(draft.name)\u{201D}."
+                  : "Saved theme \u{201C}\(draft.name)\u{201D}.")
         onClose()
     }
 
