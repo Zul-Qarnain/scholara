@@ -180,7 +180,12 @@ fn staging_dir(tag: &str) -> Result<PathBuf, BackupError> {
         std::process::id(),
         ulid::Ulid::new()
     ));
-    std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        BackupError::Io(std::io::Error::new(
+            e.kind(),
+            format!("backup io line 183: {e}"),
+        ))
+    })?;
     Ok(dir)
 }
 
@@ -241,7 +246,12 @@ pub(crate) fn write_backup_archive(
     if let Some(parent) = output.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            BackupError::Io(std::io::Error::new(
+                e.kind(),
+                format!("backup io line 244: {e}"),
+            ))
+        })?;
     }
     // Write beside the target, then rename over it: a failed backup
     // never leaves a truncated archive where a good one was.
@@ -306,7 +316,12 @@ pub(crate) fn write_backup_archive(
 }
 
 fn copy_file_into<W: Write>(src: &Path, dst: &mut W) -> Result<(), BackupError> {
-    let mut file = std::fs::File::open(src)?;
+    let mut file = std::fs::File::open(src).map_err(|e| {
+        BackupError::Io(std::io::Error::new(
+            e.kind(),
+            format!("backup io line 309: {e}"),
+        ))
+    })?;
     std::io::copy(&mut file, dst)?;
     Ok(())
 }
@@ -354,13 +369,23 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// Read and validate just the manifest of an archive — the cheap check
 /// a confirmation prompt shows before a restore is agreed to.
 pub fn read_manifest(archive: &Path) -> Result<BackupManifest, BackupError> {
-    let file = std::fs::File::open(archive)?;
+    let file = std::fs::File::open(archive).map_err(|e| {
+        BackupError::Io(std::io::Error::new(
+            e.kind(),
+            format!("backup io line 357: {e}"),
+        ))
+    })?;
     let mut zip = zip::ZipArchive::new(file)?;
     let mut entry = zip.by_name("manifest.json").map_err(|_| {
         BackupError::Invalid("archive has no manifest.json — not a Scholara backup".into())
     })?;
     let mut text = String::new();
-    entry.read_to_string(&mut text)?;
+    entry.read_to_string(&mut text).map_err(|e| {
+        BackupError::Io(std::io::Error::new(
+            e.kind(),
+            format!("backup io line 363: {e}"),
+        ))
+    })?;
     let manifest: BackupManifest = serde_json::from_str(&text)
         .map_err(|e| BackupError::Invalid(format!("manifest.json does not parse: {e}")))?;
     manifest.validate()?;
@@ -416,7 +441,12 @@ fn stage_restore_into(
     staging: &Path,
     manifest: BackupManifest,
 ) -> Result<StagedRestore, BackupError> {
-    let file = std::fs::File::open(archive)?;
+    let file = std::fs::File::open(archive).map_err(|e| {
+        BackupError::Io(std::io::Error::new(
+            e.kind(),
+            format!("backup io line 419: {e}"),
+        ))
+    })?;
     let mut zip = zip::ZipArchive::new(file)?;
     let mut seen: Vec<String> = Vec::new();
     let mut db_file = None;
@@ -466,7 +496,12 @@ fn stage_restore_into(
                     )));
                 };
                 let dir = staging.join("attachments");
-                std::fs::create_dir_all(&dir)?;
+                std::fs::create_dir_all(&dir).map_err(|e| {
+                    BackupError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!("backup io line 469: {e}"),
+                    ))
+                })?;
                 let dest = dir.join(format!("{hash}.pdf"));
                 attachments.push((hash.to_owned(), dest.clone()));
                 dest
@@ -514,7 +549,12 @@ fn stage_restore_into(
     drop(db);
 
     if let Some(settings) = &settings_file {
-        let text = std::fs::read_to_string(settings)?;
+        let text = std::fs::read_to_string(settings).map_err(|e| {
+            BackupError::Io(std::io::Error::new(
+                e.kind(),
+                format!("backup io line 517: {e}"),
+            ))
+        })?;
         let value: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| BackupError::Invalid(format!("settings.json does not parse: {e}")))?;
         if !value.is_object() {
@@ -525,7 +565,12 @@ fn stage_restore_into(
     }
 
     for (hash, path) in &attachments {
-        let bytes = std::fs::read(path)?;
+        let bytes = std::fs::read(path).map_err(|e| {
+            BackupError::Io(std::io::Error::new(
+                e.kind(),
+                format!("backup io line 528: {e}"),
+            ))
+        })?;
         let actual = blake3::hash(&bytes).to_hex().to_string();
         if actual != *hash {
             return Err(BackupError::Invalid(format!(
@@ -599,7 +644,12 @@ fn install_file(src: &Path, dest: &Path) -> Result<(), BackupError> {
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            BackupError::Io(std::io::Error::new(
+                e.kind(),
+                format!("backup io line 602: {e}"),
+            ))
+        })?;
     }
     let tmp = dest.with_extension(format!("restore-tmp-{}", std::process::id()));
     std::fs::copy(src, &tmp).map_err(|e| {
@@ -609,8 +659,18 @@ fn install_file(src: &Path, dest: &Path) -> Result<(), BackupError> {
         ))
     })?;
     {
-        let file = std::fs::File::open(&tmp)?;
-        file.sync_all()?;
+        let file = std::fs::File::open(&tmp).map_err(|e| {
+            BackupError::Io(std::io::Error::new(
+                e.kind(),
+                format!("backup io line 612: {e}"),
+            ))
+        })?;
+        file.sync_all().map_err(|e| {
+            BackupError::Io(std::io::Error::new(
+                e.kind(),
+                format!("backup io line 613: {e}"),
+            ))
+        })?;
     }
     rename_over(&tmp, dest)
         .inspect_err(|_| {
