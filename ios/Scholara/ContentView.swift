@@ -136,6 +136,7 @@ struct ContentView: View {
                         onSettings: { screen = .settings }
                     )
                 }
+                .padding(.top, geometry.safeAreaInsets.top)
                 .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
 
                 // Edge-swipe affordance (left 24pt strip).
