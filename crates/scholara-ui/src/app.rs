@@ -837,9 +837,11 @@ impl ScholaraApp {
         }
         // The group this library belongs to, if the user set one up before.
         app.pending_group = Some(saved.group.clone());
-        if let Err(e) = settings::save(&saved) {
-            tracing::warn!(error = %e, "could not save the settings");
-        }
+        // Do not write the loaded settings straight back on startup.
+        // Another window or process may have saved newer preferences
+        // after this snapshot was loaded, and rewriting the snapshot
+        // would silently undo them. Settings are persisted when the
+        // user actually changes them.
 
         // Typing in the global search re-filters the library list.
         let subscription = cx.subscribe(&app.search, |this, _, event, cx| {
