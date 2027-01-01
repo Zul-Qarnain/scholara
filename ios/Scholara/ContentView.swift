@@ -170,131 +170,9 @@ struct ContentView: View {
             let dialogMaxHeight = max(240, height - 48)
 
             ZStack(alignment: .bottom) {
-                VStack(spacing: 0) {
-                    // Safe areas painted the bar colour — never
-                    // black, never a hardcoded height.
-                    palette.barBg.frame(height: insets.top)
-                    TopBar(
-                        palette: palette,
-                        width: width,
-                        onDrawer: {
-                            if !permanentDrawer {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    showSidebar = true
-                                }
-                            }
-                        },
-                        onPalette: { showPalette = true },
-                        onAdd: { addManuallyFirst = false; showAdd = true },
-                        onImport: { showImport = true },
-                        onSync: { showSyncInfo() },
-                        onBackup: { openSettings(.backup) },
-                        onSettings: { openSettings(nil) },
-                        onSearch: {
-                            screen = .library
-                            searchActive = true
-                        },
-                        drawerEnabled: !permanentDrawer,
-                        actionsEnabled: !librarySelecting
-                    )
-                    .padding(.leading, insets.leading)
-                    .padding(.trailing, insets.trailing)
-
-                    if searchActive {
-                        HStack(spacing: 6) {
-                            StyledTextField(
-                                palette: palette,
-                                placeholder: "Search in \(scope.label)…",
-                                text: $query, autoCapitalize: false,
-                                label: "Search in \(scope.label)",
-                                autoFocus: true, showClear: true,
-                                onSubmit: { screen = .library }
-                            )
-                            IconButton(palette: palette, glyph: "✕",
-                                       label: "Close search") {
-                                query = ""
-                                searchActive = false
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.leading, insets.leading)
-                        .padding(.trailing, insets.trailing)
-                        .padding(.bottom, 10)
-                        .background(palette.barBg)
-                    }
-
-                    Divider().background(palette.border)
-
-                    HStack(spacing: 0) {
-                        if permanentDrawer {
-                            sidebar(showClose: false)
-                                .frame(width: 240)
-                            Divider().background(palette.border)
-                        }
-
-                        mainContent(widePanes: widePanes)
-                            .frame(maxWidth: .infinity,
-                                   maxHeight: .infinity)
-
-                        if widePanes {
-                            Divider().background(palette.border)
-                            detailPane
-                                .frame(width: 320)
-                        }
-                    }
-                    .padding(.leading, insets.leading)
-                    .padding(.trailing, insets.trailing)
-                    .frame(maxHeight: .infinity)
-                    .background(palette.appBg)
-                    // Edge swipe that never eats taps or chip scrolls:
-                    // a simultaneous drag starting at the left edge.
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 32)
-                            .onEnded { value in
-                                guard !permanentDrawer, !showSidebar,
-                                      !overlayOpen,
-                                      value.startLocation.x
-                                          < 28 + insets.leading,
-                                      value.translation.width > 56,
-                                      abs(value.translation.height)
-                                          < value.translation.width
-                                else { return }
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    showSidebar = true
-                                }
-                            }
-                    )
-
-                    Divider().background(palette.border)
-                    BottomNav(
-                        palette: palette,
-                        active: activeTab,
-                        onLibrary: {
-                            searchActive = false
-                            query = ""
-                            scope = .all
-                            screen = .library
-                        },
-                        onSearch: {
-                            screen = .library
-                            searchActive = true
-                        },
-                        onAdd: { addManuallyFirst = false; showAdd = true },
-                        onQueue: {
-                            searchActive = false
-                            query = ""
-                            scope = .readingQueue
-                            screen = .library
-                        },
-                        onSettings: { openSettings(nil) }
-                    )
-                    .padding(.leading, insets.leading)
-                    .padding(.trailing, insets.trailing)
-                    palette.barBg.frame(height: insets.bottom)
-                }
-                .frame(width: width, height: height, alignment: .top)
-                .background(palette.barBg)
-                .accessibilityHidden(overlayOpen || showSidebar)
+                shellView(width: width, height: height,
+                          permanentDrawer: permanentDrawer,
+                          widePanes: widePanes)
 
                 if showSidebar, !permanentDrawer {
                     HStack(spacing: 0) {
@@ -303,7 +181,7 @@ struct ContentView: View {
                                 bottomInset: insets.bottom)
                             .frame(width: min(width * 0.85, 320))
                             .frame(maxHeight: .infinity)
-                            .padding(.leading, insets.leading)
+                            .padding(.leading, insets.left)
                             .background(palette.panelBg)
                             .clipShape(UnevenRoundedRectangle(
                                 topLeadingRadius: 0, bottomLeadingRadius: 0,
@@ -432,8 +310,8 @@ struct ContentView: View {
                         }
                     }
                     .padding(.horizontal, 14)
-                    .padding(.leading, insets.leading)
-                    .padding(.trailing, insets.trailing)
+                    .padding(.leading, insets.left)
+                    .padding(.trailing, insets.right)
                     .padding(.bottom, insets.bottom + 76)
                 }
             }
@@ -496,6 +374,140 @@ struct ContentView: View {
         } message: { alert in
             Text(alertMessage(alert))
         }
+    }
+
+
+    // Extracted from body so the type checker can handle the
+    // shell expression in reasonable time.
+    @ViewBuilder
+    private func shellView(width: CGFloat, height: CGFloat,
+                           permanentDrawer: Bool,
+                           widePanes: Bool) -> some View {
+        VStack(spacing: 0) {
+            // Safe areas painted the bar colour — never
+            // black, never a hardcoded height.
+            palette.barBg.frame(height: insets.top)
+            TopBar(
+                palette: palette,
+                width: width,
+                onDrawer: {
+                    if !permanentDrawer {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showSidebar = true
+                        }
+                    }
+                },
+                onPalette: { showPalette = true },
+                onAdd: { addManuallyFirst = false; showAdd = true },
+                onImport: { showImport = true },
+                onSync: { showSyncInfo() },
+                onBackup: { openSettings(.backup) },
+                onSettings: { openSettings(nil) },
+                onSearch: {
+                    screen = .library
+                    searchActive = true
+                },
+                drawerEnabled: !permanentDrawer,
+                actionsEnabled: !librarySelecting
+            )
+            .padding(.leading, insets.left)
+            .padding(.trailing, insets.right)
+
+            if searchActive {
+                HStack(spacing: 6) {
+                    StyledTextField(
+                        palette: palette,
+                        placeholder: "Search in \(scope.label)…",
+                        text: $query, autoCapitalize: false,
+                        label: "Search in \(scope.label)",
+                        autoFocus: true, showClear: true,
+                        onSubmit: { screen = .library }
+                    )
+                    IconButton(palette: palette, glyph: "✕",
+                               label: "Close search") {
+                        query = ""
+                        searchActive = false
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.leading, insets.left)
+                .padding(.trailing, insets.right)
+                .padding(.bottom, 10)
+                .background(palette.barBg)
+            }
+
+            Divider().background(palette.border)
+
+            HStack(spacing: 0) {
+                if permanentDrawer {
+                    sidebar(showClose: false)
+                        .frame(width: 240)
+                    Divider().background(palette.border)
+                }
+
+                mainContent(widePanes: widePanes)
+                    .frame(maxWidth: .infinity,
+                           maxHeight: .infinity)
+
+                if widePanes {
+                    Divider().background(palette.border)
+                    detailPane
+                        .frame(width: 320)
+                }
+            }
+            .padding(.leading, insets.left)
+            .padding(.trailing, insets.right)
+            .frame(maxHeight: .infinity)
+            .background(palette.appBg)
+            // Edge swipe that never eats taps or chip scrolls:
+            // a simultaneous drag starting at the left edge.
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 32)
+                    .onEnded { value in
+                        guard !permanentDrawer, !showSidebar,
+                              !overlayOpen,
+                              value.startLocation.x
+                                  < 28 + insets.left,
+                              value.translation.width > 56,
+                              abs(value.translation.height)
+                                  < value.translation.width
+                        else { return }
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showSidebar = true
+                        }
+                    }
+            )
+
+            Divider().background(palette.border)
+            BottomNav(
+                palette: palette,
+                active: activeTab,
+                onLibrary: {
+                    searchActive = false
+                    query = ""
+                    scope = .all
+                    screen = .library
+                },
+                onSearch: {
+                    screen = .library
+                    searchActive = true
+                },
+                onAdd: { addManuallyFirst = false; showAdd = true },
+                onQueue: {
+                    searchActive = false
+                    query = ""
+                    scope = .readingQueue
+                    screen = .library
+                },
+                onSettings: { openSettings(nil) }
+            )
+            .padding(.leading, insets.left)
+            .padding(.trailing, insets.right)
+            palette.barBg.frame(height: insets.bottom)
+        }
+        .frame(width: width, height: height, alignment: .top)
+        .background(palette.barBg)
+        .accessibilityHidden(overlayOpen || showSidebar)
     }
 
     private var activeTab: String {
@@ -679,8 +691,8 @@ struct ContentView: View {
                 .onTapGesture { onDismiss() }
                 .accessibilityLabel("Close dialog")
             content()
-                .padding(.leading, insets.leading)
-                .padding(.trailing, insets.trailing)
+                .padding(.leading, insets.left)
+                .padding(.trailing, insets.right)
         }
         .accessibilityAddTraits(.isModal)
     }

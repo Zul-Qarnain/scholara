@@ -301,8 +301,8 @@ public final class Ui {
     public static FrameLayout logoBadge(Activity activity, Theme theme, float sizeDp,
                                         View.OnClickListener onClick) {
         FrameLayout touchFrame = new FrameLayout(activity);
-        touchFrame.setMinWidth(dp(activity, 48));
-        touchFrame.setMinHeight(dp(activity, 48));
+        touchFrame.setMinimumWidth(dp(activity, 48));
+        touchFrame.setMinimumHeight(dp(activity, 48));
         touchFrame.setContentDescription("Scholara");
         FrameLayout badge = new FrameLayout(activity);
         badge.setBackground(rounded(activity, theme.logoBadgeBg, theme.border, 9));
