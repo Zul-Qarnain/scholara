@@ -56,11 +56,6 @@ struct ContentView: View {
                 palette.appBg.ignoresSafeArea()
 
                 VStack(spacing: 0) {
-                    // Status-bar region tinted to the bar colour.
-                    palette.barBg
-                        .frame(height: geometry.safeAreaInsets.top)
-                        .ignoresSafeArea(edges: .top)
-
                     TopBar(
                         palette: palette,
                         width: width,
