@@ -3726,6 +3726,89 @@ impl LibraryDb {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// The blob-store root for a library file: `<library dir>/blobs`.
+    ///
+    /// The daemon, the desktop app and backup/restore must all agree on
+    /// this location, so the rule lives here exactly once.
+    #[must_use]
+    pub fn storage_root_for(db_path: &Path) -> PathBuf {
+        db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("blobs")
+    }
+
+    /// Write a consistent copy of the whole database to `dest` with
+    /// `VACUUM INTO`.
+    ///
+    /// This is the backup primitive: SQLite produces a transactionally
+    /// consistent snapshot (WAL contents included, no `-wal` sidecar to
+    /// lose) even while the single writer keeps working, and it works
+    /// from a read-only connection. `dest` must not already exist.
+    pub fn vacuum_into(&self, dest: &Path) -> Result<(), DbError> {
+        if dest.exists() {
+            return Err(DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} already exists", dest.display()),
+            )));
+        }
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        // `open_ro` sets `query_only`, which refuses VACUUM even though
+        // it writes only to the destination file. Lift it for this one
+        // statement and put it back: the connection itself stays
+        // SQLITE_OPEN_READ_ONLY, so the source cannot be written.
+        let query_only: i64 = self
+            .conn
+            .pragma_query_value(None, "query_only", |r| r.get(0))
+            .unwrap_or(0);
+        if query_only != 0 {
+            self.conn.pragma_update(None, "query_only", "OFF")?;
+        }
+        let result = self
+            .conn
+            .execute("VACUUM INTO ?1", params![dest.to_string_lossy().as_ref()]);
+        if query_only != 0 {
+            let _ = self.conn.pragma_update(None, "query_only", "ON");
+        }
+        result?;
+        Ok(())
+    }
+
+    /// Every blob hash an attachment references — including attachments
+    /// of trashed papers, whose files a backup must keep so a restore
+    /// can still bring them back. Sorted, deduplicated, well-formed
+    /// hashes only.
+    pub fn referenced_blob_hashes(&self) -> Result<Vec<String>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT blob_hash FROM attachments
+             WHERE blob_hash IS NOT NULL ORDER BY blob_hash",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut hashes = Vec::new();
+        for hash in rows {
+            let hash = hash?;
+            if is_blob_hash(&hash) {
+                hashes.push(hash);
+            }
+        }
+        Ok(hashes)
+    }
+
+    /// `PRAGMA quick_check`: true when SQLite finds no corruption.
+    /// Restore validates a backup's database with this before it is
+    /// allowed anywhere near the live library file.
+    pub fn quick_check_ok(&self) -> Result<bool, DbError> {
+        let verdict: String = self
+            .conn
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        Ok(verdict == "ok")
+    }
+
     /// How many chunks are indexed from one attachment (0 = not indexed).
     pub fn attachment_chunk_count(&self, attachment_id: &str) -> Result<i64, DbError> {
         Ok(self.conn.query_row(

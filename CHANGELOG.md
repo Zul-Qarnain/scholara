@@ -6,6 +6,32 @@ All notable changes to Scholara are documented here, following
 
 ## [Unreleased]
 
+### Added
+- **Custom themes.** The three built-in schemes are now expressed in a
+  shared headless theme model (`scholara-models::theme`: name, dark
+  flag, one `#RRGGBB` per colour role), and the desktop Settings gain a
+  custom-theme editor — create/edit/delete, hex fields with swatches
+  and the GPUI colour picker, live preview, WCAG contrast warnings,
+  import/export as JSON. Custom themes persist in `settings.json`
+  (`custom_themes` + `active_custom_theme`, built-in fallback kept),
+  and the CLI speaks the same file: `scholara theme
+  list|apply|import|export|delete`. Format: `docs/THEMES.md`.
+- **Backup and restore.** One `.zip` holding a `VACUUM INTO` database
+  snapshot, the settings file, and every referenced attachment blob,
+  with a versioned manifest (`docs/BACKUP.md`). `scholara backup
+  <path>` and `scholara restore <path> --yes`, plus Settings → Backup
+  in the desktop app. Restore validates the archive in staging
+  (manifest, SQLite integrity, attachment hashes) and keeps
+  timestamped safety copies of the library and settings it replaces;
+  with a daemon running it routes through the daemon, which swaps its
+  own connection — `--standalone` restore beside a live daemon is
+  refused.
+- **Multi-select delete.** Papers can be ticked in the library list
+  and moved to the trash together (confirmation, per-paper results,
+  Undo in the status line); `scholara delete <id> [<id>…]` and IPC
+  `library.delete_many` do the same. Trash restore / permanent
+  delete / empty-trash were already reachable and stay as they were.
+
 ## [0.1.0-alpha.8] — 2027-01-01
 
 ### Added

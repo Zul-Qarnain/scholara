@@ -330,6 +330,8 @@ async fn handle_request(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec
             tag_frame(req, engine).await
         }
         "library.search.full_text" | "library.index.run" => full_text_frame(req, engine).await,
+        "library.backup.create" | "library.backup.restore" => backup_frame(req, engine).await,
+        "library.delete_many" => delete_many_frame(req, engine).await,
         "library.sync.run" => sync_run_frame(req, engine).await,
         "library.sync.test" => sync_test_frame(req).await,
         _ => Ok(err(
@@ -612,6 +614,79 @@ async fn trash_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8
     Ok(match res {
         Ok(Ok(entry)) => ok(&req.id, serde_json::to_value(entry)?),
         Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for whole-library backup/restore.
+///
+/// - `library.backup.create` — params `{path, settings_path?}`, result
+///   is a `BackupReport`. The snapshot is taken under the writer lock.
+/// - `library.backup.restore` — params `{path, settings_path?}`, result
+///   is a `RestoreReport` naming the safety copies. The engine swaps
+///   its own connection, so restoring while the daemon runs is the
+///   safe route, not a race with it. (Not `library.restore`: that is
+///   un-trashing one paper.)
+///
+/// `settings_path` defaults to the shared device settings file.
+async fn backup_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
+    let Some(path) = req.params.get("path").and_then(Value::as_str) else {
+        return Ok(bad_params(&req.id, "need path"));
+    };
+    let path = PathBuf::from(path);
+    let settings = req
+        .params
+        .get("settings_path")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(scholara_core::settings_file::settings_path);
+    let eng = Arc::clone(engine);
+    if req.method == "library.backup.create" {
+        let res =
+            tokio::task::spawn_blocking(move || eng.create_backup(&path, Some(&settings))).await;
+        return Ok(match res {
+            Ok(Ok(report)) => ok(&req.id, serde_json::to_value(report)?),
+            Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+            Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+        });
+    }
+    let res = tokio::task::spawn_blocking(move || eng.restore_backup(&path, Some(&settings))).await;
+    Ok(match res {
+        Ok(Ok(report)) => ok(&req.id, serde_json::to_value(report)?),
+        Ok(Err(e)) => err(&req.id, -32000, e.to_string()),
+        Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
+    })
+}
+
+/// Response frame for `library.delete_many`: params `{ids, now_millis}`,
+/// result `{deleted: [id…], failed: [{id, error}…]}`. Each paper gets
+/// its own trash op; one failure does not stop the rest.
+async fn delete_many_frame(req: &RpcRequest, engine: &Arc<AppEngine>) -> Result<Vec<u8>, IpcError> {
+    let Some(ids) = req.params.get("ids").and_then(Value::as_array) else {
+        return Ok(bad_params(&req.id, "need ids"));
+    };
+    let ids: Vec<String> = ids
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    let now = req
+        .params
+        .get("now_millis")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(now_millis);
+    let eng = Arc::clone(engine);
+    let res = tokio::task::spawn_blocking(move || eng.delete_items(&ids, now)).await;
+    Ok(match res {
+        Ok((deleted, failed)) => ok(
+            &req.id,
+            serde_json::json!({
+                "deleted": deleted,
+                "failed": failed
+                    .into_iter()
+                    .map(|(id, error)| serde_json::json!({"id": id, "error": error}))
+                    .collect::<Vec<_>>(),
+            }),
+        ),
         Err(e) => err(&req.id, -32000, format!("worker failed: {e}")),
     })
 }

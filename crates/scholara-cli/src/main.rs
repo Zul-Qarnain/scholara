@@ -38,6 +38,10 @@ struct Cli {
     /// the single writer for the library file.
     #[arg(long, global = true)]
     standalone: bool,
+    /// Settings file (theme commands, backup/restore). Defaults to the
+    /// shared device settings the desktop app uses.
+    #[arg(long, global = true)]
+    settings: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -170,8 +174,13 @@ enum Cmd {
         #[arg(long = "clear")]
         clear: Vec<String>,
     },
-    /// Soft-delete an item: move it to the trash (tombstone + op_log).
-    Delete { id: String },
+    /// Soft-delete papers: move them to the trash (tombstone + op_log).
+    /// One id or many: `delete <id> [<id>…]`.
+    Delete {
+        /// Paper ids to move to the trash.
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
     /// Merge a duplicate record into the one to keep: missing fields,
     /// tags, collections, notes and attachments move across, then the
     /// duplicate goes to the trash.
@@ -193,8 +202,37 @@ enum Cmd {
         #[arg(long)]
         cursor: Option<String>,
     },
-    /// Restore a trashed item to the library.
-    Restore { id: String },
+    /// Restore a trashed paper to the library — or, when the argument
+    /// is a backup archive (an existing file, or a `.zip` path),
+    /// restore the whole library from that backup. Backup restore
+    /// validates the archive, makes timestamped safety copies of the
+    /// current library and settings beside them, and needs `--yes`.
+    /// With a daemon running it routes through the daemon (the single
+    /// writer swaps its own connection); `--standalone` restore is
+    /// refused while a daemon is listening.
+    Restore {
+        /// A trashed paper id, or a backup `.zip` path.
+        target: String,
+        /// Confirm replacing the library from a backup archive.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Back up the whole library to one `.zip`: database snapshot,
+    /// settings, and every referenced attachment blob (docs/BACKUP.md).
+    /// Routes through the daemon when one is running.
+    Backup {
+        /// Where to write the backup archive.
+        path: PathBuf,
+    },
+    /// Colour themes: the built-ins (Midnight, Parchment, Ink) and your
+    /// custom themes, in the settings file the desktop app uses.
+    /// `theme list`, `theme apply <name>`, `theme import <file>`,
+    /// `theme export <name> <file>`, `theme delete <name>`.
+    Theme {
+        /// What to do.
+        #[command(subcommand)]
+        action: ThemeAction,
+    },
     /// Permanently delete a trashed item. Trash-only: a live item must
     /// go through `delete` first. This cannot be undone.
     #[command(name = "delete-permanent", alias = "purge")]
@@ -414,6 +452,37 @@ enum Cmd {
     },
 }
 
+/// `scholara theme …` actions.
+#[derive(Subcommand)]
+enum ThemeAction {
+    /// List built-in and custom themes; the active one is marked.
+    List,
+    /// Make a theme the active scheme (built-in or custom name).
+    Apply {
+        /// Theme name (quote names with spaces).
+        name: String,
+    },
+    /// Import a custom theme from a JSON file (see docs/THEMES.md for
+    /// the theme format). Does not change the active scheme.
+    Import {
+        /// The theme JSON file.
+        file: PathBuf,
+    },
+    /// Export a theme (built-in or custom) as JSON.
+    Export {
+        /// Theme name (quote names with spaces).
+        name: String,
+        /// Where to write the theme JSON.
+        file: PathBuf,
+    },
+    /// Delete a custom theme. Built-ins cannot be deleted; deleting
+    /// the active custom theme falls back to the last built-in.
+    Delete {
+        /// Custom theme name (quote names with spaces).
+        name: String,
+    },
+}
+
 /// Where a mutation is routed.
 enum Writer {
     /// Routed to the running daemon over IPC — the daemon is the single writer.
@@ -550,6 +619,34 @@ impl Writer {
                 serde_json::from_value(v).map_err(|e| e.to_string())
             }
             Writer::Local(e) => e.delete_item(id, now_millis).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Move many papers to the trash: `(deleted, failed)` as JSON-ready
+    /// values. One failure does not stop the rest.
+    async fn delete_many(
+        &mut self,
+        ids: &[String],
+        now_millis: i64,
+    ) -> Result<serde_json::Value, String> {
+        match self {
+            Writer::Daemon(c) => c
+                .request(
+                    "library.delete_many",
+                    serde_json::json!({ "ids": ids, "now_millis": now_millis }),
+                )
+                .await
+                .map_err(|e| e.to_string()),
+            Writer::Local(e) => {
+                let (deleted, failed) = e.delete_items(ids, now_millis);
+                Ok(serde_json::json!({
+                    "deleted": deleted,
+                    "failed": failed
+                        .into_iter()
+                        .map(|(id, error)| serde_json::json!({"id": id, "error": error}))
+                        .collect::<Vec<_>>(),
+                }))
+            }
         }
     }
 
@@ -1157,6 +1254,17 @@ struct Ctx {
     db: PathBuf,
     socket: Option<PathBuf>,
     standalone: bool,
+    settings: Option<PathBuf>,
+}
+
+impl Ctx {
+    /// The settings file theme/backup commands operate on: the explicit
+    /// `--settings`, else the shared device file the desktop app uses.
+    fn settings_path(&self) -> PathBuf {
+        self.settings
+            .clone()
+            .unwrap_or_else(scholara_core::settings_file::settings_path)
+    }
 }
 
 fn now_ms() -> i64 {
@@ -1210,12 +1318,14 @@ async fn run() {
         db,
         socket,
         standalone,
+        settings,
         cmd,
     } = cli;
     let ctx = Ctx {
         db,
         socket,
         standalone,
+        settings,
     };
     match cmd {
         // `serve` IS the daemon: it owns the write connection by definition.
@@ -1532,13 +1642,33 @@ async fn run() {
                 }
             }
         }
-        Cmd::Delete { id } => {
+        Cmd::Delete { ids } => {
             let mut writer = open_writer(&ctx).await;
-            match writer.delete_item(&id, now_ms()).await {
-                Ok(entry) => println!("{}", serde_json::json!({"deleted": id, "hlc": entry.hlc})),
-                Err(e) => {
-                    eprintln!("delete: {e}");
-                    std::process::exit(1);
+            if ids.len() == 1 {
+                // The original single-paper output shape.
+                match writer.delete_item(&ids[0], now_ms()).await {
+                    Ok(entry) => println!(
+                        "{}",
+                        serde_json::json!({"deleted": ids[0], "hlc": entry.hlc})
+                    ),
+                    Err(e) => {
+                        eprintln!("delete: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                match writer.delete_many(&ids, now_ms()).await {
+                    Ok(report) => {
+                        let failed = report["failed"].as_array().map_or(0, Vec::len);
+                        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                        if failed > 0 {
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("delete: {e}");
+                        std::process::exit(1);
+                    }
                 }
             }
         }
@@ -1597,17 +1727,36 @@ async fn run() {
                 }
             }
         }
-        Cmd::Restore { id } => {
-            let mut writer = open_writer(&ctx).await;
-            match writer.restore_item(&id, now_ms()).await {
-                Ok(entry) => {
-                    println!("{}", serde_json::json!({"restored": id, "hlc": entry.hlc}))
+        Cmd::Restore { target, yes } => {
+            let target_path = PathBuf::from(&target);
+            let is_backup = target_path.is_file() || target.to_ascii_lowercase().ends_with(".zip");
+            if is_backup {
+                restore_backup_command(&ctx, &target_path, yes).await;
+            } else {
+                if yes {
+                    eprintln!("restore: --yes is for backup archives, not paper ids");
+                    std::process::exit(2);
                 }
-                Err(e) => {
-                    eprintln!("restore: {e}");
-                    std::process::exit(1);
+                let mut writer = open_writer(&ctx).await;
+                match writer.restore_item(&target, now_ms()).await {
+                    Ok(entry) => {
+                        println!(
+                            "{}",
+                            serde_json::json!({"restored": target, "hlc": entry.hlc})
+                        )
+                    }
+                    Err(e) => {
+                        eprintln!("restore: {e}");
+                        std::process::exit(1);
+                    }
                 }
             }
+        }
+        Cmd::Backup { path } => {
+            backup_command(&ctx, &path).await;
+        }
+        Cmd::Theme { action } => {
+            theme_command(&ctx, action);
         }
         Cmd::DeletePermanent { id } => {
             let mut writer = open_writer(&ctx).await;
@@ -2680,6 +2829,219 @@ async fn open_writer(ctx: &Ctx) -> Writer {
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
+        }
+    }
+}
+
+/// Connect to the daemon when one is listening.
+///
+/// An explicit `--socket` names the daemon the user expects, so failing
+/// to reach it is an error; the default socket is a probe — no daemon
+/// there simply means the direct route.
+async fn probe_daemon(ctx: &Ctx) -> Result<Option<scholara_ipc::Client>, String> {
+    match &ctx.socket {
+        Some(sock) => connect_daemon(sock, &ctx.db).await.map(Some),
+        None => Ok(scholara_ipc::Client::connect(&default_socket()).await.ok()),
+    }
+}
+
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// `scholara backup <path>`: through the daemon when one is running
+/// (snapshot under the writer lock), else a read-only snapshot here.
+async fn backup_command(ctx: &Ctx, path: &Path) {
+    let settings = ctx.settings_path();
+    if !ctx.standalone {
+        match probe_daemon(ctx).await {
+            Ok(Some(mut client)) => {
+                match client
+                    .request(
+                        "library.backup.create",
+                        serde_json::json!({
+                            "path": absolute(path).to_string_lossy(),
+                            "settings_path": absolute(&settings).to_string_lossy(),
+                        }),
+                    )
+                    .await
+                {
+                    Ok(report) => {
+                        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("backup: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    match scholara_core::backup::create_backup(
+        &ctx.db,
+        Some(&settings),
+        path,
+        env!("CARGO_PKG_VERSION"),
+    ) {
+        Ok(report) => println!("{}", serde_json::to_string_pretty(&report).unwrap()),
+        Err(e) => {
+            eprintln!("backup: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `scholara restore <backup.zip> [--yes]`.
+///
+/// The manifest is validated before anything is asked or touched.
+/// With a daemon running the restore routes through it — the single
+/// writer swaps its own connection. `--standalone` means "I am the
+/// only writer", so it is refused while a daemon is actually
+/// listening rather than racing it.
+async fn restore_backup_command(ctx: &Ctx, path: &Path, yes: bool) {
+    let manifest = match scholara_core::backup::read_manifest(path) {
+        Ok(manifest) => manifest,
+        Err(e) => {
+            eprintln!("restore: {e}");
+            std::process::exit(1);
+        }
+    };
+    if !yes {
+        eprintln!(
+            "restore: {} is a Scholara backup from {} (app {}).\n\
+             Restoring replaces {} and the settings file; timestamped safety copies \
+             of both are kept beside them. Re-run with --yes to restore.",
+            path.display(),
+            manifest.created_at,
+            manifest.app_version,
+            ctx.db.display()
+        );
+        std::process::exit(2);
+    }
+    let settings = ctx.settings_path();
+    match probe_daemon(ctx).await {
+        Ok(Some(mut client)) => {
+            if ctx.standalone {
+                eprintln!(
+                    "restore: a scholara-d daemon is listening, so --standalone would race it.\n\
+                     Drop --standalone to restore through the daemon, or stop the daemon first."
+                );
+                std::process::exit(1);
+            }
+            match client
+                .request(
+                    "library.backup.restore",
+                    serde_json::json!({
+                        "path": absolute(path).to_string_lossy(),
+                        "settings_path": absolute(&settings).to_string_lossy(),
+                    }),
+                )
+                .await
+            {
+                Ok(report) => println!("{}", serde_json::to_string_pretty(&report).unwrap()),
+                Err(e) => {
+                    eprintln!("restore: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Ok(None) => match scholara_core::backup::restore_backup(path, &ctx.db, Some(&settings)) {
+            Ok(report) => println!("{}", serde_json::to_string_pretty(&report).unwrap()),
+            Err(e) => {
+                eprintln!("restore: {e}");
+                std::process::exit(1);
+            }
+        },
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `scholara theme …`: the same settings file the desktop app uses.
+fn theme_command(ctx: &Ctx, action: ThemeAction) {
+    use scholara_core::settings_file;
+    let settings = ctx.settings_path();
+    let fail = |e: settings_file::SettingsError| -> ! {
+        eprintln!("theme: {e}");
+        std::process::exit(1);
+    };
+    match action {
+        ThemeAction::List => match settings_file::list_themes(&settings) {
+            Ok(entries) => println!("{}", serde_json::to_string_pretty(&entries).unwrap()),
+            Err(e) => fail(e),
+        },
+        ThemeAction::Apply { name } => match settings_file::apply_theme(&settings, &name) {
+            Ok(applied) => println!(
+                "{}",
+                serde_json::json!({"applied": applied, "settings": settings.display().to_string()})
+            ),
+            Err(e) => fail(e),
+        },
+        ThemeAction::Import { file } => {
+            let text = match std::fs::read_to_string(&file) {
+                Ok(text) => text,
+                Err(e) => {
+                    eprintln!("theme import: cannot read {}: {e}", file.display());
+                    std::process::exit(1);
+                }
+            };
+            let theme: scholara_models::CustomTheme = match serde_json::from_str(&text) {
+                Ok(theme) => theme,
+                Err(e) => {
+                    eprintln!("theme import: {} is not a theme file: {e}", file.display());
+                    std::process::exit(1);
+                }
+            };
+            let warnings: Vec<String> = theme
+                .contrast_warnings()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            for warning in &warnings {
+                eprintln!("theme import: warning: {warning}");
+            }
+            match settings_file::import_custom_theme(&settings, &theme) {
+                Ok(imported) => println!(
+                    "{}",
+                    serde_json::json!({
+                        "imported": imported.name,
+                        "settings": settings.display().to_string(),
+                        "warnings": warnings,
+                    })
+                ),
+                Err(e) => fail(e),
+            }
+        }
+        ThemeAction::Export { name, file } => match settings_file::find_theme(&settings, &name) {
+            Ok(theme) => {
+                let text = serde_json::to_string_pretty(&theme.normalized()).unwrap();
+                if let Err(e) = std::fs::write(&file, format!("{text}\n")) {
+                    eprintln!("theme export: cannot write {}: {e}", file.display());
+                    std::process::exit(1);
+                }
+                println!(
+                    "{}",
+                    serde_json::json!({"exported": theme.name, "file": file.display().to_string()})
+                );
+            }
+            Err(e) => fail(e),
+        },
+        ThemeAction::Delete { name } => {
+            match settings_file::delete_custom_theme(&settings, &name) {
+                Ok(deleted) => println!(
+                    "{}",
+                    serde_json::json!({"deleted": deleted, "settings": settings.display().to_string()})
+                ),
+                Err(e) => fail(e),
+            }
         }
     }
 }

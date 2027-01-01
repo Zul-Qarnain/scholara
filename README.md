@@ -346,6 +346,9 @@ Codespaces → Create codespace*), but it is not needed for the build.
 | Review duplicates | **Duplicates** in the sidebar → remove the copies you do not want |
 | Import from Zotero | **Import** in the top bar → point at `zotero.sqlite` and the storage folder |
 | Change the theme | The gear in the top bar → **Settings → Appearance**, or type `Parchment` in the palette |
+| Make a custom theme | **Settings → Appearance → Custom themes** → **New theme**, edit colours with live preview, **Save theme** |
+| Back up / restore | **Settings → Backup**, or `scholara backup` / `scholara restore --yes` |
+| Delete several papers | Tick the checkbox on each card → **Move N to trash** in the library header; Undo in the status line |
 | Sync | **Sync** in the top bar, or the `Sync` palette command |
 
 ### Themes
@@ -363,6 +366,21 @@ The choice is a property of the device, so it is kept in
 `$XDG_CONFIG_HOME/scholara/settings.json` — never in `library.sqlite`, which
 the daemon owns and which syncs to other devices.
 
+You can also make your own scheme in **Settings → Appearance → Custom
+themes**: every colour role gets a hex field and a colour picker, the
+window previews live, and low-contrast text/accent pairs warn with their
+WCAG ratio. Themes export and import as small JSON files, from the
+editor or with `scholara theme export|import` — see
+[docs/THEMES.md](docs/THEMES.md).
+
+**Backup** lives in Settings too, and on the CLI
+(`scholara backup <file.zip>`, `scholara restore <file.zip> --yes`): one
+zip with a consistent database snapshot, the settings, and every
+referenced attachment. Restore validates the archive and keeps
+timestamped safety copies of what it replaces — see
+[docs/BACKUP.md](docs/BACKUP.md). Papers can be ticked in the library
+list and moved to the trash together; the status line then offers Undo.
+
 The library file defaults to `./library.sqlite`; override it with `--db <path>`
 or `$SCHOLARA_DB`.
 
@@ -374,7 +392,11 @@ or `$SCHOLARA_DB`.
 | `scholara add --identifier <DOI\|arXiv ID\|ISBN\|PMID>` | Resolves metadata and attaches the legal open-access PDF |
 | `scholara add --pdf <file.pdf>` | Identifies a PDF from its first pages, resolves, dedupes and attaches it (stub + file kept when identification fails) |
 | `scholara list [--query Q] [--tag T]... [--tag-mode all\|any] [--collection ID] [--limit N]` | Lists papers as JSON (keyset pages); repeated `--tag` filters by several tags, `--collection` includes subcollections |
-| `scholara delete <id>` | Moves a paper to the trash (tombstone + op-log; restorable) |
+| `scholara delete <id> [<id>…]` | Moves papers to the trash (tombstone + op-log; restorable) |
+| `scholara trash` / `restore <id>` / `delete-permanent <id>` / `empty-trash --yes` | Lists the trash, un-trashes a paper, purges one (trash-only), or purges all of it |
+| `scholara backup <file.zip>` | Backs up database + settings + attachments to one zip (docs/BACKUP.md) |
+| `scholara restore <file.zip> --yes` | Restores a backup, keeping timestamped safety copies |
+| `scholara theme list\|apply <name>\|import <file>\|export <name> <file>\|delete <name>` | Built-in and custom colour themes (docs/THEMES.md) |
 | `scholara export [--format biblatex\|bibtex\|ris\|csl-json\|csv] [--output FILE]` | Exports the library in an interchange format |
 | `scholara cite --style apa\|mla\|chicago-author-date\|ieee\|vancouver [--html] [--bibliography] <ids...>` | Prints in-text citations (or bibliography entries) for papers |
 | `scholara bibliography --style ieee [--html] [ids...]` | Prints a formatted bibliography (whole library when no ids) |

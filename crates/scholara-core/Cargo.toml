@@ -10,12 +10,18 @@ scholara-db = { path = "../scholara-db" }
 scholara-ingest = { path = "../scholara-ingest" }
 scholara-models = { path = "../scholara-models" }
 scholara-sync = { path = "../scholara-sync" }
+serde = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 blake3 = { workspace = true }
 ulid = { workspace = true }
 reqwest = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+# Backup archives: deflate via flate2's pure-Rust backend only — no C
+# zlib, no zopfli. See docs/BACKUP.md.
+# (flate2's default backend is the pure-Rust miniz_oxide.)
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 scholara-pdf = { path = "../scholara-pdf" }

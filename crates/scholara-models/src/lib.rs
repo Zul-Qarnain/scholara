@@ -8,6 +8,14 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod theme;
+
+pub use theme::{
+    BUILTIN_THEME_IDS, BUILTIN_THEME_NAMES, ContrastWarning, CustomTheme, THEME_ROLES, ThemeColors,
+    ThemeError, builtin_theme, builtin_themes, contrast_ratio, is_builtin_name, is_hex_color,
+    parse_hex_color,
+};
+
 /// Validation / conversion errors for model types.
 #[derive(Debug, Error)]
 pub enum ModelError {

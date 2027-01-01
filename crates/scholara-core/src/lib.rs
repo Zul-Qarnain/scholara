@@ -9,6 +9,9 @@
 //! perform one quick SQLite transaction. Call them directly from sync code;
 //! from async daemons, either call inline (fast) or wrap in `spawn_blocking`.
 
+pub mod backup;
+pub mod settings_file;
+
 use scholara_db::{DbError, LibraryDb};
 // The importer trait has to be in scope: `import` is a trait method.
 use scholara_ingest::ZoteroImporter;
@@ -44,6 +47,9 @@ pub enum CoreError {
     /// An identifier could not be parsed or resolved; nothing was added.
     #[error("{0}")]
     Identifier(String),
+    /// A backup or restore was refused or failed.
+    #[error("{0}")]
+    Backup(#[from] backup::BackupError),
 }
 
 /// Result of one op-log exchange with a peer.
@@ -79,11 +85,7 @@ type BlobSyncSets = (Vec<String>, Vec<(String, std::path::PathBuf)>);
 /// The daemon and the desktop app must agree on this location, otherwise
 /// the app cannot find an attached PDF on disk.
 fn storage_root_for(db_path: &Path) -> PathBuf {
-    db_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join("blobs")
+    LibraryDb::storage_root_for(db_path)
 }
 
 /// Expand a leading `~` into the user's home directory.
@@ -444,6 +446,8 @@ pub struct AppEngine {
     db: Arc<Mutex<LibraryDb>>,
     events: broadcast::Sender<DomainEvent>,
     heavy: Arc<Semaphore>,
+    /// The library file this engine owns (backup/restore need it).
+    db_path: PathBuf,
     /// Root of the content-addressed blob store (`<db dir>/blobs`).
     storage_root: PathBuf,
     /// Metadata resolver for the magic-wand add-by-identifier flow.
@@ -467,6 +471,7 @@ impl AppEngine {
             db: Arc::new(Mutex::new(LibraryDb::open_rw(path)?)),
             events: broadcast::channel(64).0,
             heavy: Arc::new(Semaphore::new(2)),
+            db_path: path.to_path_buf(),
             storage_root: storage_root_for(path),
             enricher: MetadataEnricher::new(bases),
         })
@@ -484,6 +489,7 @@ impl AppEngine {
             db: Arc::new(Mutex::new(LibraryDb::open_ro(path)?)),
             events: broadcast::channel(64).0,
             heavy: Arc::new(Semaphore::new(2)),
+            db_path: path.to_path_buf(),
             storage_root: storage_root_for(path),
             enricher: MetadataEnricher::new(ResolverBases::default()),
         })
@@ -493,6 +499,117 @@ impl AppEngine {
     #[must_use]
     pub fn storage_root(&self) -> &Path {
         &self.storage_root
+    }
+
+    /// The library file this engine owns.
+    #[must_use]
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// Back up this library to one `.zip` archive (docs/BACKUP.md).
+    ///
+    /// The snapshot is taken under the writer lock, so the database and
+    /// its attachment list are the same instant; zipping the immutable
+    /// blobs happens after the lock is released.
+    pub fn create_backup(
+        &self,
+        output: &Path,
+        settings_path: Option<&Path>,
+    ) -> Result<backup::BackupReport, CoreError> {
+        let snapshot = {
+            let guard = self.db.lock().expect("db mutex poisoned");
+            backup::snapshot_library(&guard)?
+        };
+        Ok(backup::write_backup_archive(
+            &snapshot,
+            &self.storage_root,
+            settings_path,
+            output,
+            env!("CARGO_PKG_VERSION"),
+        )?)
+    }
+
+    /// Restore a backup over this library, as the single writer.
+    ///
+    /// The archive is validated in staging first; then, under the
+    /// writer lock, the live connection is closed, safety copies are
+    /// made and the restored files installed, and a fresh writer
+    /// connection is opened on the restored database. Other clients
+    /// keep talking to this engine throughout — this is the safe route
+    /// while the daemon is running, and the only restore route the
+    /// desktop app uses.
+    pub fn restore_backup(
+        &self,
+        archive: &Path,
+        settings_path: Option<&Path>,
+    ) -> Result<backup::RestoreReport, CoreError> {
+        let staged = backup::stage_restore(archive)?;
+        let mut guard = self.db.lock().expect("db mutex poisoned");
+        // Park a read-only handle on the staged copy in the slot while
+        // the live file is replaced: dropping the writer connection
+        // checkpoints and closes it, so the rename cannot fight an
+        // open handle (Windows) or a live WAL.
+        let parked = LibraryDb::open_ro(staged.db_file())?;
+        let old = std::mem::replace(&mut *guard, parked);
+        drop(old);
+        let installed =
+            backup::install_staged_restore(&staged, archive, &self.db_path, settings_path);
+        // Whatever happened, the engine must end up with a writer on
+        // the library file: the restored one on success, the previous
+        // one (still in place, or its safety copy) on failure.
+        match LibraryDb::open_rw(&self.db_path) {
+            Ok(db) => *guard = db,
+            Err(open_error) => {
+                tracing::error!(
+                    path = %self.db_path.display(),
+                    error = %open_error,
+                    "could not reopen the library after restore"
+                );
+                if installed.is_ok() {
+                    return Err(CoreError::Db(open_error));
+                }
+            }
+        }
+        let report = installed?;
+        let _ = self.events.send(DomainEvent {
+            kind: "library.restored".into(),
+            entity_id: String::new(),
+            hlc: String::new(),
+        });
+        Ok(report)
+    }
+
+    /// Move several papers to the trash, one op-log entry each.
+    /// Returns `(deleted ids, (id, error) failures)` — a failure on one
+    /// paper does not stop the rest.
+    pub fn delete_items(
+        &self,
+        ids: &[String],
+        now_millis: i64,
+    ) -> (Vec<String>, Vec<(String, String)>) {
+        let mut deleted = Vec::new();
+        let mut failed = Vec::new();
+        for id in ids {
+            // `delete_item` alone treats a ghost id as a no-op success;
+            // a batch caller needs to know which ids were not papers.
+            match self.get_item(id) {
+                Ok(Some(item)) if !item.deleted => {}
+                Ok(_) => {
+                    failed.push((id.clone(), format!("no live paper {id}")));
+                    continue;
+                }
+                Err(e) => {
+                    failed.push((id.clone(), e.to_string()));
+                    continue;
+                }
+            }
+            match self.delete_item(id, now_millis) {
+                Ok(_) => deleted.push(id.clone()),
+                Err(e) => failed.push((id.clone(), e.to_string())),
+            }
+        }
+        (deleted, failed)
     }
 
     /// Subscribe to `DomainEvent`s broadcast after every committed mutation.
@@ -2269,6 +2386,66 @@ mod tests {
                 "item.deleted_permanent",
             ]
         );
+    }
+
+    #[test]
+    fn engine_backup_restore_and_multi_delete() {
+        let dir = tmp_dir();
+        let db_path = dir.join("library.sqlite");
+        let settings = dir.join("settings.json");
+        std::fs::write(&settings, r#"{"theme":"ink"}"#).unwrap();
+        let eng = AppEngine::open(&db_path).unwrap();
+        let keep = Item::new(ItemType::Book, "Keep Me", 1_700_000_000_000).unwrap();
+        let drop_a = Item::new(ItemType::Book, "Drop A", 1_700_000_000_000).unwrap();
+        let drop_b = Item::new(ItemType::Book, "Drop B", 1_700_000_000_000).unwrap();
+        for item in [&keep, &drop_a, &drop_b] {
+            eng.upsert_item(item).unwrap();
+        }
+
+        // Multi-delete: both go to the trash, a ghost id is reported,
+        // and the rest still happen.
+        let (deleted, failed) = eng.delete_items(
+            &[drop_a.id.clone(), "ghost".into(), drop_b.id.clone()],
+            1_700_000_000_100,
+        );
+        assert_eq!(deleted, vec![drop_a.id.clone(), drop_b.id.clone()]);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(eng.trash_count().unwrap(), 2);
+        eng.restore_item(&drop_a.id, 1_700_000_000_200).unwrap();
+        eng.restore_item(&drop_b.id, 1_700_000_000_200).unwrap();
+
+        // Backup through the live engine, then change the library and
+        // restore over it without closing the engine (the daemon route).
+        let archive = dir.join("backup.zip");
+        let report = eng.create_backup(&archive, Some(&settings)).unwrap();
+        assert!(report.settings_included);
+        eng.delete_item(&keep.id, 1_700_000_000_300).unwrap();
+        eng.delete_item_permanent(&keep.id, 1_700_000_000_400)
+            .unwrap();
+        assert!(eng.get_item(&keep.id).unwrap().is_none());
+        std::fs::write(&settings, r#"{"theme":"parchment"}"#).unwrap();
+
+        let restored = eng.restore_backup(&archive, Some(&settings)).unwrap();
+        assert!(restored.settings_restored);
+        assert!(
+            restored
+                .safety_db
+                .as_deref()
+                .is_some_and(|path| Path::new(path).is_file()),
+            "safety copy beside the library: {restored:?}"
+        );
+        // The engine kept working across the swap, on restored data.
+        let back = eng.get_item(&keep.id).unwrap().expect("paper restored");
+        assert_eq!(back.title, "Keep Me");
+        assert_eq!(
+            std::fs::read_to_string(&settings).unwrap(),
+            r#"{"theme":"ink"}"#
+        );
+        let after = Item::new(ItemType::Book, "After Restore", 1_700_000_000_500).unwrap();
+        eng.upsert_item(&after).unwrap();
+        assert!(eng.get_item(&after.id).unwrap().is_some());
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
