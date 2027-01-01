@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// The shell, mobile v3 — identical to Android: top bar (☰ + logo +
 /// Scholara + icon actions + overflow), bottom navigation
@@ -32,6 +33,7 @@ struct ContentView: View {
     @State private var deleteConfirmFirst = false
     @State private var undoIds: [String] = []
     @State private var toast: String? = nil
+    @State private var availableUpdate: ReleaseInfo? = nil
 
     // Honest "not wired yet" dialogs (Sync / updates / attach / feed).
     @State private var infoTitle = ""
@@ -54,7 +56,9 @@ struct ContentView: View {
 
             ZStack(alignment: .top) {
                 VStack(spacing: 0) {
-                    palette.barBg.frame(height: max(geometry.safeAreaInsets.top, 54))
+                    // Safe areas painted the bar colour, top and
+                    // bottom — never black, never a hardcoded height.
+                    palette.barBg.frame(height: geometry.safeAreaInsets.top)
                     TopBar(
                         palette: palette,
                         width: width,
@@ -111,6 +115,7 @@ struct ContentView: View {
                         }
                     }
                     .frame(maxHeight: .infinity)
+                    .background(palette.appBg)
 
                     Divider().background(palette.border)
                     BottomNav(
@@ -134,9 +139,10 @@ struct ContentView: View {
                         },
                         onSettings: { screen = .settings }
                     )
+                    palette.barBg.frame(height: geometry.safeAreaInsets.bottom)
                 }
                 .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
-                .background(palette.appBg)
+                .background(palette.barBg)
 
                 // Edge-swipe affordance (left 24pt strip).
                 if !permanentDrawer, !showSidebar {
@@ -162,8 +168,18 @@ struct ContentView: View {
 
                 if showSidebar, !permanentDrawer {
                     HStack(spacing: 0) {
-                        sidebar(showClose: true)
+                        sidebar(showClose: true,
+                                topInset: geometry.safeAreaInsets.top,
+                                bottomInset: geometry.safeAreaInsets.bottom)
                             .frame(width: min(width * 0.85, 320))
+                            .frame(maxHeight: .infinity)
+                            .background(palette.panelBg)
+                            .clipShape(UnevenRoundedRectangle(
+                                topLeadingRadius: 0, bottomLeadingRadius: 0,
+                                bottomTrailingRadius: 16,
+                                topTrailingRadius: 16))
+                            .shadow(color: Color.black.opacity(0.35),
+                                    radius: 18, x: 6, y: 0)
                             .transition(.move(edge: .leading))
                             .gesture(
                                 DragGesture(minimumDistance: 24)
@@ -263,7 +279,29 @@ struct ContentView: View {
         // bar tinted barBg, gesture bar below the bottom nav).
         .ignoresSafeArea()
         .preferredColorScheme(palette.isDark ? .dark : .light)
-        .onAppear { routeScreen() }
+        .onAppear {
+            routeScreen()
+            UpdateChecker.autoCheck { release in
+                availableUpdate = release
+            }
+        }
+        .alert("Update available", isPresented: Binding(
+            get: { availableUpdate != nil },
+            set: { if !$0 { availableUpdate = nil } })) {
+            Button("Later", role: .cancel) { availableUpdate = nil }
+            Button("View release") {
+                if let release = availableUpdate,
+                   let url = URL(string: release.htmlUrl.isEmpty
+                        ? ScholaraVersion.releasesPage : release.htmlUrl) {
+                    UIApplication.shared.open(url)
+                }
+                availableUpdate = nil
+            }
+        } message: {
+            if let release = availableUpdate {
+                Text("\(release.name.isEmpty ? "Scholara v" + release.version : release.name) is available (you have v\(ScholaraVersion.current)). Do you want to update? iOS cannot install it for you — View release opens the download page.")
+            }
+        }
         .alert(infoTitle, isPresented: $showInfo) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -338,7 +376,6 @@ struct ContentView: View {
             SettingsView(
                 store: store,
                 onBack: { screen = .library },
-                onCheckUpdates: { showUpdatesInfo() },
                 startWithThemeEditor: settingsThemeEditor,
                 focusBackup: settingsFocusBackup
             )
@@ -378,11 +415,14 @@ struct ContentView: View {
         .background(palette.panelBg)
     }
 
-    private func sidebar(showClose: Bool) -> some View {
+    private func sidebar(showClose: Bool, topInset: CGFloat = 0,
+                         bottomInset: CGFloat = 0) -> some View {
         SidebarView(
             store: store,
             scope: $scope,
             showClose: showClose,
+            topInset: topInset,
+            bottomInset: bottomInset,
             onClose: {
                 withAnimation(.easeInOut(duration: 0.2)) { showSidebar = false }
                 screen = .library
@@ -485,9 +525,10 @@ struct ContentView: View {
 
     // MARK: Honest dialogs
     //
-    // Sync, feeds, PDF attachments and update checks need the desktop
-    // core (or a signed distribution channel) that iOS does not have
-    // yet. These say so plainly instead of pretending to work.
+    // Sync, feeds and PDF attachments need the desktop core that
+    // iOS does not have yet. These say so plainly instead of
+    // pretending to work. (Metadata fetch and update checks are
+    // real now — see Network.swift.)
 
     private func presentInfo(_ title: String, _ message: String) {
         infoTitle = title
@@ -516,10 +557,4 @@ struct ContentView: View {
         )
     }
 
-    private func showUpdatesInfo() {
-        presentInfo(
-            "No update channel for this build",
-            "This is an unsigned simulator build, so it cannot check for or install updates. New versions are published with the other Scholara releases on GitHub."
-        )
-    }
 }

@@ -1,11 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Scholara Android, mobile v3 (docs/MOBILE_UI.md): the library is
      the app's own writable SQLite file in app storage and starts
-     empty. No permissions: backup/import/theme files go through the
-     system file picker, and there is no INTERNET permission —
-     metadata fetching and sync are not bundled yet, and the UI says
-     so instead of faking it. -->
+     empty. INTERNET is for metadata fetching (Crossref/arXiv/Open
+     Library/PubMed) and the GitHub Releases update check;
+     REQUEST_INSTALL_PACKAGES only lets the user-confirmed update
+     APK reach Android's installer. Backup/import/theme files go
+     through the system file picker. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:label="Scholara"
@@ -36,6 +41,13 @@
             android:name=".ThemeEditorActivity"
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
+
+        <!-- Serves the verified update APK to the system installer. -->
+        <provider
+            android:name=".ApkProvider"
+            android:authorities="org.scholara.android.apkprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
     </application>
 </manifest>

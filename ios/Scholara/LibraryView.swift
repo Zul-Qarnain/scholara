@@ -47,23 +47,12 @@ struct LibraryView: View {
                             Text("Sort")
                                 .font(.system(size: 13))
                                 .foregroundColor(palette.textFaint)
+                                .frame(height: 40)
                             ForEach(SortMode.allCases, id: \.self) { mode in
-                                Button {
+                                SortChip(palette: palette, title: mode.label,
+                                         selected: sort == mode) {
                                     sort = mode
-                                } label: {
-                                    Text(mode.label)
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundColor(palette.text)
-                                        .lineLimit(1)
-                                        .fixedSize()
-                                        .padding(.horizontal, 14)
-                                        .frame(minHeight: 48)
-                                        .background(sort == mode
-                                                    ? palette.cardActiveBg
-                                                    : palette.buttonBg)
-                                        .cornerRadius(8)
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -174,6 +163,7 @@ struct LibraryView: View {
     }
 
     private var selectionBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
         HStack(spacing: 8) {
             IconButton(palette: palette, glyph: "✕", label: "Clear selection") {
                 selection = []
@@ -196,6 +186,16 @@ struct LibraryView: View {
                     confirmTrash = true
                 }
             }
+        }
+        HStack(spacing: 8) {
+            BarButton(palette: palette, title: "Select all") {
+                selection = Set(papers.map { $0.id })
+            }
+            BarButton(palette: palette, title: "Deselect all") {
+                selection = []
+            }
+            Spacer(minLength: 0)
+        }
         }
     }
 
@@ -311,7 +311,7 @@ struct PaperCard: View {
             HStack(alignment: .top, spacing: 6) {
                 if selecting {
                     Text(inSelection ? "☑" : "☐")
-                        .font(.system(size: 20))
+                        .font(.system(size: 24))
                         .foregroundColor(inSelection ? palette.accent : palette.textFaint)
                 }
                 Text(paper.title)
@@ -323,7 +323,7 @@ struct PaperCard: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button(action: onStar) {
                     Text(paper.isFavorite ? "★" : "☆")
-                        .font(.system(size: 20))
+                        .font(.system(size: 24))
                         .foregroundColor(paper.isFavorite
                                          ? palette.accent : palette.textFaint)
                         .frame(width: 48, height: 48)
@@ -387,6 +387,9 @@ struct SidebarView: View {
     @ObservedObject var store: LibraryStore
     @Binding var scope: Scope
     let showClose: Bool
+    /// Safe-area insets the full-height drawer must clear.
+    var topInset: CGFloat = 0
+    var bottomInset: CGFloat = 0
     let onClose: () -> Void
     let onSync: () -> Void
     let onAddFeed: () -> Void
@@ -516,7 +519,7 @@ struct SidebarView: View {
                             .font(.system(size: 15))
                             .foregroundColor(palette.text)
                         Spacer(minLength: 0)
-                        Text("v0.1.0-alpha.9")
+                        Text("v\(ScholaraVersion.current)")
                             .font(.system(size: 12))
                             .foregroundColor(palette.textFaint)
                     }
@@ -525,7 +528,9 @@ struct SidebarView: View {
                 }
                 .buttonStyle(.plain)
             }
-            .padding(16)
+            .padding(.horizontal, 16)
+            .padding(.top, topInset + 14)
+            .padding(.bottom, bottomInset + 20)
         }
         .background(palette.panelBg)
     }
@@ -560,9 +565,9 @@ struct SidebarView: View {
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: icon)
-                    .font(.system(size: 14))
-                    .foregroundColor(palette.textMuted)
-                    .frame(width: 22)
+                    .font(.system(size: 20))
+                    .foregroundColor(selected ? palette.text : palette.textMuted)
+                    .frame(width: 28, height: 28)
                 Text(title)
                     .font(.system(size: 15, weight: selected ? .bold : .regular))
                     .foregroundColor(selected ? palette.text : palette.textMuted)

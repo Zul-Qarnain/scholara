@@ -132,6 +132,7 @@ public final class Ui {
         view.setBackground(rounded(context, bg,
                 selected && !primary ? theme.accent : 0, 8));
         view.setGravity(Gravity.CENTER);
+        view.setIncludeFontPadding(false);
         view.setMinHeight(dp(context, 48));
         view.setPadding(dp(context, 14), dp(context, 8),
                 dp(context, 14), dp(context, 8));
@@ -148,11 +149,51 @@ public final class Ui {
         return button(context, theme, label, false, false, onClick);
     }
 
-    /** A 48dp icon button (☰, ＋, ⌕, ⋮, ✕…). */
+    /**
+     * A sort chip: every chip exactly 40dp tall with the same 14dp
+     * horizontal padding and 13sp label, selected one outlined in
+     * accent — one aligned row, identical on iOS.
+     */
+    public static TextView sortChip(Context context, Theme theme, String label,
+                                    boolean selected,
+                                    View.OnClickListener onClick) {
+        TextView view = text(context, label, 13, theme.text, selected);
+        view.setIncludeFontPadding(false);
+        view.setGravity(Gravity.CENTER);
+        view.setSingleLine(true);
+        view.setBackground(rounded(context,
+                selected ? theme.cardActiveBg : theme.buttonBg,
+                selected ? theme.accent : 0, 8));
+        view.setPadding(dp(context, 14), 0, dp(context, 14), 0);
+        view.setMinHeight(dp(context, 40));
+        view.setHeight(dp(context, 40));
+        view.setClickable(true);
+        view.setFocusable(true);
+        view.setOnClickListener(onClick);
+        return view;
+    }
+
+    /** Drawer surface: panel colour, 16dp radius on the free edge only. */
+    public static GradientDrawable drawerBackground(Context context, Theme theme) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setShape(GradientDrawable.RECTANGLE);
+        drawable.setColor(theme.panelBg);
+        float radius = dp(context, 16);
+        drawable.setCornerRadii(new float[]{
+                0, 0, radius, radius, radius, radius, 0, 0});
+        return drawable;
+    }
+
+    /**
+     * A 48dp icon button (☰, ＋, ⌕, ⋮, ✕…): every glyph is the same
+     * 24sp in the same 48dp square, font padding off, so a row of
+     * them sits on one optical baseline (identical on iOS).
+     */
     public static TextView iconButton(Context context, Theme theme, String glyph,
                                       String description,
                                       View.OnClickListener onClick) {
-        TextView view = text(context, glyph, 20, theme.text, false);
+        TextView view = text(context, glyph, 24, theme.text, false);
+        view.setIncludeFontPadding(false);
         view.setGravity(Gravity.CENTER);
         view.setMinWidth(dp(context, 48));
         view.setMinHeight(dp(context, 48));
@@ -247,6 +288,8 @@ public final class Ui {
         bar.setPadding(dp(activity, 4), dp(activity, 4),
                 dp(activity, 4), dp(activity, 4));
         bar.setMinimumHeight(dp(activity, 56));
+        bar.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 56)));
 
         bar.addView(iconButton(activity, theme, "☰", "Open navigation drawer",
                 v -> host.onLogo()));
@@ -334,12 +377,13 @@ public final class Ui {
 
         nav.addView(navItem(activity, theme, "▤", "Library",
                 "library".equals(active), v -> host.onLibrary()),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                new LinearLayout.LayoutParams(0, dp(activity, 56), 1f));
         nav.addView(navItem(activity, theme, "⌕", "Search",
                 "search".equals(active), v -> host.onSearch()),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                new LinearLayout.LayoutParams(0, dp(activity, 56), 1f));
 
-        TextView add = text(activity, "＋", 24, theme.onAccent, true);
+        TextView add = text(activity, "＋", 28, theme.onAccent, true);
+        add.setIncludeFontPadding(false);
         add.setGravity(Gravity.CENTER);
         add.setBackground(rounded(activity, theme.accent, 0, 999));
         add.setContentDescription("Add paper");
@@ -351,17 +395,24 @@ public final class Ui {
         addCell.addView(add, new LinearLayout.LayoutParams(
                 dp(activity, 52), dp(activity, 52)));
         nav.addView(addCell, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                0, dp(activity, 56), 1f));
 
         nav.addView(navItem(activity, theme, "☰", "Queue",
                 "queue".equals(active), v -> host.onQueue()),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                new LinearLayout.LayoutParams(0, dp(activity, 56), 1f));
         nav.addView(navItem(activity, theme, "⚙", "Settings",
                 "settings".equals(active), v -> host.onSettings()),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                new LinearLayout.LayoutParams(0, dp(activity, 56), 1f));
         return nav;
     }
 
+    /**
+     * One bottom-nav tab: 24sp glyph in a fixed 28dp box over a 12sp
+     * label in a fixed 16dp box, centred in a 56dp cell — icon and
+     * label baselines line up across all four tabs. The selected tab
+     * (Library is home) gets a filled pill so "where am I / how do I
+     * get home" is obvious at a glance. Identical on iOS.
+     */
     private static LinearLayout navItem(Activity activity, Theme theme, String glyph,
                                         String label, boolean active,
                                         View.OnClickListener onClick) {
@@ -369,34 +420,90 @@ public final class Ui {
         item.setOrientation(LinearLayout.VERTICAL);
         item.setGravity(Gravity.CENTER);
         item.setMinimumHeight(dp(activity, 56));
+        if (active) {
+            item.setBackground(rounded(activity, theme.cardActiveBg, 0, 12));
+        }
         int color = active ? theme.accent : theme.textMuted;
-        item.addView(oneLine(text(activity, glyph, 19, color, active), 1));
-        item.addView(oneLine(text(activity, label, 12, color, active), 1));
-        item.setContentDescription(label);
+        TextView icon = oneLine(text(activity, glyph, 24, color, active), 1);
+        icon.setIncludeFontPadding(false);
+        icon.setGravity(Gravity.CENTER);
+        item.addView(icon, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 28)));
+        TextView caption = oneLine(text(activity, label, 12, color, active), 1);
+        caption.setIncludeFontPadding(false);
+        caption.setGravity(Gravity.CENTER);
+        item.addView(caption, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 16)));
+        item.setContentDescription("Library".equals(label)
+                ? "Library (home)" : label);
         item.setClickable(true);
         item.setFocusable(true);
         item.setOnClickListener(onClick);
         return item;
     }
 
+    /** Receives the current system-bar insets (px) on every change. */
+    public interface InsetListener {
+        void onInsets(int left, int top, int right, int bottom);
+    }
+
     /**
-     * Status/navigation bars tinted to the theme, content inside the
-     * safe area. Edge-to-edge (targetSdk 35) with WindowInsets:
-     * status bar, cutout, gesture/3-button nav and the keyboard (IME)
-     * all pad the decor view — no black shade, no hardcoded heights.
+     * Edge-to-edge with the theme's bar colour behind the status and
+     * navigation bars — never the default black window background
+     * (the alpha.9 bug: decor padding exposed the unpainted window
+     * in both themes). Call after setContentView, on every Activity
+     * and again when the theme changes.
+     *
+     * <p>{@code padTarget} is the shell that must stay inside the
+     * safe area; its parent paints {@code theme.barBg} so the inset
+     * strips match the top/bottom bars exactly. {@code listener}
+     * (nullable) receives the same insets for full-height overlays
+     * such as the drawer, which paints edge-to-edge itself and pads
+     * only its content. Status/navigation icon lightness follows
+     * the theme (dark icons on Parchment, light on Midnight/Ink).
      */
     @SuppressWarnings("deprecation")
-    public static void applyWindow(Activity activity, Theme theme) {
+    public static void applyWindow(Activity activity, Theme theme,
+                                   View padTarget, InsetListener listener) {
         Window window = activity.getWindow();
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false);
+        }
+        android.graphics.drawable.ColorDrawable barColour =
+                new android.graphics.drawable.ColorDrawable(theme.barBg);
+        window.setBackgroundDrawable(barColour);
+        window.getDecorView().setBackgroundColor(theme.barBg);
         window.setStatusBarColor(theme.barBg);
         window.setNavigationBarColor(theme.barBg);
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            window.setStatusBarContrastEnforced(false);
+            window.setNavigationBarContrastEnforced(false);
+        }
+        boolean lightBars = !theme.isDark;
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            android.view.WindowInsetsController controller =
+                    window.getDecorView().getWindowInsetsController();
+            if (controller != null) {
+                int appearance = lightBars
+                        ? android.view.WindowInsetsController
+                                .APPEARANCE_LIGHT_STATUS_BARS
+                                | android.view.WindowInsetsController
+                                        .APPEARANCE_LIGHT_NAVIGATION_BARS
+                        : 0;
+                controller.setSystemBarsAppearance(appearance,
+                        android.view.WindowInsetsController
+                                .APPEARANCE_LIGHT_STATUS_BARS
+                                | android.view.WindowInsetsController
+                                        .APPEARANCE_LIGHT_NAVIGATION_BARS);
+            }
+        }
         int flags = window.getDecorView().getSystemUiVisibility();
-        if (theme.isDark) {
-            flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-            flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-        } else {
+        if (lightBars) {
             flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
             flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        } else {
+            flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
         }
         window.getDecorView().setSystemUiVisibility(flags);
         window.getDecorView().setOnApplyWindowInsetsListener((view, insets) -> {
@@ -405,19 +512,26 @@ public final class Ui {
             int left = insets.getSystemWindowInsetLeft();
             int right = insets.getSystemWindowInsetRight();
             if (android.os.Build.VERSION.SDK_INT >= 30) {
-                android.graphics.Insets ime =
-                        insets.getInsets(WindowInsets.Type.ime());
-                bottom = Math.max(bottom, ime.bottom);
                 android.graphics.Insets bars = insets.getInsets(
                         WindowInsets.Type.systemBars()
                                 | WindowInsets.Type.displayCutout());
                 top = Math.max(top, bars.top);
+                bottom = Math.max(bottom, bars.bottom);
                 left = Math.max(left, bars.left);
                 right = Math.max(right, bars.right);
+                android.graphics.Insets ime =
+                        insets.getInsets(WindowInsets.Type.ime());
+                bottom = Math.max(bottom, ime.bottom);
             }
-            view.setPadding(left, top, right, bottom);
+            if (padTarget != null) {
+                padTarget.setPadding(left, top, right, bottom);
+            }
+            if (listener != null) {
+                listener.onInsets(left, top, right, bottom);
+            }
             return insets;
         });
+        window.getDecorView().requestApplyInsets();
     }
 
     /**

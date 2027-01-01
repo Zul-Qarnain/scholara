@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 // Add by identifier, BibTeX/RIS import, the command palette, Settings
@@ -19,6 +20,11 @@ struct AddView: View {
     @State private var identifier = ""
     @State private var manual = false
     @State private var notice: String? = nil
+    @State private var fetching = false
+    @State private var fetchError: String? = nil
+    /// Save-identifier-only is offered after a failed fetch, never
+    /// after a duplicate block.
+    @State private var offerSaveOnly = false
     // Manual form.
     @State private var title = ""
     @State private var authors = ""
@@ -60,7 +66,7 @@ struct AddView: View {
         Text("Add by identifier")
             .font(.system(size: 19, weight: .bold))
             .foregroundColor(palette.text)
-        Text("Paste a DOI, arXiv ID, ISBN or PMID. It is saved to this device's library straight away; fetching full metadata needs the desktop core and is not bundled on the phone yet, so you may want to edit the title and authors afterwards.")
+        Text("Paste a DOI, arXiv ID, ISBN or PMID (a doi.org link works too). Scholara fetches the title, authors and year from Crossref, arXiv, Open Library or PubMed and saves the paper to this device.")
             .font(.system(size: 14))
             .foregroundColor(palette.textMuted)
             .fixedSize(horizontal: false, vertical: true)
@@ -68,7 +74,29 @@ struct AddView: View {
         StyledTextField(palette: palette, placeholder: "10.0000/example.alpha",
                         text: $identifier, mono: true, autoCapitalize: false)
 
-        if !identifier.trimmingCharacters(in: .whitespaces).isEmpty {
+        if fetching {
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("Fetching metadata…")
+                    .font(.system(size: 13))
+                    .foregroundColor(palette.textMuted)
+            }
+        } else if let fetchError = fetchError {
+            Text(fetchError)
+                .font(.system(size: 13))
+                .foregroundColor(Color(hex: 0xf87171))
+                .fixedSize(horizontal: false, vertical: true)
+            if offerSaveOnly {
+            BarButton(palette: palette,
+                      title: "Save identifier only (no metadata)") {
+                guard let kind = kind else { return }
+                let paper = store.addByIdentifier(
+                    kind: kind,
+                    value: IdentifierValidator.normalised(identifier))
+                onAdded(paper.id)
+            }
+            }
+        } else if !identifier.trimmingCharacters(in: .whitespaces).isEmpty {
             if let kind = kind {
                 Text("Recognised as a \(kind.rawValue).")
                     .font(.system(size: 13))
@@ -83,15 +111,10 @@ struct AddView: View {
         HStack(spacing: 10) {
             Spacer()
             BarButton(palette: palette, title: "Cancel", action: onClose)
-            AccentButton(palette: palette, title: "Add",
-                         enabled: identifierValid) {
-                // Local create: the identifier is saved now, no metadata
-                // is invented. Fetching it needs the desktop core.
-                guard let kind = kind else { return }
-                let paper = store.addByIdentifier(
-                    kind: kind,
-                    value: IdentifierValidator.normalised(identifier))
-                onAdded(paper.id)
+            AccentButton(palette: palette,
+                         title: fetching ? "Fetching…" : "Add",
+                         enabled: identifierValid && !fetching) {
+                fetchAndAdd()
             }
         }
 
@@ -186,6 +209,29 @@ struct AddView: View {
         }
     }
 
+    private func fetchAndAdd() {
+        guard let kind = kind else { return }
+        let value = IdentifierValidator.normalised(identifier)
+        if let duplicate = store.findDuplicate(kind: kind, value: value) {
+            offerSaveOnly = false
+            fetchError = "Already in your library: \u{201C}\(duplicate.title)\u{201D}. No second copy was added."
+            return
+        }
+        fetching = true
+        fetchError = nil
+        MetadataFetcher.fetch(kind: kind, value: value) { result in
+            fetching = false
+            switch result {
+            case .success(let fetched):
+                let paper = store.addFetched(fetched)
+                onAdded(paper.id)
+            case .failure(let error):
+                offerSaveOnly = true
+                fetchError = error.localizedDescription
+            }
+        }
+    }
+
     private func saveManual() {
         let cleanTitle = title.trimmingCharacters(in: .whitespaces)
         guard !cleanTitle.isEmpty else {
@@ -201,6 +247,12 @@ struct AddView: View {
             }
             yearValue = parsed
         }
+        let cleanDoi = IdentifierValidator.normalised(doi)
+        if !cleanDoi.isEmpty,
+           store.findDuplicate(kind: .doi, value: cleanDoi) != nil {
+            formError = "A paper with this DOI is already in your library. No second copy was added."
+            return
+        }
         let paper = store.addPaper(
             title: cleanTitle,
             authors: authors.split(separator: ";")
@@ -209,7 +261,8 @@ struct AddView: View {
             year: yearValue,
             venue: venue.trimmingCharacters(in: .whitespaces),
             type: type,
-            doi: doi.trimmingCharacters(in: .whitespaces)
+            doi: cleanDoi,
+            url: cleanDoi.isEmpty ? "" : "https://doi.org/\(cleanDoi)"
         )
         onAdded(paper.id)
     }
@@ -521,7 +574,6 @@ struct ThemeDocument: FileDocument {
 struct SettingsView: View {
     @ObservedObject var store: LibraryStore
     let onBack: () -> Void
-    let onCheckUpdates: () -> Void
     /// CI screenshot routing: open the theme editor / backup at once.
     var startWithThemeEditor: Bool = false
     var focusBackup: Bool = false
@@ -535,6 +587,9 @@ struct SettingsView: View {
     @State private var confirmRestore = false
     @State private var confirmEmptyTrash = false
     @State private var message: String? = nil
+    @State private var autoCheckUpdates = UpdateChecker.autoCheckEnabled
+    @State private var checkingUpdates = false
+    @State private var availableUpdate: ReleaseInfo? = nil
 
     private var palette: Palette { store.palette }
 
@@ -652,7 +707,7 @@ struct SettingsView: View {
                     SectionLabel(palette: palette, title: "ABOUT")
                         .padding(.top, 10)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Scholara v0.1.0-alpha.9")
+                        Text("Scholara v\(ScholaraVersion.current)")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundColor(palette.text)
                         Text("Local-first · no account needed")
@@ -670,8 +725,38 @@ struct SettingsView: View {
 
                     SectionLabel(palette: palette, title: "UPDATES")
                         .padding(.top, 10)
-                    BarButton(palette: palette, title: "Check for updates",
-                              action: onCheckUpdates)
+                    Toggle(isOn: $autoCheckUpdates) {
+                        Text("Automatically check for updates")
+                            .font(.system(size: 15))
+                            .foregroundColor(palette.text)
+                    }
+                    .tint(palette.accent)
+                    .frame(minHeight: 48)
+                    .onChange(of: autoCheckUpdates) { enabled in
+                        UpdateChecker.autoCheckEnabled = enabled
+                    }
+                    Text("When on, Scholara checks GitHub Releases at launch and asks before doing anything. iOS cannot install updates itself, so an update opens the release page.")
+                        .font(.system(size: 13))
+                        .foregroundColor(palette.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    BarButton(palette: palette,
+                              title: checkingUpdates
+                                ? "Checking…" : "Check for updates") {
+                        checkingUpdates = true
+                        UpdateChecker.check { result in
+                            checkingUpdates = false
+                            switch result {
+                            case .success(let release):
+                                if let release = release {
+                                    availableUpdate = release
+                                } else {
+                                    message = "Scholara v\(ScholaraVersion.current) is up to date."
+                                }
+                            case .failure(let error):
+                                message = error.localizedDescription
+                            }
+                        }
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
@@ -743,6 +828,23 @@ struct SettingsView: View {
             }
         } message: {
             Text("Every paper in Trash will be permanently deleted from this device. This cannot be undone.")
+        }
+        .alert("Update available", isPresented: Binding(
+            get: { availableUpdate != nil },
+            set: { if !$0 { availableUpdate = nil } })) {
+            Button("Later", role: .cancel) { availableUpdate = nil }
+            Button("View release") {
+                if let release = availableUpdate,
+                   let url = URL(string: release.htmlUrl.isEmpty
+                        ? ScholaraVersion.releasesPage : release.htmlUrl) {
+                    UIApplication.shared.open(url)
+                }
+                availableUpdate = nil
+            }
+        } message: {
+            if let release = availableUpdate {
+                Text("\(release.name.isEmpty ? "Scholara v" + release.version : release.name) is available (you have v\(ScholaraVersion.current)). Do you want to update?")
+            }
         }
     }
 

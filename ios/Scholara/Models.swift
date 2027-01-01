@@ -35,6 +35,11 @@ struct Paper: Identifiable, Codable, Equatable {
     /// Desktop item type slug: journal-article, conference-paper, book, misc.
     var type: String
     var doi: String
+    /// Canonical identifier URL (arXiv/OpenLibrary/PubMed/doi.org),
+    /// written at add time so duplicate detection can recognise
+    /// ISBN/PMID/arXiv records. Decoded with a default so libraries
+    /// saved before this field existed still load.
+    var url: String = ""
     var abstractText: String
     var tags: [String]
     var collections: [String]
@@ -138,6 +143,36 @@ struct Paper: Identifiable, Codable, Equatable {
         let haystack = ([title, authorsLine, venue, doi, abstractText, type]
             + tags).joined(separator: " ").lowercased()
         return needle.split(separator: " ").allSatisfy { haystack.contains($0) }
+    }
+}
+
+extension Paper {
+    enum CodingKeys: String, CodingKey {
+        case id, title, authors, year, venue, type, doi, url
+        case abstractText, tags, collections, isFavorite
+        case readingStatus, priority, note, isTrashed, addedOrder
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        title = try container.decode(String.self, forKey: .title)
+        authors = try container.decode([String].self, forKey: .authors)
+        year = try container.decode(Int.self, forKey: .year)
+        venue = try container.decode(String.self, forKey: .venue)
+        type = try container.decode(String.self, forKey: .type)
+        doi = try container.decode(String.self, forKey: .doi)
+        url = try container.decodeIfPresent(String.self, forKey: .url) ?? ""
+        abstractText = try container.decode(String.self, forKey: .abstractText)
+        tags = try container.decode([String].self, forKey: .tags)
+        collections = try container.decode([String].self, forKey: .collections)
+        isFavorite = try container.decode(Bool.self, forKey: .isFavorite)
+        readingStatus = try container.decode(ReadingStatus.self,
+                                             forKey: .readingStatus)
+        priority = try container.decode(Int.self, forKey: .priority)
+        note = try container.decode(String.self, forKey: .note)
+        isTrashed = try container.decode(Bool.self, forKey: .isTrashed)
+        addedOrder = try container.decode(Int.self, forKey: .addedOrder)
     }
 }
 
@@ -333,7 +368,7 @@ final class LibraryStore: ObservableObject {
     @discardableResult
     func addPaper(title: String, authors: [String], year: Int, venue: String,
                   type: String, doi: String, abstractText: String = "",
-                  tags: [String] = []) -> Paper {
+                  tags: [String] = [], url: String = "") -> Paper {
         let nextOrder = (papers.map { $0.addedOrder }.max() ?? 0) + 10
         let paper = Paper(
             id: UUID().uuidString,
@@ -343,6 +378,7 @@ final class LibraryStore: ObservableObject {
             venue: venue,
             type: type,
             doi: doi,
+            url: url,
             abstractText: abstractText,
             tags: tags,
             collections: [],
@@ -358,12 +394,38 @@ final class LibraryStore: ObservableObject {
         return paper
     }
 
-    /// Local create for a recognised identifier (no metadata invented).
+    /// Local create for a recognised identifier with no metadata —
+    /// only the explicit offline fallback now. The canonical doi/url
+    /// pair is stored so duplicate detection still recognises it.
     @discardableResult
     func addByIdentifier(kind: IdentifierKind, value: String) -> Paper {
-        addPaper(title: "\(kind.rawValue): \(value)", authors: [], year: 0,
-                 venue: "", type: kind == .isbn ? "book" : "journal-article",
-                 doi: kind == .doi ? value : "")
+        let stored = IdentifierValidator.storedDoiAndUrl(kind: kind, value: value)
+        return addPaper(
+            title: "\(kind.rawValue): \(value)", authors: [], year: 0,
+            venue: "",
+            type: kind == .isbn ? "book"
+                : kind == .arxiv ? "preprint" : "journal-article",
+            doi: stored.0, url: stored.1)
+    }
+
+    /// Insert a fetched record with its real metadata.
+    @discardableResult
+    func addFetched(_ fetched: FetchedPaper) -> Paper {
+        addPaper(title: fetched.title, authors: fetched.authors,
+                 year: fetched.year, venue: fetched.venue,
+                 type: fetched.type, doi: fetched.doi,
+                 abstractText: fetched.abstractText, url: fetched.url)
+    }
+
+    /// The live paper already carrying this identifier, if any.
+    /// Comparison is by normalised key: doi.org URL vs bare DOI,
+    /// DOI case, and arXiv DOI vs bare arXiv id all collide.
+    func findDuplicate(kind: IdentifierKind, value: String) -> Paper? {
+        let key = IdentifierValidator.key(kind: kind, value: value)
+        return papers.first {
+            !$0.isTrashed
+                && IdentifierValidator.storedKey(doi: $0.doi, url: $0.url) == key
+        }
     }
 
     // MARK: Delete / trash
@@ -484,7 +546,7 @@ final class LibraryStore: ObservableObject {
     /// restores here from its library.json entry.
     func backupData() -> Data {
         let manifest = "{\"format\":\"scholara-backup\",\"version\":1,"
-            + "\"platform\":\"ios\",\"app_version\":\"0.1.0-alpha.9\","
+            + "\"platform\":\"ios\",\"app_version\":\"\(ScholaraVersion.current)\","
             + "\"created_at_ms\":\(Int(Date().timeIntervalSince1970 * 1000))}"
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -591,6 +653,7 @@ final class LibraryStore: ObservableObject {
                 venue: (raw["container_title"] as? String) ?? "",
                 type: type,
                 doi: (raw["doi"] as? String) ?? "",
+                url: (raw["url"] as? String) ?? "",
                 abstractText: (raw["abstract_text"] as? String) ?? "",
                 tags: (raw["tags"] as? [String]) ?? [],
                 collections: (raw["collections"] as? [String]) ?? [],
@@ -834,16 +897,10 @@ enum IdentifierKind: String {
 }
 
 enum IdentifierValidator {
-    /// Recognise a DOI / arXiv ID / ISBN / PMID, or return nil. This only
-    /// validates the shape locally; resolving it to metadata is the Rust
-    /// ingest crate's job and is not wired on iOS yet.
+    /// Recognise a DOI / arXiv ID / ISBN / PMID, or return nil.
+    /// Pasted doi.org / arxiv.org / PubMed URLs are normalised first.
     static func kind(of raw: String) -> IdentifierKind? {
-        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if value.lowercased().hasPrefix("https://doi.org/") {
-            value = String(value.dropFirst("https://doi.org/".count))
-        } else if value.lowercased().hasPrefix("doi:") {
-            value = String(value.dropFirst(4)).trimmingCharacters(in: .whitespaces)
-        }
+        let value = normalised(raw)
         if isDOI(value) { return .doi }
         if isArxiv(value) { return .arxiv }
         if isISBN(value) { return .isbn }
@@ -851,14 +908,126 @@ enum IdentifierValidator {
         return nil
     }
 
+    /// Strip a pasted URL / prefix, leaving the bare identifier.
     static func normalised(_ raw: String) -> String {
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if value.lowercased().hasPrefix("https://doi.org/") {
-            value = String(value.dropFirst("https://doi.org/".count))
-        } else if value.lowercased().hasPrefix("doi:") {
-            value = String(value.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+        let prefixes = [
+            "https://doi.org/", "http://doi.org/",
+            "https://dx.doi.org/", "http://dx.doi.org/",
+            "https://arxiv.org/abs/", "https://arxiv.org/pdf/",
+            "http://arxiv.org/abs/", "http://arxiv.org/pdf/",
+            "https://www.arxiv.org/abs/", "https://www.arxiv.org/pdf/",
+            "https://pubmed.ncbi.nlm.nih.gov/",
+            "http://pubmed.ncbi.nlm.nih.gov/"
+        ]
+        for prefix in prefixes where value.lowercased().hasPrefix(prefix) {
+            value = String(value.dropFirst(prefix.count))
+            break
         }
-        return value
+        for prefix in ["doi:", "isbn:", "pmid:"]
+        where value.lowercased().hasPrefix(prefix) {
+            value = String(value.dropFirst(prefix.count))
+                .trimmingCharacters(in: .whitespaces)
+            break
+        }
+        if value.lowercased().hasSuffix(".pdf") {
+            value = String(value.dropLast(4))
+        }
+        while let last = value.last, ".,;".contains(last) {
+            value = String(value.dropLast())
+        }
+        return value.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// arXiv id inside a 10.48550/arXiv.<id> DOI, or nil.
+    static func arxivId(fromDoi doi: String) -> String? {
+        let prefix = "10.48550/arxiv."
+        let value = doi.trimmingCharacters(in: .whitespaces)
+        guard value.lowercased().hasPrefix(prefix) else { return nil }
+        return String(value.dropFirst(prefix.count))
+    }
+
+    /// Bare arXiv id: no "arXiv:" prefix, no version suffix.
+    static func canonicalArxivId(_ value: String) -> String {
+        var result = normalised(value)
+        if result.lowercased().hasPrefix("arxiv:") {
+            result = String(result.dropFirst(6))
+        }
+        if let range = result.range(
+            of: "v[0-9]+$", options: .regularExpression) {
+            result = String(result[..<range.lowerBound])
+        }
+        return result
+    }
+
+    /// Duplicate-detection key; the arXiv DOI and the bare arXiv id
+    /// are the same paper and map to one key. Mirrors Android.
+    static func key(kind: IdentifierKind, value: String) -> String {
+        let bare = normalised(value)
+        switch kind {
+        case .doi:
+            if let arxiv = arxivId(fromDoi: bare) {
+                return "arxiv:" + canonicalArxivId(arxiv).lowercased()
+            }
+            return "doi:" + bare.lowercased()
+        case .arxiv:
+            return "arxiv:" + canonicalArxivId(bare).lowercased()
+        case .isbn:
+            return "isbn:" + bare.filter { $0.isNumber || $0 == "X" || $0 == "x" }
+                .uppercased()
+        case .pmid:
+            return "pmid:" + bare.filter { $0.isNumber }
+        }
+    }
+
+    /// Key recoverable from a stored record's doi/url pair.
+    static func storedKey(doi: String, url: String) -> String? {
+        if !doi.trimmingCharacters(in: .whitespaces).isEmpty {
+            return key(kind: .doi, value: doi)
+        }
+        let value = url.trimmingCharacters(in: .whitespaces)
+        if let range = value.range(of: "arxiv.org/abs/") {
+            let id = value[range.upperBound...]
+                .split(whereSeparator: { "/?#".contains($0) }).first
+                .map(String.init) ?? ""
+            return key(kind: .arxiv, value: id)
+        }
+        if let range = value.range(of: "openlibrary.org/isbn/") {
+            let isbn = value[range.upperBound...]
+                .split(whereSeparator: { "/?#".contains($0) }).first
+                .map(String.init) ?? ""
+            return key(kind: .isbn, value: isbn)
+        }
+        if let range = value.range(of: "pubmed.ncbi.nlm.nih.gov/") {
+            let pmid = value[range.upperBound...]
+                .split(whereSeparator: { "/?#".contains($0) }).first
+                .map(String.init) ?? ""
+            return key(kind: .pmid, value: pmid)
+        }
+        return nil
+    }
+
+    /// Canonical stored (doi, url) for an identifier.
+    static func storedDoiAndUrl(kind: IdentifierKind,
+                                value: String) -> (String, String) {
+        let bare = normalised(value)
+        switch kind {
+        case .doi:
+            if let arxiv = arxivId(fromDoi: bare) {
+                let id = canonicalArxivId(arxiv)
+                return ("10.48550/arXiv.\(id)", "https://arxiv.org/abs/\(id)")
+            }
+            return (bare, "https://doi.org/\(bare)")
+        case .arxiv:
+            let id = canonicalArxivId(bare)
+            return ("10.48550/arXiv.\(id)", "https://arxiv.org/abs/\(id)")
+        case .isbn:
+            let isbn = bare.filter { $0.isNumber || $0 == "X" || $0 == "x" }
+            return ("", "https://openlibrary.org/isbn/\(isbn)")
+        case .pmid:
+            let pmid = bare.filter { $0.isNumber }
+            return ("", "https://pubmed.ncbi.nlm.nih.gov/\(pmid)/")
+        }
     }
 
     private static func isDOI(_ value: String) -> Bool {

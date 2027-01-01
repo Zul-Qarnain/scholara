@@ -60,7 +60,6 @@ public class DetailActivity extends Activity
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         theme = Theme.load(this);
-        Ui.applyWindow(this, theme);
         itemId = getIntent().getStringExtra("itemId");
         loadItem();
         buildUi();
@@ -153,10 +152,16 @@ public class DetailActivity extends Activity
     // ------------------------------------------------------------ layout
 
     private void buildUi() {
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(theme.appBg);
-        root.addView(Ui.topBar(this, theme, this));
+        // Bar colour behind the system bars; shell padded inside.
+        android.widget.FrameLayout root = new android.widget.FrameLayout(this);
+        root.setBackgroundColor(theme.barBg);
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        shell.setBackgroundColor(theme.appBg);
+        root.addView(shell, new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        shell.addView(Ui.topBar(this, theme, this));
 
         ScrollView scroll = new ScrollView(this);
         column = new LinearLayout(this);
@@ -164,10 +169,11 @@ public class DetailActivity extends Activity
         column.setPadding(Ui.dp(this, 16), Ui.dp(this, 14),
                 Ui.dp(this, 16), Ui.dp(this, 28));
         scroll.addView(column);
-        root.addView(scroll, new LinearLayout.LayoutParams(
+        shell.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        root.addView(Ui.bottomNav(this, theme, this, ""));
+        shell.addView(Ui.bottomNav(this, theme, this, ""));
         setContentView(root);
+        Ui.applyWindow(this, theme, shell, null);
         render();
     }
 
@@ -789,6 +795,7 @@ public class DetailActivity extends Activity
         Intent intent = new Intent(this, MainActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
                 | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        intent.putExtra("screen", "library");
         startActivity(intent);
     }
 
