@@ -12,10 +12,21 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- Local-first: library and preferences are deliberately excluded from
+         cloud/device backup; the in-app backup export is the transfer path. -->
     <application
         android:label="Scholara"
         android:icon="@drawable/scholara_logo"
-        android:theme="@android:style/Theme.Material.NoActionBar">
+        android:theme="@style/Theme.Scholara"
+        android:supportsRtl="true"
+        android:resizeableActivity="true"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules">
+
+        <meta-data
+            android:name="android.max_aspect"
+            android:value="3.0" />
 
         <activity
             android:name=".MainActivity"

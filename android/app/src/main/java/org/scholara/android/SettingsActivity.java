@@ -1,17 +1,25 @@
 package org.scholara.android;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.widget.LinearLayout;
-import android.content.res.ColorStateList;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
+
+import java.io.File;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Settings, mobile v3: Appearance (Midnight / Parchment / Ink plus
@@ -22,39 +30,75 @@ import android.widget.TextView;
 public class SettingsActivity extends Activity
         implements Ui.TopBarHost, Dialogs.Host {
 
+    private static final String STATE_SCROLL_Y = "scrollY";
+
     private Theme theme;
+    private String paletteHash;
     private boolean firstResume = true;
     private ScrollView scroll;
     private LinearLayout backupSection;
     private LinearLayout updatesSection;
+    private TextView lastCheckedView;
+    private int pendingScrollY = -1;
+
+    private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private Dialog workingDialog;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         theme = Theme.load(this);
+        paletteHash = theme.paletteHash();
+        if (savedInstanceState != null) {
+            pendingScrollY = savedInstanceState.getInt(STATE_SCROLL_Y, -1);
+        }
+        int requestedScroll = pendingScrollY;
         buildUi();
-        if ("backup".equals(getIntent().getStringExtra("focus"))) {
-            scroll.post(() -> scroll.smoothScrollTo(0, backupSection.getTop()));
-        } else if ("updates".equals(getIntent().getStringExtra("focus"))) {
-            scroll.post(() -> scroll.smoothScrollTo(0, updatesSection.getTop()));
+        if (requestedScroll < 0) {
+            if ("backup".equals(getIntent().getStringExtra("focus"))) {
+                scroll.post(() -> scroll.smoothScrollTo(0, backupSection.getTop()));
+            } else if ("updates".equals(getIntent().getStringExtra("focus"))) {
+                scroll.post(() -> scroll.smoothScrollTo(0, updatesSection.getTop()));
+            }
         }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        if (firstResume) {
-            firstResume = false;
+        Theme loaded = Theme.load(this);
+        if (!loaded.paletteHash().equals(paletteHash)) {
+            recreate();
             return;
         }
-        // Returning from the theme editor / backup restore: rebuild so
-        // custom-theme rows and colours are current.
+        if (firstResume) {
+            firstResume = false;
+            refreshLastChecked();
+            return;
+        }
+        // Returning from an editor or a file picker must not reset scroll.
+        pendingScrollY = scroll == null ? -1 : scroll.getScrollY();
         theme = Theme.load(this);
+        paletteHash = theme.paletteHash();
         buildUi();
     }
 
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        outState.putInt(STATE_SCROLL_Y, scroll == null ? pendingScrollY : scroll.getScrollY());
+        super.onSaveInstanceState(outState);
+    }
+
+    @Override
+    protected void onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null);
+        ioExecutor.shutdownNow();
+        dismissWorking();
+        super.onDestroy();
+    }
+
     private void buildUi() {
-        // Bar colour behind the system bars; shell padded inside.
         android.widget.FrameLayout root = new android.widget.FrameLayout(this);
         root.setBackgroundColor(theme.barBg);
         LinearLayout shell = new LinearLayout(this);
@@ -66,10 +110,11 @@ public class SettingsActivity extends Activity
         shell.addView(Ui.topBar(this, theme, this));
 
         scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
         column.setPadding(Ui.dp(this, 16), Ui.dp(this, 14),
-                Ui.dp(this, 16), Ui.dp(this, 28));
+                Ui.dp(this, 16), Ui.dp(this, 48));
         scroll.addView(column);
         shell.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -79,7 +124,7 @@ public class SettingsActivity extends Activity
         headingRow.setOrientation(LinearLayout.HORIZONTAL);
         headingRow.setGravity(Gravity.CENTER_VERTICAL);
         headingRow.addView(Ui.iconButton(this, theme, "‹", "Back to library",
-                v -> finish()));
+                v -> goLibrary()));
         headingRow.addView(Ui.text(this, "Settings", 20, theme.text, true));
         column.addView(headingRow);
 
@@ -94,6 +139,8 @@ public class SettingsActivity extends Activity
         }
         column.addView(Ui.button(this, theme, "＋  New custom theme",
                 v -> showThemeEditor(null)), Ui.stacked(this, 12));
+        column.addView(Ui.button(this, theme, "Import custom theme…",
+                v -> showThemeEditorImport()), Ui.stacked(this, 10));
         column.addView(Ui.text(this,
                 "The theme is remembered on this device — it is a preference "
                         + "of this device, not library data. Custom themes can "
@@ -109,18 +156,17 @@ public class SettingsActivity extends Activity
                         + "themes. Keep it somewhere safe; restoring replaces "
                         + "what is on this device (a safety copy is saved first).",
                 13, theme.textMuted, false), Ui.stacked(this, 8));
-        LinearLayout backupButtons = new LinearLayout(this);
-        backupButtons.setOrientation(LinearLayout.HORIZONTAL);
+        Ui.FlowLayout backupButtons = new Ui.FlowLayout(this);
         backupButtons.addView(Ui.button(this, theme, "Export backup",
-                        true, false, v -> Backup.launchExport(this)),
-                new LinearLayout.LayoutParams(0,
-                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView restore = Ui.button(this, theme, "Restore backup",
-                v -> Backup.launchRestore(this));
-        LinearLayout.LayoutParams restoreParams = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        restoreParams.leftMargin = Ui.dp(this, 10);
-        backupButtons.addView(restore, restoreParams);
+                true, false, v -> Backup.launchExport(this)));
+        backupButtons.addView(Ui.button(this, theme, "Restore backup",
+                v -> Backup.launchRestore(this)));
+        TextView restoreSafety = Ui.button(this, theme, "Restore safety copy",
+                v -> confirmSafetyRestore());
+        boolean hasSafetyCopy = Backup.latestSafetyCopy(this) != null;
+        restoreSafety.setEnabled(hasSafetyCopy);
+        restoreSafety.setAlpha(hasSafetyCopy ? 1f : 0.5f);
+        backupButtons.addView(restoreSafety);
         backupSection.addView(backupButtons, Ui.stacked(this, 12));
         column.addView(backupSection, Ui.stacked(this, 24));
 
@@ -129,20 +175,27 @@ public class SettingsActivity extends Activity
                 Ui.stacked(this, 24));
         column.addView(Ui.button(this, theme,
                 "Load example library (demo)", v -> {
-                    int added = ExampleLibrary.load(this);
-                    Ui.toast(this, added == 0
-                            ? "Example library is already loaded."
-                            : "Loaded " + added + " example papers (demo data).");
+                    ExampleLibrary.LoadResult result = ExampleLibrary.loadWithResult(this);
+                    StringBuilder message = new StringBuilder("Added ")
+                            .append(result.added).append(" example papers");
+                    if (result.skipped > 0) {
+                        message.append("; ").append(result.skipped).append(" already present");
+                    }
+                    if (result.skippedTrashed > 0) {
+                        message.append(" (").append(result.skippedTrashed).append(" in Trash)");
+                    }
+                    message.append(".");
+                    Ui.toast(this, message.toString());
                 }), Ui.stacked(this, 10));
         column.addView(Ui.text(this,
                 "Demo only: adds clearly-labelled example papers so you can "
                         + "look around. Your real library starts empty.",
                 13, theme.textMuted, false), Ui.stacked(this, 8));
-        column.addView(Ui.button(this, theme, "Empty Trash", v ->
+        column.addView(Ui.destructiveButton(this, theme, "Empty Trash", v ->
                 Dialogs.confirm(this, theme, "Empty Trash?",
                         "Every paper in Trash will be permanently deleted "
                                 + "from this device. This cannot be undone.",
-                        "Empty Trash", () -> {
+                        "Empty Trash", true, () -> {
                             int removed = LocalDb.get(this).emptyTrash();
                             Ui.toast(this, removed == 0
                                     ? "Trash is already empty."
@@ -163,8 +216,7 @@ public class SettingsActivity extends Activity
                 theme.textMuted, false), Ui.stacked(this, 3));
         column.addView(about, Ui.stacked(this, 8));
 
-        // UPDATES — download icon badge + label/description + a
-        // real switch, identical to desktop and iOS.
+        // UPDATES — the whole row toggles the clearly coloured switch.
         updatesSection = new LinearLayout(this);
         updatesSection.setOrientation(LinearLayout.VERTICAL);
         updatesSection.addView(Ui.sectionLabel(this, theme, "UPDATES"));
@@ -190,34 +242,77 @@ public class SettingsActivity extends Activity
         updateRow.addView(updateTitles, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Switch autoSwitch = new Switch(this);
-        autoSwitch.setChecked(Updates.autoCheckEnabled(this));
-        autoSwitch.setContentDescription("Automatic updates");
+        boolean autoChecked = Updates.autoCheckEnabled(this);
+        autoSwitch.setChecked(autoChecked);
         autoSwitch.setThumbTintList(new ColorStateList(
                 new int[][]{{android.R.attr.state_checked}, {}},
-                new int[]{theme.onAccent, theme.textFaint}));
+                new int[]{0xFFFFFFFF, theme.textFaint}));
         autoSwitch.setTrackTintList(new ColorStateList(
                 new int[][]{{android.R.attr.state_checked}, {}},
                 new int[]{theme.accent, theme.buttonBg}));
-        autoSwitch.setOnCheckedChangeListener((button, checked) ->
-                Updates.setAutoCheckEnabled(this, checked));
+        updateUpdateDescription(autoSwitch, updateRow, autoChecked);
+        autoSwitch.setOnCheckedChangeListener((button, checked) -> {
+            Updates.setAutoCheckEnabled(this, checked);
+            updateUpdateDescription(autoSwitch, updateRow, checked);
+        });
+        updateRow.setClickable(true);
+        updateRow.setFocusable(true);
+        updateRow.setOnClickListener(v -> autoSwitch.setChecked(!autoSwitch.isChecked()));
         updateRow.addView(autoSwitch);
         column.addView(updateRow, Ui.stacked(this, 8));
-        long lastCheck = Updates.lastCheckMs(this);
-        String lastChecked = lastCheck > 0
-                ? new java.text.SimpleDateFormat("yyyy-MM-dd",
-                        java.util.Locale.US).format(new java.util.Date(lastCheck))
-                : "never";
-        column.addView(Ui.text(this,
-                "Scholara v" + Theme.VERSION + " · Last checked: " + lastChecked,
-                13, theme.textMuted, false), Ui.stacked(this, 8));
-        column.addView(Ui.button(this, theme, "Check for updates",
-                v -> Updates.check(this, theme, true)), Ui.stacked(this, 10));
+        lastCheckedView = Ui.text(this, "", 13, theme.textMuted, false);
+        column.addView(lastCheckedView, Ui.stacked(this, 8));
+        column.addView(Ui.button(this, theme, "Check for updates", v -> {
+            Updates.check(this, theme, true);
+            scheduleLastCheckedRefresh();
+        }), Ui.stacked(this, 10));
 
         setContentView(root);
         Ui.applyWindow(this, theme, shell, null);
+        refreshLastChecked();
+        restoreScroll();
     }
 
-    /** One appearance row: swatch preview, name, subtitle, ✓, edit. */
+    private void updateUpdateDescription(Switch autoSwitch, View row, boolean checked) {
+        String state = checked ? "on" : "off";
+        autoSwitch.setSelected(checked);
+        autoSwitch.setContentDescription("Automatic updates: " + state);
+        row.setSelected(checked);
+        row.setContentDescription("Automatic updates: " + state
+                + ". Tap to turn " + (checked ? "off" : "on") + ".");
+    }
+
+    private void refreshLastChecked() {
+        if (lastCheckedView == null) {
+            return;
+        }
+        long lastCheck = Updates.lastCheckMs(this);
+        String lastChecked = lastCheck > 0
+                ? new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+                .format(new java.util.Date(lastCheck))
+                : "never";
+        lastCheckedView.setText("Scholara v" + Theme.VERSION
+                + " · Last checked: " + lastChecked);
+    }
+
+    private void scheduleLastCheckedRefresh() {
+        // Updates.check writes last-check time on its worker thread. Poll a
+        // few times rather than assuming a fixed network duration.
+        for (int delay : new int[]{2500, 5000, 10000}) {
+            mainHandler.postDelayed(this::refreshLastChecked, delay);
+        }
+    }
+
+    private void restoreScroll() {
+        if (scroll == null || pendingScrollY < 0) {
+            return;
+        }
+        int target = pendingScrollY;
+        pendingScrollY = -1;
+        scroll.post(() -> scroll.scrollTo(0, target));
+    }
+
+    /** One appearance row: swatch preview, name, subtitle, ✓, edit/delete. */
     private View themeRow(Theme candidate) {
         boolean selected = candidate.name.equals(theme.name);
         LinearLayout row = new LinearLayout(this);
@@ -228,6 +323,8 @@ public class SettingsActivity extends Activity
                 selected ? theme.accent : theme.border, 10));
         row.setPadding(Ui.dp(this, 14), Ui.dp(this, 12),
                 Ui.dp(this, 8), Ui.dp(this, 12));
+        row.setContentDescription(candidate.label + (selected ? ", selected" : ""));
+        Ui.markSelected(row, selected, selected ? "selected" : "not selected");
 
         LinearLayout swatch = new LinearLayout(this);
         swatch.setOrientation(LinearLayout.VERTICAL);
@@ -264,8 +361,11 @@ public class SettingsActivity extends Activity
             row.addView(Ui.iconButton(this, theme, "✎",
                     "Edit theme " + candidate.label,
                     v -> showThemeEditor(candidate.label)));
+            row.addView(Ui.iconButton(this, theme, "✕",
+                    "Delete theme " + candidate.label, v -> confirmDeleteTheme(candidate)));
         }
         row.setClickable(true);
+        row.setFocusable(true);
         row.setOnClickListener(v -> {
             if (!candidate.name.equals(theme.name)) {
                 Theme.save(this, candidate.name);
@@ -273,6 +373,23 @@ public class SettingsActivity extends Activity
             }
         });
         return row;
+    }
+
+    private void confirmDeleteTheme(Theme candidate) {
+        // Theme.name is the selection key (custom:Name); storage APIs use
+        // the raw custom theme label.
+        String name = candidate.label;
+        Dialogs.confirm(this, theme, "Delete theme " + candidate.label + "?",
+                "“" + candidate.label + "” will be removed from this device. "
+                        + "If it is active, Midnight will be selected instead.",
+                "Delete theme", true, () -> {
+                    Theme.deleteCustomTheme(this, name);
+                    theme = Theme.load(this);
+                    paletteHash = theme.paletteHash();
+                    pendingScrollY = scroll == null ? -1 : scroll.getScrollY();
+                    buildUi();
+                    Ui.toast(this, "Theme deleted.");
+                });
     }
 
     // ------------------------------------------------------ backup flow
@@ -285,37 +402,177 @@ public class SettingsActivity extends Activity
         }
         Uri uri = data.getData();
         if (requestCode == Backup.REQUEST_EXPORT) {
+            exportBackup(uri);
+        } else if (requestCode == Backup.REQUEST_RESTORE) {
+            readBackup(uri);
+        }
+    }
+
+    private void exportBackup(Uri uri) {
+        showWorking();
+        ioExecutor.execute(() -> {
+            Exception failure = null;
             try {
                 Backup.writeToUri(this, uri);
-                Ui.toast(this, "Backup exported.");
             } catch (Exception e) {
-                Ui.toast(this, "Backup failed: " + e.getMessage());
+                failure = e;
             }
-        } else if (requestCode == Backup.REQUEST_RESTORE) {
+            Exception result = failure;
+            mainHandler.post(() -> {
+                dismissWorking();
+                if (activityGone()) {
+                    return;
+                }
+                if (result == null) {
+                    Ui.toast(this, "Backup exported.");
+                } else {
+                    Ui.toastError(this, "Backup failed: ", result);
+                }
+            });
+        });
+    }
+
+    private void readBackup(Uri uri) {
+        showWorking();
+        ioExecutor.execute(() -> {
+            Backup.PendingRestore pending = null;
+            Exception failure = null;
             try {
-                Backup.PendingRestore pending = Backup.readPending(this, uri);
-                Dialogs.confirm(this, theme, "Restore this backup?",
-                        pending.summary, "Restore", () -> {
-                            try {
-                                String safety = Backup.applyRestore(this, pending);
-                                Ui.toast(this, "Backup restored. Safety copy: "
-                                        + safety);
-                                recreate();
-                            } catch (Exception e) {
-                                Ui.toast(this, "Restore failed: " + e.getMessage());
-                            }
-                        });
+                pending = Backup.readPending(this, uri);
             } catch (Exception e) {
-                Ui.toast(this, e.getMessage());
+                failure = e;
             }
+            Backup.PendingRestore result = pending;
+            Exception error = failure;
+            mainHandler.post(() -> {
+                dismissWorking();
+                if (activityGone()) {
+                    return;
+                }
+                if (error != null) {
+                    Ui.toastError(this, "Could not read backup: ", error);
+                    return;
+                }
+                Dialogs.confirm(SettingsActivity.this, theme, "Restore this backup?",
+                        result.summary, "Restore", true, () -> applyBackup(result));
+            });
+        });
+    }
+
+    private void applyBackup(Backup.PendingRestore pending) {
+        showWorking();
+        ioExecutor.execute(() -> {
+            String safety = null;
+            Exception failure = null;
+            try {
+                safety = Backup.applyRestore(this, pending);
+            } catch (Exception e) {
+                failure = e;
+            }
+            String result = safety;
+            Exception error = failure;
+            mainHandler.post(() -> {
+                dismissWorking();
+                if (activityGone()) {
+                    return;
+                }
+                if (error != null) {
+                    Ui.toastError(this, "Restore failed: ", error);
+                } else {
+                    Ui.toast(this, "Backup restored. Safety copy saved first: " + result);
+                    recreate();
+                }
+            });
+        });
+    }
+
+    private void confirmSafetyRestore() {
+        File safety = Backup.latestSafetyCopy(this);
+        if (safety == null) {
+            Ui.toast(this, "No safety copy is available.");
+            return;
+        }
+        Dialogs.confirm(this, theme, "Restore safety copy?",
+                "Replace the current library and settings with the newest safety copy. "
+                        + "The current state will be safety-copied first.",
+                "Restore safety copy", true, this::restoreSafetyCopy);
+    }
+
+    private void restoreSafetyCopy() {
+        showWorking();
+        ioExecutor.execute(() -> {
+            Exception failure = null;
+            try {
+                Backup.restoreSafetyCopy(this);
+            } catch (Exception e) {
+                failure = e;
+            }
+            Exception result = failure;
+            mainHandler.post(() -> {
+                dismissWorking();
+                if (activityGone()) {
+                    return;
+                }
+                if (result == null) {
+                    Ui.toast(this, "Safety copy restored. A new safety copy was saved first.");
+                    recreate();
+                } else {
+                    Ui.toastError(this, "Safety-copy restore failed: ", result);
+                }
+            });
+        });
+    }
+
+    private boolean activityGone() {
+        return isFinishing() || isDestroyed();
+    }
+
+    private void showWorking() {
+        dismissWorking();
+        Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setContentView(Ui.text(this, "Working…", 16, theme.text, false));
+        dialog.setCancelable(false);
+        dialog.setCanceledOnTouchOutside(false);
+        dialog.show();
+        workingDialog = dialog;
+    }
+
+    private void dismissWorking() {
+        if (workingDialog != null) {
+            try {
+                if (workingDialog.isShowing()) {
+                    workingDialog.dismiss();
+                }
+            } catch (IllegalArgumentException ignored) {
+                // The activity window may already be gone.
+            }
+            workingDialog = null;
         }
     }
 
     // ------------------------------------------------------- host events
 
+    private void launchLibrary() {
+        Intent intent = new Intent(this, MainActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        intent.putExtra("screen", "library");
+        intent.putExtra("query", "");
+        startActivity(intent);
+    }
+
+    private void goLibrary() {
+        launchLibrary();
+    }
+
+    @Override
+    public void onBackPressed() {
+        goLibrary();
+    }
+
     @Override
     public void onLogo() {
-        finish();
+        goLibrary();
     }
 
     @Override
@@ -345,32 +602,28 @@ public class SettingsActivity extends Activity
 
     @Override
     public void onBackup() {
-        scroll.post(() -> scroll.smoothScrollTo(0, backupSection.getTop()));
+        if (scroll != null && backupSection != null) {
+            scroll.post(() -> scroll.smoothScrollTo(0, backupSection.getTop()));
+        }
     }
 
     @Override
     public void onSearch() {
         Intent intent = new Intent(this, MainActivity.class);
-        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
-                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         intent.putExtra("query", "");
         startActivity(intent);
     }
 
     @Override
     public void onLibrary() {
-        Intent intent = new Intent(this, MainActivity.class);
-        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
-                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        intent.putExtra("screen", "library");
-        startActivity(intent);
+        goLibrary();
     }
 
     @Override
     public void onQueue() {
         Intent intent = new Intent(this, MainActivity.class);
-        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
-                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         intent.putExtra("screen", "queue");
         startActivity(intent);
     }
@@ -397,14 +650,14 @@ public class SettingsActivity extends Activity
 
     @Override
     public void themeChanged() {
+        pendingScrollY = scroll == null ? -1 : scroll.getScrollY();
         recreate();
     }
 
     @Override
     public void importFile() {
         Intent intent = new Intent(this, MainActivity.class);
-        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
-                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         intent.putExtra("action", "import");
         startActivity(intent);
     }
@@ -420,6 +673,12 @@ public class SettingsActivity extends Activity
         if (themeName != null) {
             intent.putExtra("themeName", themeName);
         }
+        startActivity(intent);
+    }
+
+    private void showThemeEditorImport() {
+        Intent intent = new Intent(this, ThemeEditorActivity.class);
+        intent.putExtra("action", "import");
         startActivity(intent);
     }
 }

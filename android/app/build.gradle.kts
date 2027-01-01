@@ -45,6 +45,11 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    // Theme.VERSION reads the APK version instead of duplicating it.
+    buildFeatures {
+        buildConfig = true
+    }
 }
 
 dependencies {

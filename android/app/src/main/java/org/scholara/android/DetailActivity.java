@@ -1,6 +1,8 @@
 package org.scholara.android;
 
 import android.app.Activity;
+import android.content.pm.ApplicationInfo;
+import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -10,6 +12,9 @@ import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.LeadingMarginSpan;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -25,6 +30,8 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.TreeSet;
 
 /**
  * The Details screen, mobile v3 bars around the inspector sections —
@@ -37,8 +44,14 @@ public class DetailActivity extends Activity
         implements Ui.TopBarHost, Dialogs.Host {
 
     private static final int REQUEST_ATTACH_PDF = 41;
+    private static final String STATE_NOTE_DRAFT = "noteDraft";
+    private static final String STATE_SCROLL_Y = "scrollY";
+    private static final String STATE_NOTE_FOCUS = "noteFocus";
+    private static final String STATE_NOTE_SELECTION = "noteSelection";
+    private static final String STATE_NOTE_SELECTION_END = "noteSelectionEnd";
 
     private Theme theme;
+    private String paletteHash;
     private String itemId;
     private boolean firstResume = true;
 
@@ -52,34 +65,72 @@ public class DetailActivity extends Activity
     private String libraryNote = "";
     private String loadError = "";
 
+    private ScrollView scroll;
     private LinearLayout column;
     private EditText noteField;
+    /** A non-null draft is unsaved text; null means follow the stored note. */
     private String noteDraft;
+    private String savedNote = "";
+    private boolean skipNextNoteCapture;
+    private int pendingScrollY = -1;
+    private boolean pendingNoteFocus;
+    private int pendingNoteSelection = -1;
+    private int pendingNoteSelectionEnd = -1;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         theme = Theme.load(this);
+        paletteHash = theme.paletteHash();
         itemId = getIntent().getStringExtra("itemId");
+        if (savedInstanceState != null) {
+            noteDraft = savedInstanceState.getString(STATE_NOTE_DRAFT);
+            pendingScrollY = savedInstanceState.getInt(STATE_SCROLL_Y, -1);
+            pendingNoteFocus = savedInstanceState.getBoolean(STATE_NOTE_FOCUS, false);
+            pendingNoteSelection = savedInstanceState.getInt(STATE_NOTE_SELECTION, -1);
+            pendingNoteSelectionEnd = savedInstanceState.getInt(
+                    STATE_NOTE_SELECTION_END, -1);
+        }
         loadItem();
         buildUi();
-        // CI screenshot routing: show the delete confirmation.
-        if ("1".equals(getIntent().getStringExtra("confirmDelete"))
+        // CI screenshot routing is never available from a release build.
+        if (isDebuggable() && "1".equals(getIntent().getStringExtra("confirmDelete"))
                 && loadError.isEmpty()) {
             confirmDelete();
         }
     }
 
+    private boolean isDebuggable() {
+        return (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        Theme loaded = Theme.load(this);
+        if (!loaded.paletteHash().equals(paletteHash)) {
+            recreate();
+            return;
+        }
         if (firstResume) {
             firstResume = false;
             return;
         }
-        if (!Theme.load(this).name.equals(theme.name)) {
-            recreate();
-        }
+        reloadAndRender();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        captureNoteDraft();
+        outState.putString(STATE_NOTE_DRAFT, noteDraft);
+        outState.putInt(STATE_SCROLL_Y, scroll == null ? pendingScrollY : scroll.getScrollY());
+        outState.putBoolean(STATE_NOTE_FOCUS,
+                noteField != null && noteField.hasFocus());
+        outState.putInt(STATE_NOTE_SELECTION, noteField == null ? -1
+                : Math.max(0, noteField.getSelectionStart()));
+        outState.putInt(STATE_NOTE_SELECTION_END, noteField == null ? -1
+                : Math.max(0, noteField.getSelectionEnd()));
+        super.onSaveInstanceState(outState);
     }
 
     // -------------------------------------------------------------- data
@@ -93,14 +144,21 @@ public class DetailActivity extends Activity
         if (stored == null) {
             loadError = "This paper is no longer in the library.";
             item = new JSONObject();
+            favorite = false;
+            readingStatus = "unread";
+            priority = 0;
+            savedNote = "";
             return;
         }
         item = Store.applyLocal(this, stored);
         favorite = item.optBoolean("is_favorite", false);
         readingStatus = item.optString("reading_status", "unread");
         priority = item.optInt("priority", 0);
+        String note = Store.note(this, itemId);
+        savedNote = note == null ? "" : note;
+        libraryNote = savedNote;
         // Related: other live papers sharing a tag.
-        java.util.Set<String> myTags = new java.util.HashSet<>();
+        Set<String> myTags = new java.util.HashSet<>();
         JSONArray tags = Ui.array(item, "tags");
         for (int i = 0; i < tags.length(); i++) {
             myTags.add(tags.optString(i).toLowerCase(Locale.ROOT));
@@ -120,39 +178,133 @@ public class DetailActivity extends Activity
         }
     }
 
-    /** Write the current fields back to the local library row. */
-    private void persistItem() {
-        JSONObject stored = LocalDb.get(this).item(itemId);
-        if (stored == null) {
+    /** Capture a draft before a reload changes the saved-note baseline. */
+    private void captureNoteDraft() {
+        if (noteField == null) {
             return;
         }
-        String[] fields = {"title", "creators", "creator_list", "year",
-                "container_title", "doi", "tags", "collections",
-                "abstract_text", "item_type", "url", "deleted"};
-        for (String field : fields) {
-            if (item.has(field)) {
+        String current = noteField.getText().toString();
+        noteDraft = current.equals(savedNote) ? null : current;
+    }
+
+    private void reloadAndRender() {
+        captureNoteDraft();
+        loadItem();
+        // loadItem installed a new saved-note baseline; do not reinterpret
+        // the old field as a draft a second time in render().
+        skipNextNoteCapture = true;
+        render();
+    }
+
+    private boolean missingRow() {
+        loadError = "This paper is no longer in the library.";
+        Ui.toast(this, "Could not save: " + loadError);
+        return false;
+    }
+
+    /**
+     * Write only the requested logical fields onto a freshly re-read row.
+     * In particular, deleted is never accepted here: trash/restore has its
+     * own setDeleted path. Tag writes first merge the complete overlay into
+     * the fresh row, because both added_tags and edits.tags can re-apply.
+     */
+    private boolean persistFields(String... fields) {
+        if (itemId == null) {
+            return missingRow();
+        }
+        boolean mergeForTags = false;
+        if (fields != null) {
+            for (String field : fields) {
+                if ("tags".equals(field)) {
+                    mergeForTags = true;
+                }
+            }
+        }
+        if (mergeForTags && !Store.mergeOverlayIntoLibrary(this, itemId)) {
+            return missingRow();
+        }
+        // Re-read after any overlay merge and immediately before the write.
+        JSONObject stored = LocalDb.get(this).item(itemId);
+        if (stored == null) {
+            return missingRow();
+        }
+        if (fields != null) {
+            for (String field : fields) {
+                if ("deleted".equals(field)) {
+                    continue;
+                }
                 try {
-                    stored.put(field, item.opt(field));
+                    Object value;
+                    if ("is_favorite".equals(field)) {
+                        value = favorite;
+                    } else if ("reading_status".equals(field)) {
+                        value = readingStatus;
+                    } else if ("priority".equals(field)) {
+                        value = priority;
+                    } else {
+                        value = item.has(field) ? item.opt(field) : stored.opt(field);
+                    }
+                    if (value == null) {
+                        stored.remove(field);
+                    } else {
+                        stored.put(field, value);
+                    }
                 } catch (JSONException ignored) {
                     // Copied JSON values always serialise.
                 }
             }
+            boolean hasCreators = false;
+            boolean hasCreatorList = false;
+            for (String field : fields) {
+                hasCreators |= "creators".equals(field);
+                hasCreatorList |= "creator_list".equals(field);
+            }
+            if (hasCreators && !hasCreatorList) {
+                try {
+                    stored.put("creator_list", Store.creatorList(Ui.str(item, "creators")));
+                } catch (JSONException ignored) {
+                    // A JSON array cannot fail to serialise.
+                }
+            }
         }
         try {
-            stored.put("is_favorite", favorite);
+            LocalDb.get(this).update(itemId, stored);
+        } catch (Exception e) {
+            loadError = Ui.errorMessage(e);
+            Ui.toastError(this, "Could not save: ", e);
+            return false;
+        }
+        if (!mergeForTags && fields != null) {
+            Store.clearOverlayFields(this, itemId, fields);
+        }
+        return true;
+    }
+
+    /** Reading and priority share one overlay entry, so write both fresh. */
+    private boolean persistReading() {
+        if (itemId == null) {
+            return missingRow();
+        }
+        JSONObject stored = LocalDb.get(this).item(itemId);
+        if (stored == null) {
+            return missingRow();
+        }
+        try {
             stored.put("reading_status", readingStatus);
             stored.put("priority", priority);
-        } catch (JSONException ignored) {
-            // Plain values cannot fail to serialise.
+            LocalDb.get(this).update(itemId, stored);
+        } catch (Exception e) {
+            loadError = Ui.errorMessage(e);
+            Ui.toastError(this, "Could not save: ", e);
+            return false;
         }
-        LocalDb.get(this).update(itemId, stored);
-        Store.clearOverlay(this, itemId);
+        Store.clearOverlayFields(this, itemId, "reading_status", "priority");
+        return true;
     }
 
     // ------------------------------------------------------------ layout
 
     private void buildUi() {
-        // Bar colour behind the system bars; shell padded inside.
         android.widget.FrameLayout root = new android.widget.FrameLayout(this);
         root.setBackgroundColor(theme.barBg);
         LinearLayout shell = new LinearLayout(this);
@@ -163,11 +315,12 @@ public class DetailActivity extends Activity
                 ViewGroup.LayoutParams.MATCH_PARENT));
         shell.addView(Ui.topBar(this, theme, this));
 
-        ScrollView scroll = new ScrollView(this);
+        scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
         column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
         column.setPadding(Ui.dp(this, 16), Ui.dp(this, 14),
-                Ui.dp(this, 16), Ui.dp(this, 28));
+                Ui.dp(this, 16), Ui.dp(this, 48));
         scroll.addView(column);
         shell.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -178,16 +331,24 @@ public class DetailActivity extends Activity
     }
 
     private void render() {
-        if (noteField != null) {
-            // Re-rendering (star, reading state…) must not eat a typed note.
-            noteDraft = noteField.getText().toString();
+        int oldScroll = scroll == null ? 0 : scroll.getScrollY();
+        boolean restoreFocus = noteField != null && noteField.hasFocus();
+        int selection = noteField == null ? 0
+                : Math.max(0, noteField.getSelectionStart());
+        int selectionEnd = noteField == null ? 0
+                : Math.max(0, noteField.getSelectionEnd());
+        if (!skipNextNoteCapture) {
+            captureNoteDraft();
         }
+        skipNextNoteCapture = false;
+        noteField = null;
         column.removeAllViews();
+
         LinearLayout headingRow = new LinearLayout(this);
         headingRow.setOrientation(LinearLayout.HORIZONTAL);
         headingRow.setGravity(Gravity.CENTER_VERTICAL);
         headingRow.addView(Ui.iconButton(this, theme, "‹", "Back to library",
-                v -> finish()));
+                v -> goLibrary()));
         headingRow.addView(Ui.text(this, "Details", 20, theme.text, true),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         if (loadError.isEmpty()) {
@@ -200,6 +361,7 @@ public class DetailActivity extends Activity
                     "Could not load this paper.\n" + loadError,
                     15, theme.textMuted, false);
             column.addView(error, Ui.stacked(this, 16));
+            finishRender(oldScroll, restoreFocus, selection, selectionEnd);
             return;
         }
 
@@ -234,32 +396,50 @@ public class DetailActivity extends Activity
             column.addView(Ui.text(this, "ISBN: " + isbn, 14, theme.textMuted, false),
                     Ui.stacked(this, 3));
         }
+
+        // FILED IN is present even when the paper has no collection.
+        column.addView(Ui.sectionLabel(this, theme, "FILED IN"), Ui.stacked(this, 18));
         JSONArray collectionNames = Ui.array(item, "collections");
-        if (collectionNames.length() > 0) {
-            StringBuilder filed = new StringBuilder("Filed in ");
+        if (collectionNames.length() == 0) {
+            column.addView(Ui.text(this, "Not filed in any collection", 14,
+                    theme.textFaint, false), Ui.stacked(this, 6));
+        } else {
+            Ui.FlowLayout collectionFlow = new Ui.FlowLayout(this);
             for (int i = 0; i < collectionNames.length(); i++) {
-                if (i > 0) {
-                    filed.append(", ");
-                }
-                filed.append(collectionNames.optString(i));
+                String name = collectionNames.optString(i);
+                TextView chip = Ui.tagPill(this, theme, name + " ✕",
+                        v -> removeCollection(name));
+                chip.setMinHeight(Ui.dp(this, 48));
+                chip.setMaxLines(2);
+                chip.setEllipsize(null);
+                chip.setContentDescription("Remove from collection " + name);
+                collectionFlow.addView(chip);
             }
-            column.addView(Ui.text(this, filed.toString(), 13, theme.textFaint, false),
-                    Ui.stacked(this, 3));
+            column.addView(collectionFlow, Ui.stacked(this, 6));
         }
+        column.addView(Ui.button(this, theme, "+ Add to collection",
+                v -> showCollectionPicker()), Ui.stacked(this, 8));
+
         if (item.optBoolean("deleted", false)) {
             column.addView(Ui.text(this, "In Trash", 13, theme.accent, true),
                     Ui.stacked(this, 6));
         }
 
-        LinearLayout starRow = new LinearLayout(this);
-        starRow.setOrientation(LinearLayout.HORIZONTAL);
-        starRow.addView(Ui.button(this, theme,
+        TextView star = Ui.button(this, theme,
                 favorite ? "★ Starred" : "☆ Star", false, favorite, v -> {
                     favorite = !favorite;
-                    persistItem();
-                    render();
-                }));
-        column.addView(starRow, Ui.stacked(this, 14));
+                    try {
+                        item.put("is_favorite", favorite);
+                    } catch (JSONException ignored) {
+                        // A boolean cannot fail to serialise.
+                    }
+                    persistFields("is_favorite");
+                    reloadAndRender();
+                });
+        star.setContentDescription(favorite
+                ? "Starred, selected. Tap to unstar." : "Not starred. Tap to star.");
+        Ui.markSelected(star, favorite, favorite ? "selected" : "not selected");
+        column.addView(star, Ui.stacked(this, 14));
 
         // ABSTRACT
         column.addView(Ui.sectionLabel(this, theme, "ABSTRACT"), Ui.stacked(this, 20));
@@ -269,37 +449,49 @@ public class DetailActivity extends Activity
                 14.5f, abstractText.isEmpty() ? theme.textFaint : theme.textMuted, false),
                 Ui.stacked(this, 6));
 
-        // READING
+        // READING: all controls, including Priority, wrap at narrow widths.
         column.addView(Ui.sectionLabel(this, theme, "READING"), Ui.stacked(this, 20));
-        LinearLayout readingRow = new LinearLayout(this);
-        readingRow.setOrientation(LinearLayout.HORIZONTAL);
-        readingRow.setGravity(Gravity.CENTER_VERTICAL);
+        Ui.FlowLayout readingRow = new Ui.FlowLayout(this);
         String[][] states = {{"unread", "Unread"}, {"reading", "Reading"}, {"read", "Read"}};
         for (String[] state : states) {
             String value = state[0];
+            boolean selected = value.equals(readingStatus);
             TextView button = Ui.button(this, theme, state[1],
-                    false, value.equals(readingStatus), v -> {
+                    false, selected, v -> {
                         readingStatus = value;
-                        persistItem();
-                        render();
+                        try {
+                            item.put("reading_status", readingStatus);
+                            item.put("priority", priority);
+                        } catch (JSONException ignored) {
+                            // Plain values cannot fail to serialise.
+                        }
+                        persistReading();
+                        reloadAndRender();
                     });
-            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            params.rightMargin = Ui.dp(this, 8);
-            readingRow.addView(button, params);
+            button.setContentDescription("Reading status: " + state[1]
+                    + (selected ? ", selected" : ""));
+            Ui.markSelected(button, selected, selected ? "selected" : "not selected");
+            readingRow.addView(button);
         }
-        TextView priorityView = Ui.text(this, "Priority " + priority, 14,
-                theme.textMuted, false);
-        priorityView.setMinHeight(Ui.dp(this, 48));
-        priorityView.setGravity(Gravity.CENTER_VERTICAL);
-        priorityView.setPadding(Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 8));
-        priorityView.setClickable(true);
-        priorityView.setContentDescription("Change reading priority");
-        priorityView.setOnClickListener(v -> {
-            priority = (priority + 1) % 4;
-            persistItem();
-            render();
-        });
+        String priorityLabel = priority <= 0 ? "Priority: none" : "Priority: P" + priority;
+        boolean prioritySelected = priority > 0;
+        TextView priorityView = Ui.button(this, theme, priorityLabel,
+                false, prioritySelected, v -> {
+                    priority = (priority + 1) % 4;
+                    try {
+                        item.put("reading_status", readingStatus);
+                        item.put("priority", priority);
+                    } catch (JSONException ignored) {
+                        // Plain values cannot fail to serialise.
+                    }
+                    persistReading();
+                    reloadAndRender();
+                });
+        priorityView.setContentDescription("Reading priority: "
+                + (priority <= 0 ? "none" : "P" + priority)
+                + (prioritySelected ? ", selected" : ""));
+        Ui.markSelected(priorityView, prioritySelected,
+                prioritySelected ? "selected" : "not selected");
         readingRow.addView(priorityView);
         column.addView(readingRow, Ui.stacked(this, 8));
 
@@ -308,7 +500,14 @@ public class DetailActivity extends Activity
         Ui.FlowLayout tagFlow = new Ui.FlowLayout(this);
         JSONArray tags = Ui.array(item, "tags");
         for (int i = 0; i < tags.length(); i++) {
-            tagFlow.addView(Ui.tagPill(this, theme, tags.optString(i), null));
+            String tag = tags.optString(i);
+            TextView pill = Ui.tagPill(this, theme, tag + " ✕",
+                    v -> removeTag(tag));
+            pill.setMinHeight(Ui.dp(this, 48));
+            pill.setMaxLines(2);
+            pill.setEllipsize(null);
+            pill.setContentDescription("Remove tag " + tag);
+            tagFlow.addView(pill);
         }
         tagFlow.addView(Ui.tagPill(this, theme, "+ tag", v -> showAddTag()));
         column.addView(tagFlow, Ui.stacked(this, 8));
@@ -330,6 +529,8 @@ public class DetailActivity extends Activity
                 card.setBackground(Ui.rounded(this, theme.cardBg, theme.border, 9));
                 card.setPadding(Ui.dp(this, 14), Ui.dp(this, 11),
                         Ui.dp(this, 14), Ui.dp(this, 11));
+                card.setMinimumHeight(Ui.dp(this, 48));
+                card.setContentDescription("Open " + Ui.str(rel, "title"));
                 card.addView(Ui.text(this, Ui.str(rel, "title"), 15, theme.text, true));
                 String relMeta = Ui.join(" · ", Ui.str(rel, "creators"),
                         rel.isNull("year") ? "" : String.valueOf(rel.optInt("year")));
@@ -338,21 +539,23 @@ public class DetailActivity extends Activity
                             Ui.stacked(this, 3));
                 }
                 card.setClickable(true);
+                card.setFocusable(true);
                 card.setOnClickListener(v -> openItem(relId));
                 column.addView(card, Ui.stacked(this, 8));
             }
         }
 
-        // CITATION
+        // CITATION: short author-date; BIBLIOGRAPHY: full hanging reference;
+        // BIBLATEX remains available as a separate, explicit format.
         column.addView(Ui.sectionLabel(this, theme, "CITATION"), Ui.stacked(this, 20));
-        TextView citation = Ui.text(this, biblatex(), 13, theme.text, false);
-        citation.setTypeface(Typeface.MONOSPACE);
-        citation.setBackground(Ui.rounded(this, theme.codeBg, theme.border, 8));
-        citation.setPadding(Ui.dp(this, 14), Ui.dp(this, 12),
-                Ui.dp(this, 14), Ui.dp(this, 12));
-        column.addView(citation, Ui.stacked(this, 8));
-        LinearLayout copyRow = new LinearLayout(this);
-        copyRow.setOrientation(LinearLayout.HORIZONTAL);
+        column.addView(referenceBlock(citationText(), false), Ui.stacked(this, 8));
+        column.addView(Ui.sectionLabel(this, theme, "BIBLIOGRAPHY"), Ui.stacked(this, 16));
+        column.addView(referenceBlock(bibliographyText(), true), Ui.stacked(this, 8));
+        column.addView(Ui.sectionLabel(this, theme, "BIBLATEX"), Ui.stacked(this, 16));
+        TextView biblatexView = referenceBlock(biblatex(), false);
+        biblatexView.setTypeface(Typeface.MONOSPACE);
+        column.addView(biblatexView, Ui.stacked(this, 8));
+        Ui.FlowLayout copyRow = new Ui.FlowLayout(this);
         String[][] copies = {
                 {"Copy citation", "citation"},
                 {"Copy bibliography", "bibliography"},
@@ -363,57 +566,48 @@ public class DetailActivity extends Activity
                     "citation".equals(label) ? citationText()
                             : "bibliography".equals(label) ? bibliographyText()
                             : biblatex()));
-            button.setTextSize(12);
-            button.setSingleLine(true);
-            button.setPadding(Ui.dp(this, 4), Ui.dp(this, 8),
-                    Ui.dp(this, 4), Ui.dp(this, 8));
-            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            params.rightMargin = Ui.dp(this, 8);
-            copyRow.addView(button, params);
+            button.setTextSize(13);
+            button.setSingleLine(false);
+            button.setPadding(Ui.dp(this, 10), Ui.dp(this, 8),
+                    Ui.dp(this, 10), Ui.dp(this, 8));
+            copyRow.addView(button);
         }
         column.addView(copyRow, Ui.stacked(this, 10));
 
         // NOTES
         column.addView(Ui.sectionLabel(this, theme, "NOTES"), Ui.stacked(this, 20));
+        column.addView(Ui.text(this, "Note", 13, theme.textMuted, true),
+                Ui.stacked(this, 4));
         noteField = Ui.input(this, theme, "Write a note…", true);
-        String savedNote = Store.note(this, itemId);
-        noteField.setText(noteDraft != null ? noteDraft
-                : savedNote != null ? savedNote : libraryNote);
+        noteField.setContentDescription("Note");
+        noteField.setText(noteDraft != null ? noteDraft : savedNote);
         column.addView(noteField, Ui.stacked(this, 8));
         LinearLayout noteRow = new LinearLayout(this);
         noteRow.setOrientation(LinearLayout.HORIZONTAL);
         noteRow.setGravity(Gravity.END);
-        noteRow.addView(Ui.button(this, theme, "Save note", v -> {
-            Store.setNote(this, itemId, noteField.getText().toString());
-            Ui.toast(this, "Note saved on this device.");
-        }));
+        noteRow.addView(Ui.button(this, theme, "Save note", v -> saveNote()));
         column.addView(noteRow, Ui.stacked(this, 8));
 
         // ATTACHMENTS
         column.addView(Ui.sectionLabel(this, theme, "ATTACHMENTS"), Ui.stacked(this, 20));
-        List<String> attachmentNames = new ArrayList<>();
+        boolean anyAttachments = libraryAttachments.length() > 0
+                || Store.attachments(this, itemId).length() > 0;
+        if (!anyAttachments) {
+            column.addView(Ui.text(this, "No attachments yet", 14,
+                    theme.textFaint, false), Ui.stacked(this, 6));
+        }
         for (int i = 0; i < libraryAttachments.length(); i++) {
             JSONObject attachment = libraryAttachments.optJSONObject(i);
-            if (attachment != null) {
-                attachmentNames.add(attachment.optString("filename", "attachment.pdf"));
+            if (attachment == null) {
+                continue;
             }
+            String name = attachment.optString("filename", "attachment.pdf");
+            column.addView(attachmentRow(name, true), Ui.stacked(this, 8));
         }
         JSONArray localAttachments = Store.attachments(this, itemId);
         for (int i = 0; i < localAttachments.length(); i++) {
-            attachmentNames.add(localAttachments.optString(i));
-        }
-        if (attachmentNames.isEmpty()) {
-            column.addView(Ui.text(this, "No attachments yet", 14,
-                    theme.textFaint, false), Ui.stacked(this, 6));
-        } else {
-            for (String name : attachmentNames) {
-                TextView row = Ui.text(this, "▭  " + name, 14, theme.textMuted, false);
-                row.setBackground(Ui.rounded(this, theme.cardBg, theme.border, 8));
-                row.setPadding(Ui.dp(this, 14), Ui.dp(this, 11),
-                        Ui.dp(this, 14), Ui.dp(this, 11));
-                column.addView(row, Ui.stacked(this, 8));
-            }
+            column.addView(attachmentRow(localAttachments.optString(i), false),
+                    Ui.stacked(this, 8));
         }
         LinearLayout attachRow = new LinearLayout(this);
         attachRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -422,29 +616,104 @@ public class DetailActivity extends Activity
         column.addView(attachRow, Ui.stacked(this, 10));
 
         // Delete / restore, on its own row below attachments.
-        LinearLayout deleteRow = new LinearLayout(this);
-        deleteRow.setOrientation(LinearLayout.HORIZONTAL);
+        Ui.FlowLayout deleteRow = new Ui.FlowLayout(this);
         if (item.optBoolean("deleted", false)) {
             deleteRow.addView(Ui.button(this, theme, "Restore from Trash", v -> {
                 LocalDb.get(this).setDeleted(
                         java.util.Collections.singletonList(itemId), false);
                 Ui.toast(this, "Restored to the library.");
-                finish();
+                launchLibrary();
             }));
-            deleteRow.addView(Ui.button(this, theme, "Delete forever",
-                    v -> confirmPermanent()), Ui.wrap(this, 10, 0));
+            deleteRow.addView(Ui.destructiveButton(this, theme, "Delete forever",
+                    v -> confirmPermanent()));
         } else {
-            deleteRow.addView(Ui.button(this, theme, "Delete",
+            deleteRow.addView(Ui.destructiveButton(this, theme, "Delete",
                     v -> confirmDelete()));
         }
         column.addView(deleteRow, Ui.stacked(this, 26));
+        finishRender(oldScroll, restoreFocus, selection, selectionEnd);
+    }
+
+    private void finishRender(int oldScroll, boolean restoreFocus, int selection,
+                              int selectionEnd) {
+        int targetScroll = pendingScrollY >= 0 ? pendingScrollY : oldScroll;
+        pendingScrollY = -1;
+        boolean focusNote = pendingNoteFocus || restoreFocus;
+        int targetSelection = pendingNoteSelection >= 0 ? pendingNoteSelection : selection;
+        int targetSelectionEnd = pendingNoteSelectionEnd >= 0
+                ? pendingNoteSelectionEnd : selectionEnd;
+        pendingNoteFocus = false;
+        pendingNoteSelection = -1;
+        pendingNoteSelectionEnd = -1;
+        if (scroll == null) {
+            return;
+        }
+        scroll.post(() -> {
+            scroll.scrollTo(0, targetScroll);
+            if (focusNote && noteField != null) {
+                noteField.requestFocus();
+                int end = noteField.length();
+                int start = Math.max(0, Math.min(targetSelection, end));
+                int endSelection = Math.max(start, Math.min(targetSelectionEnd, end));
+                noteField.setSelection(start, endSelection);
+            }
+        });
+    }
+
+    private TextView referenceBlock(String value, boolean hangingIndent) {
+        TextView view = Ui.text(this, value, 13, theme.text, false);
+        view.setBackground(Ui.rounded(this, theme.codeBg, theme.border, 8));
+        view.setPadding(Ui.dp(this, 14), Ui.dp(this, 12),
+                Ui.dp(this, 14), Ui.dp(this, 12));
+        if (hangingIndent && value.length() > 0) {
+            SpannableString spanning = new SpannableString(value);
+            spanning.setSpan(new LeadingMarginSpan.Standard(0, Ui.dp(this, 24)),
+                    0, value.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            view.setText(spanning);
+        }
+        return view;
+    }
+
+    private LinearLayout attachmentRow(String name, boolean readOnly) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(Ui.dp(this, 48));
+        row.setBackground(Ui.rounded(this, theme.cardBg, theme.border, 8));
+        row.setPadding(Ui.dp(this, 14), Ui.dp(this, 8),
+                Ui.dp(this, 8), Ui.dp(this, 8));
+        TextView label = Ui.text(this, "▭  " + name + (readOnly
+                ? " (backup, read-only)" : ""), 14, theme.textMuted, false);
+        row.addView(label, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (!readOnly) {
+            row.addView(Ui.button(this, theme, "Remove", v -> removeAttachment(name)));
+        }
+        return row;
     }
 
     // ------------------------------------------------------------ actions
 
+    private boolean saveNote() {
+        if (noteField == null || itemId == null
+                || LocalDb.get(this).item(itemId) == null) {
+            missingRow();
+            reloadAndRender();
+            return false;
+        }
+        String body = noteField.getText().toString();
+        Store.setNote(this, itemId, body);
+        savedNote = body;
+        libraryNote = body;
+        noteDraft = null;
+        Ui.toast(this, "Note saved on this device.");
+        return true;
+    }
+
     private void showEdit() {
         JSONObject current = new JSONObject();
         try {
+            current.put("id", itemId);
             current.put("title", Ui.str(item, "title"));
             current.put("creators", Ui.str(item, "creators"));
             current.put("year", item.isNull("year") ? JSONObject.NULL : item.optInt("year"));
@@ -454,20 +723,27 @@ public class DetailActivity extends Activity
         } catch (JSONException ignored) {
             // Plain values cannot fail to serialise.
         }
-        Dialogs.showEdit(this, theme, current, fields -> {
+        Dialogs.showEdit(this, theme, current, itemId, fields -> {
             JSONArray names = fields.names();
+            List<String> changed = new ArrayList<>();
             for (int i = 0; names != null && i < names.length(); i++) {
                 String name = names.optString(i);
+                Object oldValue = item.opt(name);
+                Object newValue = fields.opt(name);
+                if (!String.valueOf(oldValue).equals(String.valueOf(newValue))) {
+                    changed.add(name);
+                }
                 try {
-                    item.put(name, fields.opt(name));
+                    item.put(name, newValue);
                 } catch (JSONException ignored) {
                     // Copied JSON values always serialise.
                 }
             }
-            persistItem();
-            loadItem();
-            render();
-            Ui.toast(this, "Saved.");
+            boolean saved = persistFields(changed.toArray(new String[0]));
+            reloadAndRender();
+            if (saved) {
+                Ui.toast(this, "Saved.");
+            }
         });
     }
 
@@ -478,11 +754,9 @@ public class DetailActivity extends Activity
         field.setInputType(android.text.InputType.TYPE_CLASS_TEXT
                 | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         columnLayout.addView(field, Ui.stacked(this, 12));
-        LinearLayout buttons = new LinearLayout(this);
-        buttons.setOrientation(LinearLayout.HORIZONTAL);
-        buttons.setGravity(Gravity.END);
+        Ui.FlowLayout buttons = new Ui.FlowLayout(this);
         columnLayout.addView(buttons, Ui.stacked(this, 14));
-        android.app.Dialog dialog = Ui.showPanel(this, theme, columnLayout);
+        Dialog dialog = Ui.showPanel(this, theme, columnLayout);
         buttons.addView(Ui.button(this, theme, "Cancel", v -> dialog.dismiss()));
         buttons.addView(Ui.button(this, theme, "Add tag", true, false, v -> {
             String tag = field.getText().toString().trim().replaceFirst("^#", "");
@@ -504,12 +778,129 @@ public class DetailActivity extends Activity
                 } catch (JSONException ignored) {
                     // A string array cannot fail to serialise.
                 }
-                persistItem();
+                persistFields("tags");
             }
             dialog.dismiss();
-            loadItem();
-            render();
-        }), Ui.wrap(this, 8, 0));
+            reloadAndRender();
+        }));
+    }
+
+    private void removeTag(String tag) {
+        JSONArray current = Ui.array(item, "tags");
+        JSONArray remaining = new JSONArray();
+        for (int i = 0; i < current.length(); i++) {
+            if (!tag.equalsIgnoreCase(current.optString(i))) {
+                remaining.put(current.optString(i));
+            }
+        }
+        try {
+            item.put("tags", remaining);
+        } catch (JSONException ignored) {
+            // A string array cannot fail to serialise.
+        }
+        boolean saved = persistFields("tags");
+        reloadAndRender();
+        if (saved) {
+            Ui.toast(this, "Tag removed.");
+        }
+    }
+
+    private String collectionEntry(JSONArray collections, String name) {
+        for (int i = 0; i < collections.length(); i++) {
+            if (name.equalsIgnoreCase(collections.optString(i))) {
+                return collections.optString(i);
+            }
+        }
+        return null;
+    }
+
+    private String existingCollection(String name) {
+        for (String collection : Store.collections(this)) {
+            if (name.equalsIgnoreCase(collection)) {
+                return collection;
+            }
+        }
+        return name.trim();
+    }
+
+    private void removeCollection(String name) {
+        if (Store.setCollectionMembership(this, itemId, name, false)) {
+            reloadAndRender();
+            Ui.toast(this, "Removed from collection " + name + ".");
+        } else {
+            missingRow();
+            reloadAndRender();
+        }
+    }
+
+    private void showCollectionPicker() {
+        LinearLayout content = Ui.panelColumn(this);
+        content.addView(Ui.text(this, "Filed in collections", 18, theme.text, true));
+        ScrollView choiceScroll = new ScrollView(this);
+        LinearLayout choices = new LinearLayout(this);
+        choices.setOrientation(LinearLayout.VERTICAL);
+        choiceScroll.addView(choices);
+        content.addView(choiceScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 300)));
+        Ui.FlowLayout buttons = new Ui.FlowLayout(this);
+        content.addView(buttons, Ui.stacked(this, 12));
+        Dialog dialog = Ui.showPanel(this, theme, content);
+        addCollectionChoices(choices, dialog);
+        buttons.addView(Ui.button(this, theme, "Cancel", v -> dialog.dismiss()));
+        buttons.addView(Ui.button(this, theme, "New collection…", v -> {
+            dialog.dismiss();
+            Dialogs.prompt(this, theme, "New collection", "collection name", "Create",
+                    value -> {
+                        String name = existingCollection(value);
+                        Store.addCollection(this, name);
+                        if (Store.setCollectionMembership(this, itemId, name, true)) {
+                            reloadAndRender();
+                            Ui.toast(this, "Added to collection " + name + ".");
+                        } else {
+                            missingRow();
+                            reloadAndRender();
+                        }
+                    });
+        }));
+    }
+
+    private void addCollectionChoices(LinearLayout choices, Dialog dialog) {
+        choices.removeAllViews();
+        Set<String> names = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        names.addAll(Store.collections(this));
+        JSONArray current = Ui.array(item, "collections");
+        for (int i = 0; i < current.length(); i++) {
+            names.add(current.optString(i));
+        }
+        if (names.isEmpty()) {
+            choices.addView(Ui.text(this, "No collections yet.", 14,
+                    theme.textFaint, false));
+            return;
+        }
+        for (String name : names) {
+            String target = collectionEntry(current, name);
+            boolean member = target != null;
+            if (target == null) {
+                target = name;
+            }
+            String collection = target;
+            TextView row = Ui.button(this, theme, (member ? "✓  " : "") + name,
+                    false, member, v -> {
+                        if (Store.setCollectionMembership(this, itemId, collection, !member)) {
+                            reloadAndRender();
+                            addCollectionChoices(choices, dialog);
+                            Ui.toast(this, (member ? "Removed from " : "Added to ")
+                                    + collection + ".");
+                        } else {
+                            missingRow();
+                            reloadAndRender();
+                        }
+                    });
+            row.setContentDescription(name + (member ? ", filed" : ", not filed")
+                    + ". Tap to toggle.");
+            Ui.markSelected(row, member, member ? "selected" : "not selected");
+            choices.addView(row, Ui.stacked(this, 6));
+        }
     }
 
     private void pickPdf() {
@@ -543,10 +934,62 @@ public class DetailActivity extends Activity
         } catch (Exception ignored) {
             // The fallback name above is honest enough.
         }
+        if (itemId == null || LocalDb.get(this).item(itemId) == null) {
+            missingRow();
+            reloadAndRender();
+            return;
+        }
+        if (attachmentExists(name)) {
+            Ui.toast(this, name + " is already attached.");
+            return;
+        }
         Store.addAttachment(this, itemId, name);
-        render();
+        reloadAndRender();
         Ui.toast(this, "Attached on this device only — the PDF is not copied "
                 + "into the library yet.");
+    }
+
+    private boolean attachmentExists(String name) {
+        JSONArray local = Store.attachments(this, itemId);
+        for (int i = 0; i < local.length(); i++) {
+            if (name.equals(local.optString(i))) {
+                return true;
+            }
+        }
+        for (int i = 0; i < libraryAttachments.length(); i++) {
+            JSONObject attachment = libraryAttachments.optJSONObject(i);
+            if (attachment != null && name.equals(
+                    attachment.optString("filename", "attachment.pdf"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void removeAttachment(String name) {
+        JSONObject all = Store.allAttachments(this);
+        JSONArray names = all.optJSONArray(itemId);
+        if (names == null) {
+            return;
+        }
+        JSONArray remaining = new JSONArray();
+        for (int i = 0; i < names.length(); i++) {
+            if (!name.equals(names.optString(i))) {
+                remaining.put(names.optString(i));
+            }
+        }
+        try {
+            if (remaining.length() == 0) {
+                all.remove(itemId);
+            } else {
+                all.put(itemId, remaining);
+            }
+        } catch (JSONException ignored) {
+            // A string array cannot fail to serialise.
+        }
+        Store.replaceAttachments(this, all);
+        reloadAndRender();
+        Ui.toast(this, "Attachment name removed.");
     }
 
     private void confirmDelete() {
@@ -554,12 +997,12 @@ public class DetailActivity extends Activity
                 "\u201c" + Ui.str(item, "title") + "\u201d will leave the library "
                         + "but stay in Trash on this device, where it can be "
                         + "restored or deleted forever.",
-                "Move to Trash", () -> {
+                "Move to Trash", true, () -> {
                     LocalDb.get(this).setDeleted(
                             java.util.Collections.singletonList(itemId), true);
                     Store.setPendingUndo(this,
                             java.util.Collections.singletonList(itemId));
-                    finish();
+                    launchLibrary();
                 });
     }
 
@@ -567,11 +1010,11 @@ public class DetailActivity extends Activity
         Dialogs.confirm(this, theme, "Delete this paper forever?",
                 "\u201c" + Ui.str(item, "title") + "\u201d will be permanently "
                         + "deleted from this device's library. This cannot be undone.",
-                "Delete forever", () -> {
+                "Delete forever", true, () -> {
                     LocalDb.get(this).deletePermanently(
                             java.util.Collections.singletonList(itemId));
                     Ui.toast(this, "Permanently deleted.");
-                    finish();
+                    launchLibrary();
                 });
     }
 
@@ -668,7 +1111,6 @@ public class DetailActivity extends Activity
             String venueField = "article".equals(biblatexType()) ? "journaltitle"
                     : "inproceedings".equals(biblatexType())
                     || "inbook".equals(biblatexType()) ? "booktitle" : "publisher";
-            // A book's container is its publisher; do not print it twice.
             if (!("book".equals(biblatexType())
                     && venue.equals(Ui.str(item, "publisher")))) {
                 field(out, venueField, venue);
@@ -689,7 +1131,6 @@ public class DetailActivity extends Activity
             field(out, "eprinttype", "arxiv");
         }
         field(out, "url", Ui.str(item, "url"));
-        // Drop the trailing comma of the last field, desktop style.
         int lastComma = out.lastIndexOf(",");
         if (lastComma > 0) {
             out.deleteCharAt(lastComma);
@@ -707,20 +1148,41 @@ public class DetailActivity extends Activity
                 .append("},\n");
     }
 
-    /** Plain author–date citation, e.g. for pasting into a document. */
+    /** Short citation: "Family, Given (Year). Title.". */
     private String citationText() {
+        StringBuilder out = new StringBuilder();
+        List<JSONObject> creators = creators();
+        if (!creators.isEmpty()) {
+            JSONObject creator = creators.get(0);
+            String family = Ui.str(creator, "family_name");
+            String given = Ui.str(creator, "given_name");
+            out.append(family);
+            if (!given.isEmpty()) {
+                out.append(", ").append(given);
+            }
+            out.append(" ");
+        }
+        if (!item.isNull("year")) {
+            out.append("(").append(item.optInt("year")).append("). ");
+        }
+        out.append(Ui.str(item, "title")).append(".");
+        return out.toString();
+    }
+
+    /** Full bibliography: Authors (Year). Title. Venue. Type. DOI URL. */
+    private String bibliographyText() {
         StringBuilder out = new StringBuilder();
         List<JSONObject> creators = creators();
         if (!creators.isEmpty()) {
             StringBuilder authors = new StringBuilder();
             for (JSONObject creator : creators) {
                 if (authors.length() > 0) {
-                    authors.append(", ");
+                    authors.append("; ");
                 }
                 authors.append(Ui.str(creator, "family_name"));
                 String given = Ui.str(creator, "given_name");
                 if (!given.isEmpty()) {
-                    authors.append(", ").append(given.charAt(0)).append(".");
+                    authors.append(", ").append(given);
                 }
             }
             out.append(authors).append(" ");
@@ -733,22 +1195,91 @@ public class DetailActivity extends Activity
         if (!venue.isEmpty()) {
             out.append(" ").append(venue).append(".");
         }
+        String type = Ui.typeLabel(Ui.str(item, "item_type"));
+        if (!type.isEmpty()) {
+            out.append(" ").append(type).append(".");
+        }
         String doi = Ui.str(item, "doi");
         if (!doi.isEmpty()) {
-            out.append(" https://doi.org/").append(doi);
+            out.append(" ").append(doi.startsWith("http") ? doi
+                    : "https://doi.org/" + doi);
         }
-        return out.toString();
+        return out.toString().trim();
     }
 
-    private String bibliographyText() {
-        return citationText();
+    // ------------------------------------------------------- dirty/nav
+
+    private void withDirtyCheck(Runnable action) {
+        if (noteField == null || loadError.length() > 0) {
+            action.run();
+            return;
+        }
+        String current = noteField.getText().toString();
+        String stored = Store.note(this, itemId);
+        String baseline = stored == null ? "" : stored;
+        if (current.equals(baseline)) {
+            noteDraft = null;
+            action.run();
+            return;
+        }
+        LinearLayout content = Ui.panelColumn(this);
+        content.addView(Ui.text(this, "Discard unsaved note?", 19, theme.text, true));
+        content.addView(Ui.text(this,
+                "Your note has changes that have not been saved on this device.",
+                14, theme.textMuted, false), Ui.stacked(this, 8));
+        Ui.FlowLayout buttons = new Ui.FlowLayout(this);
+        content.addView(buttons, Ui.stacked(this, 16));
+        Dialog dialog = Ui.showPanel(this, theme, content);
+        buttons.addView(Ui.button(this, theme, "Cancel", v -> dialog.dismiss()));
+        buttons.addView(Ui.button(this, theme, "Save note", true, false, v -> {
+            if (saveNote()) {
+                dialog.dismiss();
+                action.run();
+            }
+        }));
+        buttons.addView(Ui.destructiveButton(this, theme, "Discard", v -> {
+            noteDraft = null;
+            savedNote = baseline;
+            if (noteField != null) {
+                noteField.setText(baseline);
+            }
+            dialog.dismiss();
+            action.run();
+        }));
     }
 
-    // ------------------------------------------------------- host events
+    private void launchLibrary() {
+        Intent intent = new Intent(this, MainActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        intent.putExtra("screen", "library");
+        intent.putExtra("query", "");
+        startActivity(intent);
+    }
+
+    private void goLibrary() {
+        withDirtyCheck(this::launchLibrary);
+    }
+
+    private void launchMain(String screen, String query) {
+        Intent intent = new Intent(this, MainActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        if (screen != null) {
+            intent.putExtra("screen", screen);
+        }
+        if (query != null) {
+            intent.putExtra("query", query);
+        }
+        startActivity(intent);
+    }
+
+    @Override
+    public void onBackPressed() {
+        goLibrary();
+    }
 
     @Override
     public void onLogo() {
-        finish();
+        goLibrary();
     }
 
     @Override
@@ -783,42 +1314,40 @@ public class DetailActivity extends Activity
 
     @Override
     public void onSearch() {
-        Intent intent = new Intent(this, MainActivity.class);
-        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
-                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        intent.putExtra("query", "");
-        startActivity(intent);
+        withDirtyCheck(() -> launchMain(null, ""));
     }
 
     @Override
     public void onLibrary() {
-        Intent intent = new Intent(this, MainActivity.class);
-        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
-                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        intent.putExtra("screen", "library");
-        startActivity(intent);
+        goLibrary();
     }
 
     @Override
     public void onQueue() {
-        Intent intent = new Intent(this, MainActivity.class);
-        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
-                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        intent.putExtra("screen", "queue");
-        startActivity(intent);
+        withDirtyCheck(() -> launchMain("queue", null));
     }
 
     @Override
     public void openItem(String id) {
-        Store.setSelectedId(this, id);
-        Intent intent = new Intent(this, DetailActivity.class);
-        intent.putExtra("itemId", id);
+        withDirtyCheck(() -> {
+            Store.setSelectedId(this, id);
+            Intent intent = new Intent(this, DetailActivity.class);
+            intent.putExtra("itemId", id);
+            startActivity(intent);
+        });
+    }
+
+    private void launchSettings(String focus) {
+        Intent intent = new Intent(this, SettingsActivity.class);
+        if (focus != null) {
+            intent.putExtra("focus", focus);
+        }
         startActivity(intent);
     }
 
     @Override
     public void openSettings() {
-        startActivity(new Intent(this, SettingsActivity.class));
+        withDirtyCheck(() -> launchSettings(null));
     }
 
     @Override
@@ -830,31 +1359,36 @@ public class DetailActivity extends Activity
 
     @Override
     public void themeChanged() {
+        captureNoteDraft();
+        if (scroll != null) {
+            pendingScrollY = scroll.getScrollY();
+        }
         recreate();
     }
 
     @Override
     public void importFile() {
-        Intent intent = new Intent(this, MainActivity.class);
-        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
-                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        intent.putExtra("action", "import");
-        startActivity(intent);
+        withDirtyCheck(() -> {
+            Intent intent = new Intent(this, MainActivity.class);
+            intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            intent.putExtra("action", "import");
+            startActivity(intent);
+        });
     }
 
     @Override
     public void showBackup() {
-        Intent intent = new Intent(this, SettingsActivity.class);
-        intent.putExtra("focus", "backup");
-        startActivity(intent);
+        withDirtyCheck(() -> launchSettings("backup"));
     }
 
     @Override
     public void showThemeEditor(String themeName) {
-        Intent intent = new Intent(this, ThemeEditorActivity.class);
-        if (themeName != null) {
-            intent.putExtra("themeName", themeName);
-        }
-        startActivity(intent);
+        withDirtyCheck(() -> {
+            Intent intent = new Intent(this, ThemeEditorActivity.class);
+            if (themeName != null) {
+                intent.putExtra("themeName", themeName);
+            }
+            startActivity(intent);
+        });
     }
 }

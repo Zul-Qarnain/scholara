@@ -7,6 +7,7 @@ import android.graphics.Color;
 import org.json.JSONArray;
 import org.json.JSONException;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -24,8 +25,8 @@ import java.util.List;
  */
 public final class Theme {
 
-    /** Shown in the drawer footer and Settings; keep in step with the APK. */
-    public static final String VERSION = "0.1.0-alpha.10";
+    /** Shown in the drawer footer and Settings; generated from the APK version. */
+    public static final String VERSION = BuildConfig.VERSION_NAME;
 
     private static final String PREFS = "scholara";
     private static final String KEY_THEME = "theme";
@@ -143,6 +144,38 @@ public final class Theme {
                 "Custom theme", true, data);
     }
 
+    /** Stable identity of the name, dark flag, and every colour role. */
+    public String paletteHash() {
+        StringBuilder canonical = new StringBuilder();
+        canonical.append(data.name == null ? "" : data.name)
+                .append('\n').append(data.isDark ? '1' : '0');
+        for (String role : MobileLogic.THEME_ROLES) {
+            canonical.append('\n').append(role).append('=')
+                    .append(data.colors.get(role));
+        }
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(canonical.toString().getBytes(StandardCharsets.UTF_8));
+            StringBuilder hash = new StringBuilder();
+            for (byte b : digest) {
+                hash.append(String.format(java.util.Locale.ROOT, "%02x", b));
+            }
+            return hash.toString();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is unavailable", e);
+        }
+    }
+
+    public static boolean isBuiltinName(String name) {
+        if (name == null) {
+            return false;
+        }
+        String trimmed = name.trim();
+        return "Midnight".equalsIgnoreCase(trimmed)
+                || "Parchment".equalsIgnoreCase(trimmed)
+                || "Ink".equalsIgnoreCase(trimmed);
+    }
+
     // ------------------------------------------------------- storage
 
     private static SharedPreferences prefs(Context context) {
@@ -171,6 +204,19 @@ public final class Theme {
         return themes;
     }
 
+    /** Case-insensitive overwrite check; stored theme keys remain exact names. */
+    public static boolean customThemeExists(Context context, String name) {
+        if (name == null) {
+            return false;
+        }
+        for (MobileLogic.ThemeData existing : customThemes(context)) {
+            if (existing.name != null && existing.name.equalsIgnoreCase(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static void saveCustomThemes(Context context,
                                          List<MobileLogic.ThemeData> themes) {
         JSONArray array = new JSONArray();
@@ -180,17 +226,42 @@ public final class Theme {
         prefs(context).edit().putString(KEY_CUSTOM, array.toString()).apply();
     }
 
-    /** Insert or replace (by name) one custom theme. */
+    /** Insert or replace (by exact name) one custom theme. */
     public static void saveCustomTheme(Context context, MobileLogic.ThemeData theme) {
+        if (theme == null || theme.name == null || theme.name.trim().isEmpty()) {
+            return;
+        }
         List<MobileLogic.ThemeData> themes = customThemes(context);
-        themes.removeIf(existing -> existing.name.equals(theme.name));
+        themes.removeIf(existing -> theme.name.equals(existing.name));
         themes.add(theme);
         saveCustomThemes(context, themes);
     }
 
+    /** Save a rename without deleting the active selection through midnight. */
+    public static void saveCustomThemeRenaming(Context context,
+                                               MobileLogic.ThemeData theme,
+                                               String oldName) {
+        if (theme == null || theme.name == null || theme.name.trim().isEmpty()) {
+            return;
+        }
+        boolean renamed = oldName != null && !oldName.equals(theme.name);
+        if (renamed) {
+            List<MobileLogic.ThemeData> themes = customThemes(context);
+            themes.removeIf(existing -> oldName.equals(existing.name));
+            saveCustomThemes(context, themes);
+        }
+        saveCustomTheme(context, theme);
+        if (renamed && (CUSTOM_PREFIX + oldName).equals(selectedId(context))) {
+            save(context, CUSTOM_PREFIX + theme.name);
+        }
+    }
+
     public static void deleteCustomTheme(Context context, String name) {
+        if (name == null) {
+            return;
+        }
         List<MobileLogic.ThemeData> themes = customThemes(context);
-        themes.removeIf(existing -> existing.name.equals(name));
+        themes.removeIf(existing -> name.equals(existing.name));
         saveCustomThemes(context, themes);
         if ((CUSTOM_PREFIX + name).equals(selectedId(context))) {
             save(context, "midnight");

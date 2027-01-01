@@ -34,13 +34,26 @@ public class ApkProvider extends ContentProvider {
                 || !name.endsWith(".apk")) {
             throw new FileNotFoundException("not an update APK");
         }
-        File file = new File(new File(getContext().getCacheDir(), "updates"),
-                name);
-        if (!file.isFile()) {
-            throw new FileNotFoundException(name);
+        try {
+            File dir = new File(getContext().getCacheDir(), "updates")
+                    .getCanonicalFile();
+            File file = new File(dir, name).getCanonicalFile();
+            if (!dir.equals(file.getParentFile())) {
+                throw new FileNotFoundException("not an update APK");
+            }
+            if (!file.isFile()) {
+                throw new FileNotFoundException(name);
+            }
+            return ParcelFileDescriptor.open(file,
+                    ParcelFileDescriptor.MODE_READ_ONLY);
+        } catch (FileNotFoundException e) {
+            throw e;
+        } catch (java.io.IOException e) {
+            FileNotFoundException notFound = new FileNotFoundException(
+                    "invalid update path");
+            notFound.initCause(e);
+            throw notFound;
         }
-        return ParcelFileDescriptor.open(file,
-                ParcelFileDescriptor.MODE_READ_ONLY);
     }
 
     @Override

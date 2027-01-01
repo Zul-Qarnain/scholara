@@ -1,9 +1,12 @@
 package org.scholara.android;
 
 import android.app.Activity;
+import android.content.pm.ApplicationInfo;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.Gravity;
@@ -23,6 +26,7 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -33,6 +37,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * The Library screen, mobile v3: hamburger + edge-swipe drawer
@@ -52,6 +58,18 @@ public class MainActivity extends Activity
         implements Ui.TopBarHost, Dialogs.Host {
 
     private static final int REQUEST_IMPORT_FILE = 51;
+    private static final int LIST_RENDER_CAP = 200;
+    private static final long SEARCH_DEBOUNCE_MS = 150;
+
+    private static final String STATE_SCOPE_KIND = "scopeKind";
+    private static final String STATE_SCOPE_ID = "scopeId";
+    private static final String STATE_SCOPE_TITLE = "scopeTitle";
+    private static final String STATE_QUERY = "query";
+    private static final String STATE_SEARCH_ACTIVE = "searchActive";
+    private static final String STATE_SORT = "sort";
+    private static final String STATE_SELECTED = "selectedIds";
+    private static final String STATE_DRAWER_OPEN = "drawerOpen";
+    private static final String STATE_PERMANENT_DRAWER_VISIBLE = "permanentDrawerVisible";
 
     private Theme theme;
     private Ui.EdgeSwipeLayout root;
@@ -65,12 +83,17 @@ public class MainActivity extends Activity
     private String query = "";
     private boolean searchActive = false;
     private boolean drawerOpen = false;
+    private boolean permanentDrawerVisible = true;
     private boolean firstResume = true;
+    private boolean restoringSearchText = false;
     private final Set<String> selected = new LinkedHashSet<>();
 
+    private Handler searchHandler;
+    private final ExecutorService importExecutor = Executors.newSingleThreadExecutor();
     private TextView heading;
     private EditText searchBox;
     private LinearLayout searchRow;
+    private LinearLayout topBar;
     private LinearLayout headerColumn;
     private LinearLayout listColumn;
     private LinearLayout detailPane;
@@ -92,35 +115,122 @@ public class MainActivity extends Activity
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        searchHandler = new Handler(Looper.getMainLooper());
         theme = Theme.load(this);
-        // CI screenshot routing may pin a built-in theme for one launch
-        // (status-bar tint proof); normal launches never pass this.
-        String themeExtra = getIntent().getStringExtra("theme");
-        if ("parchment".equals(themeExtra)) {
-            theme = Theme.parchment();
-        } else if ("midnight".equals(themeExtra)) {
-            theme = Theme.midnight();
-        } else if ("ink".equals(themeExtra)) {
-            theme = Theme.ink();
+        restoreInstanceState(savedInstanceState);
+        if (isDebuggable()) {
+            // CI screenshot routing may pin a built-in theme for one launch.
+            // Release builds never honour this external-intent extra.
+            String themeExtra = getIntent().getStringExtra("theme");
+            if ("parchment".equals(themeExtra)) {
+                theme = Theme.parchment();
+            } else if ("midnight".equals(themeExtra)) {
+                theme = Theme.midnight();
+            } else if ("ink".equals(themeExtra)) {
+                theme = Theme.ink();
+            }
         }
         Store.migrateManualItems(this);
-        // CI screenshot routing may ask for the labelled demo library;
-        // normal launches never seed anything.
-        if ("1".equals(getIntent().getStringExtra("demo"))) {
+        if (isDebuggable() && "1".equals(getIntent().getStringExtra("demo"))) {
+            // Demo seeding is deliberately debug/CI-only.
             ExampleLibrary.load(this);
         }
         buildUi();
         loadData();
         renderAll();
+        if (drawerOpen && !permanentDrawer()) {
+            openDrawer();
+        }
+        String initialQuery = getIntent().getStringExtra("query");
+        if (initialQuery != null) {
+            showIntentQuery(initialQuery);
+        }
+        if ("import".equals(getIntent().getStringExtra("action"))) {
+            onImport();
+        }
         routeScreen(getIntent().getStringExtra("screen"));
         Updates.autoCheck(this, theme);
+    }
+
+    /**
+     * Search tab from Detail/Settings: reset to Library scope, clear any
+     * stale search text, then show the search box focused with keyboard.
+     */
+    private void showIntentQuery(String intentQuery) {
+        scopeKind = "all";
+        scopeId = "";
+        scopeTitle = "Library";
+        selected.clear();
+        query = intentQuery == null ? "" : intentQuery.trim();
+        searchActive = true;
+        setSearchBoxTextSilently(query);
+        closeDrawer();
+        renderAll();
+        focusSearch();
+    }
+
+    private boolean isDebuggable() {
+        return (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+    }
+
+    private void restoreInstanceState(Bundle state) {
+        if (state == null) {
+            return;
+        }
+        scopeKind = state.getString(STATE_SCOPE_KIND, "all");
+        scopeId = state.getString(STATE_SCOPE_ID, "");
+        scopeTitle = state.getString(STATE_SCOPE_TITLE, "Library");
+        query = state.getString(STATE_QUERY, "");
+        searchActive = state.getBoolean(STATE_SEARCH_ACTIVE, false);
+        sort = state.getString(STATE_SORT, "newest");
+        drawerOpen = state.getBoolean(STATE_DRAWER_OPEN, false);
+        permanentDrawerVisible = state.getBoolean(
+                STATE_PERMANENT_DRAWER_VISIBLE, true);
+        ArrayList<String> ids = state.getStringArrayList(STATE_SELECTED);
+        if (ids != null) {
+            selected.addAll(ids);
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        outState.putString(STATE_SCOPE_KIND, scopeKind);
+        outState.putString(STATE_SCOPE_ID, scopeId);
+        outState.putString(STATE_SCOPE_TITLE, scopeTitle);
+        outState.putString(STATE_QUERY, query);
+        outState.putBoolean(STATE_SEARCH_ACTIVE, searchActive);
+        outState.putString(STATE_SORT, sort);
+        outState.putStringArrayList(STATE_SELECTED, new ArrayList<>(selected));
+        outState.putBoolean(STATE_DRAWER_OPEN, drawerOpen);
+        outState.putBoolean(STATE_PERMANENT_DRAWER_VISIBLE, permanentDrawerVisible);
+        super.onSaveInstanceState(outState);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (searchHandler != null) {
+            searchHandler.removeCallbacksAndMessages(null);
+        }
+        importExecutor.shutdownNow();
+        super.onDestroy();
     }
 
     private void routeScreen(String screen) {
         if (screen == null) {
             return;
         }
+        // Only library/queue are harmless internal navigation in release.
+        // query and action=import are handled separately below. Every other
+        // screen extra can trigger network, insertion, navigation, or demo UI
+        // and is therefore restricted to debuggable CI/screenshot builds;
+        // an external app can target this exported activity directly.
+        if (!isDebuggable() && !"library".equals(screen) && !"queue".equals(screen)) {
+            return;
+        }
         switch (screen) {
+            case "library":
+                onLibrary();
+                break;
             case "sidebar":
             case "drawer":
                 openDrawer();
@@ -199,7 +309,7 @@ public class MainActivity extends Activity
         Metadata.fetch("DOI", doi, new Metadata.Callback() {
             @Override
             public void onFetched(MobileLogic.FetchedPaper paper) {
-                if (isFinishing()) {
+                if (isFinishing() || isDestroyed()) {
                     return;
                 }
                 String id = Dialogs.addFetched(MainActivity.this, paper);
@@ -210,8 +320,9 @@ public class MainActivity extends Activity
 
             @Override
             public void onError(String message) {
-                if (!isFinishing()) {
-                    Ui.toast(MainActivity.this, message);
+                if (!isFinishing() && !isDestroyed()) {
+                    Ui.toast(MainActivity.this, Ui.errorMessage(
+                            new Exception(message == null ? "Metadata fetch failed" : message)));
                 }
             }
         });
@@ -223,17 +334,21 @@ public class MainActivity extends Activity
         setIntent(intent);
         String newQuery = intent.getStringExtra("query");
         if (newQuery != null) {
-            query = newQuery;
-            searchActive = true;
-            renderAll();
+            showIntentQuery(newQuery);
         }
+        // This is navigation only, not a data mutation, so it remains safe
+        // in release even though it can also arrive from an external intent.
         if ("import".equals(intent.getStringExtra("action"))) {
             onImport();
         }
         String screen = intent.getStringExtra("screen");
         if ("library".equals(screen)) {
             onLibrary();
+        } else if ("queue".equals(screen)) {
+            onQueue();
         } else if (screen != null) {
+            // routeScreen applies the debuggable gate to every dangerous
+            // screen value, including screenshot/demo actions.
             routeScreen(screen);
         }
     }
@@ -242,10 +357,16 @@ public class MainActivity extends Activity
     protected void onResume() {
         super.onResume();
         if (firstResume) {
+            // Skip the palette check on first resume: a debuggable
+            // screenshot theme pin intentionally differs from the saved
+            // theme and must not recreate-loop.
             firstResume = false;
             return;
         }
-        if (!Theme.load(this).name.equals(theme.name)) {
+        Theme loadedTheme = Theme.load(this);
+        if (!loadedTheme.paletteHash().equals(theme.paletteHash())) {
+            // Compare colours as well as identity: a same-name custom theme
+            // edit must refresh an existing MainActivity.
             recreate();
             return;
         }
@@ -286,18 +407,25 @@ public class MainActivity extends Activity
                 openDrawer();
             }
         });
+        root.setOnSwipeClose(this::closeDrawer);
+        root.setDrawerOpen(drawerOpen && !permanentDrawer());
 
         shell = new LinearLayout(this);
         shell.setOrientation(LinearLayout.VERTICAL);
         shell.setBackgroundColor(theme.appBg);
-        shell.addView(Ui.topBar(this, theme, this));
+        topBar = Ui.topBar(this, theme, this);
+        shell.addView(topBar);
 
         searchRow = new LinearLayout(this);
         searchRow.setOrientation(LinearLayout.HORIZONTAL);
         searchRow.setBackgroundColor(theme.barBg);
         searchRow.setPadding(Ui.dp(this, 14), Ui.dp(this, 2),
                 Ui.dp(this, 14), Ui.dp(this, 10));
-        searchBox = Ui.input(this, theme, "Search all papers, authors, tags...", false);
+        searchBox = Ui.input(this, theme,
+                "Search title, authors, tags, DOI…", false);
+        // Restore before installing the watcher, so rotation cannot trigger
+        // a render loop or overwrite the saved query with an empty string.
+        setSearchBoxTextSilently(query);
         searchBox.addTextChangedListener(new TextWatcher() {
             @Override
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {
@@ -305,8 +433,16 @@ public class MainActivity extends Activity
 
             @Override
             public void onTextChanged(CharSequence s, int start, int before, int count) {
+                if (restoringSearchText) {
+                    return;
+                }
                 query = s.toString().trim();
-                renderList();
+                pruneSelectionToVisible();
+                if (searchHandler != null) {
+                    searchHandler.removeCallbacksAndMessages(null);
+                    searchHandler.postDelayed(MainActivity.this::renderAfterSearchChange,
+                            SEARCH_DEBOUNCE_MS);
+                }
             }
 
             @Override
@@ -330,6 +466,8 @@ public class MainActivity extends Activity
         drawerScroll.setVerticalScrollBarEnabled(false);
         drawerScroll.addView(drawerColumn);
         if (permanentDrawer()) {
+            drawerScroll.setVisibility(permanentDrawerVisible
+                    ? View.VISIBLE : View.GONE);
             body.addView(drawerScroll, new LinearLayout.LayoutParams(
                     Ui.dp(this, 240), ViewGroup.LayoutParams.MATCH_PARENT));
         }
@@ -342,6 +480,7 @@ public class MainActivity extends Activity
                 Ui.dp(this, 16), Ui.dp(this, 4));
         centre.addView(headerColumn);
         ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
         listColumn = new LinearLayout(this);
         listColumn.setOrientation(LinearLayout.VERTICAL);
         listColumn.setPadding(Ui.dp(this, 16), Ui.dp(this, 8),
@@ -354,6 +493,7 @@ public class MainActivity extends Activity
 
         if (widePanes()) {
             ScrollView detailScroll = new ScrollView(this);
+            detailScroll.setVerticalScrollBarEnabled(false);
             detailScroll.setBackgroundColor(theme.panelBg);
             detailPane = new LinearLayout(this);
             detailPane.setOrientation(LinearLayout.VERTICAL);
@@ -408,6 +548,7 @@ public class MainActivity extends Activity
     }
 
     private void renderAll() {
+        pruneSelectionToVisible();
         searchRow.setVisibility(searchActive ? View.VISIBLE : View.GONE);
         renderHeader();
         renderList();
@@ -421,6 +562,7 @@ public class MainActivity extends Activity
     }
 
     private void renderHeader() {
+        updateTopBarActions();
         headerColumn.removeAllViews();
         sortButtons.clear();
         if (!selected.isEmpty()) {
@@ -437,11 +579,11 @@ public class MainActivity extends Activity
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             if ("trash".equals(scopeKind)) {
                 bar.addView(Ui.button(this, theme, "Restore", v -> restoreSelected()));
-                bar.addView(Ui.button(this, theme, "Delete forever",
+                bar.addView(Ui.destructiveButton(this, theme, "Delete forever",
                         v -> confirmPermanent(new ArrayList<>(selected))),
                         Ui.wrap(this, 8, 0));
             } else {
-                bar.addView(Ui.button(this, theme, "Move to Trash",
+                bar.addView(Ui.destructiveButton(this, theme, "Move to Trash",
                         v -> confirmTrash(new ArrayList<>(selected))));
             }
             headerColumn.addView(bar);
@@ -449,8 +591,13 @@ public class MainActivity extends Activity
             selectRow.setOrientation(LinearLayout.HORIZONTAL);
             selectRow.setGravity(Gravity.CENTER_VERTICAL);
             List<JSONObject> visible = scopedItems();
-            boolean allSelected = !visible.isEmpty()
-                    && selected.size() >= visible.size();
+            boolean allSelected = !visible.isEmpty();
+            for (JSONObject item : visible) {
+                if (!selected.contains(item.optString("id"))) {
+                    allSelected = false;
+                    break;
+                }
+            }
             selectRow.addView(Ui.button(this, theme, "Select all",
                     false, allSelected, v -> {
                         for (JSONObject item : scopedItems()) {
@@ -480,10 +627,12 @@ public class MainActivity extends Activity
         sortRow.setOrientation(LinearLayout.HORIZONTAL);
         sortRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView sortLabel = Ui.text(this, "Sort", 13, theme.textFaint, false);
-        sortLabel.setIncludeFontPadding(false);
+        sortLabel.setIncludeFontPadding(true);
         sortLabel.setGravity(Gravity.CENTER_VERTICAL);
+        sortLabel.setMinHeight(Ui.dp(this, 48));
         sortRow.addView(sortLabel, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 40)));
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         String[][] sorts = {
                 {"newest", "Newest"}, {"oldest", "Oldest"},
                 {"year", "Year ↓"}, {"az", "A–Z"}};
@@ -508,7 +657,7 @@ public class MainActivity extends Activity
             LinearLayout trashRow = new LinearLayout(this);
             trashRow.setOrientation(LinearLayout.HORIZONTAL);
             trashRow.setGravity(Gravity.END);
-            trashRow.addView(Ui.button(this, theme, "Empty Trash", v ->
+            trashRow.addView(Ui.destructiveButton(this, theme, "Empty Trash", v ->
                     Dialogs.confirm(this, theme, "Empty Trash?",
                             "Every paper in Trash will be permanently deleted "
                                     + "from this device. This cannot be undone.",
@@ -554,12 +703,97 @@ public class MainActivity extends Activity
     // ------------------------------------------------------------- scopes
 
     private void setScope(String kind, String id, String title) {
+        setScope(kind, id, title, false);
+    }
+
+    private void setScope(String kind, String id, String title, boolean searchChange) {
+        if (!searchChange) {
+            // A scope change must never leave an invisible query filtering
+            // Queue, Trash, collections, tags, or saved searches.
+            query = "";
+            searchActive = false;
+            setSearchBoxTextSilently("");
+            if (searchHandler != null) {
+                searchHandler.removeCallbacksAndMessages(null);
+            }
+        }
         scopeKind = kind;
         scopeId = id;
         scopeTitle = title;
         selected.clear();
         closeDrawer();
         renderAll();
+    }
+
+    private void setSearchBoxTextSilently(String value) {
+        if (searchBox == null) {
+            return;
+        }
+        restoringSearchText = true;
+        searchBox.setText(value == null ? "" : value);
+        restoringSearchText = false;
+    }
+
+    private void renderAfterSearchChange() {
+        if (isFinishing() || isDestroyed() || listColumn == null) {
+            return;
+        }
+        pruneSelectionToVisible();
+        renderHeader();
+        renderList();
+    }
+
+    private void focusSearch() {
+        if (searchBox == null) {
+            return;
+        }
+        searchBox.requestFocus();
+        searchBox.post(() -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            InputMethodManager keyboard = (InputMethodManager)
+                    getSystemService(INPUT_METHOD_SERVICE);
+            if (keyboard != null) {
+                keyboard.showSoftInput(searchBox, InputMethodManager.SHOW_IMPLICIT);
+            }
+        });
+    }
+
+    private void pruneSelectionToVisible() {
+        if (selected.isEmpty()) {
+            return;
+        }
+        Set<String> visibleIds = new HashSet<>();
+        for (JSONObject item : scopedItems()) {
+            visibleIds.add(item.optString("id"));
+        }
+        selected.retainAll(visibleIds);
+    }
+
+    private void updateTopBarActions() {
+        if (topBar == null) {
+            return;
+        }
+        boolean selecting = !selected.isEmpty();
+        setTopBarActionVisibility(topBar, "Add paper", !selecting);
+        setTopBarActionVisibility(topBar, "Search", !selecting);
+        setTopBarActionVisibility(topBar, "More actions", !selecting);
+    }
+
+    private void setTopBarActionVisibility(View view, String description,
+                                           boolean visible) {
+        CharSequence contentDescription = view.getContentDescription();
+        if (contentDescription != null
+                && description.contentEquals(contentDescription)) {
+            view.setVisibility(visible ? View.VISIBLE : View.GONE);
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                setTopBarActionVisibility(group.getChildAt(i), description, visible);
+            }
+        }
     }
 
     private List<String> collectionNames() {
@@ -614,17 +848,11 @@ public class MainActivity extends Activity
                 }
                 break;
             case "duplicates": {
-                Map<String, Integer> doiCounts = new HashMap<>();
+                // Scope the list to live items; Trash has its own scope.
+                // Dialogs' duplicate blocking still checks trashed rows too.
+                Set<String> duplicateIds = duplicateIds(items);
                 for (JSONObject item : items) {
-                    String doi = Ui.str(item, "doi").toLowerCase(Locale.ROOT);
-                    if (!doi.isEmpty()) {
-                        Integer count = doiCounts.get(doi);
-                        doiCounts.put(doi, count == null ? 1 : count + 1);
-                    }
-                }
-                for (JSONObject item : items) {
-                    String doi = Ui.str(item, "doi").toLowerCase(Locale.ROOT);
-                    if (!doi.isEmpty() && doiCounts.getOrDefault(doi, 0) > 1) {
+                    if (duplicateIds.contains(item.optString("id"))) {
                         out.add(item);
                     }
                 }
@@ -649,24 +877,41 @@ public class MainActivity extends Activity
                 }
                 break;
             case "saved_search": {
-                String savedQuery = "";
+                JSONObject savedSearch = null;
                 JSONArray searches = Store.savedSearches(this);
                 for (int i = 0; i < searches.length(); i++) {
                     JSONObject search = searches.optJSONObject(i);
                     if (search != null && scopeId.equals(search.optString("name"))) {
-                        savedQuery = search.optString("query");
+                        savedSearch = search;
+                        break;
                     }
                 }
-                if (savedQuery.isEmpty()) {
-                    // "Recent PDFs": most recently added first.
-                    List<JSONObject> recent = new ArrayList<>(items);
-                    recent.sort((a, b) -> Integer.compare(
+                String savedQuery = savedSearch == null
+                        ? "" : savedSearch.optString("query", "");
+                boolean recentFlag = false;
+                boolean flagPresent = false;
+                if (savedSearch != null) {
+                    for (String flag : new String[]{"recent", "is_recent", "isRecent"}) {
+                        if (savedSearch.has(flag)) {
+                            flagPresent = true;
+                            recentFlag |= savedSearch.optBoolean(flag, false);
+                        }
+                    }
+                }
+                // Legacy demo libraries called an empty-query search
+                // "Recent PDFs" without a flag. An explicit false flag wins.
+                boolean recent = recentFlag
+                        || (!flagPresent && "Recent PDFs".equals(scopeId));
+                if (savedQuery.isEmpty() && recent) {
+                    List<JSONObject> recentItems = new ArrayList<>(items);
+                    recentItems.sort((a, b) -> Integer.compare(
                             b.optInt("_seq"), a.optInt("_seq")));
-                    out.addAll(recent.subList(0, Math.min(3, recent.size())));
+                    out.addAll(recentItems.subList(0, Math.min(3, recentItems.size())));
                 } else {
-                    String needle = savedQuery.toLowerCase(Locale.ROOT);
+                    // An empty, non-recent saved query is an empty filter and
+                    // therefore matches every live paper, not an implicit top 3.
                     for (JSONObject item : items) {
-                        if (matches(item, needle)) {
+                        if (matches(item, savedQuery)) {
                             out.add(item);
                         }
                     }
@@ -678,10 +923,9 @@ public class MainActivity extends Activity
                 break;
         }
         if (!query.isEmpty()) {
-            String needle = query.toLowerCase(Locale.ROOT);
             List<JSONObject> filtered = new ArrayList<>();
             for (JSONObject item : out) {
-                if (matches(item, needle)) {
+                if (matches(item, query)) {
                     filtered.add(item);
                 }
             }
@@ -692,23 +936,74 @@ public class MainActivity extends Activity
     }
 
     private boolean matches(JSONObject item, String needle) {
-        if (Ui.str(item, "title").toLowerCase(Locale.ROOT).contains(needle)
-                || Ui.str(item, "creators").toLowerCase(Locale.ROOT).contains(needle)
-                || Ui.str(item, "container_title").toLowerCase(Locale.ROOT).contains(needle)
-                || Ui.str(item, "abstract_text").toLowerCase(Locale.ROOT).contains(needle)
-                || Ui.typeLabel(Ui.str(item, "item_type")).contains(needle)) {
-            return true;
-        }
-        if (!item.isNull("year") && String.valueOf(item.optInt("year")).contains(needle)) {
-            return true;
+        StringBuilder haystack = new StringBuilder();
+        appendSearchField(haystack, Ui.str(item, "title"));
+        appendSearchField(haystack, Ui.str(item, "creators"));
+        appendSearchField(haystack, Ui.str(item, "container_title"));
+        appendSearchField(haystack, Ui.str(item, "abstract_text"));
+        appendSearchField(haystack, Ui.typeLabel(Ui.str(item, "item_type")));
+        appendSearchField(haystack, Ui.str(item, "doi"));
+        appendSearchField(haystack, Ui.str(item, "url"));
+        appendSearchField(haystack, Ui.str(item, "isbn"));
+        appendSearchField(haystack, Ui.str(item, "pmid"));
+        appendSearchField(haystack, Ui.str(item, "arxiv_id"));
+        appendSearchField(haystack, Ui.str(item, "arxiv"));
+        appendSearchField(haystack, Ui.str(item, "eprint"));
+        if (!item.isNull("year")) {
+            appendSearchField(haystack, String.valueOf(item.optInt("year")));
         }
         JSONArray tags = Ui.array(item, "tags");
         for (int i = 0; i < tags.length(); i++) {
-            if (tags.optString(i).toLowerCase(Locale.ROOT).contains(needle)) {
-                return true;
+            appendSearchField(haystack, tags.optString(i));
+        }
+        String foldedQuery = fold(needle).trim();
+        if (foldedQuery.isEmpty()) {
+            return true;
+        }
+        String foldedHaystack = fold(haystack.toString());
+        for (String token : foldedQuery.split("\\s+")) {
+            if (!foldedHaystack.contains(token)) {
+                return false;
             }
         }
-        return false;
+        return true;
+    }
+
+    private static void appendSearchField(StringBuilder target, String value) {
+        if (value != null && !value.isEmpty()) {
+            target.append(' ').append(value);
+        }
+    }
+
+    private static String fold(String value) {
+        if (value == null) {
+            return "";
+        }
+        return Normalizer.normalize(value, Normalizer.Form.NFD)
+                .replaceAll("\\p{M}", "")
+                .toLowerCase(Locale.ROOT);
+    }
+
+    private Set<String> duplicateIds(List<JSONObject> source) {
+        Map<String, Set<String>> keyToIds = new HashMap<>();
+        for (JSONObject item : source) {
+            String id = item.optString("id");
+            for (String key : Dialogs.duplicateKeys(item)) {
+                Set<String> ids = keyToIds.get(key);
+                if (ids == null) {
+                    ids = new HashSet<>();
+                    keyToIds.put(key, ids);
+                }
+                ids.add(id);
+            }
+        }
+        Set<String> duplicateIds = new HashSet<>();
+        for (Set<String> ids : keyToIds.values()) {
+            if (ids.size() > 1) {
+                duplicateIds.addAll(ids);
+            }
+        }
+        return duplicateIds;
     }
 
     private Comparator<JSONObject> comparator() {
@@ -749,9 +1044,17 @@ public class MainActivity extends Activity
             return;
         }
         String selectedId = Store.selectedId(this);
-        for (JSONObject item : visible) {
-            listColumn.addView(card(item, item.optString("id").equals(selectedId)),
+        int count = Math.min(LIST_RENDER_CAP, visible.size());
+        for (int i = 0; i < count; i++) {
+            JSONObject item = visible.get(i);
+            listColumn.addView(card(item, widePanes()
+                            && item.optString("id").equals(selectedId)),
                     Ui.stacked(this, 10));
+        }
+        if (visible.size() > count) {
+            listColumn.addView(Ui.text(this,
+                    "Showing first " + count + " — refine your search",
+                    14, theme.textFaint, false), Ui.stacked(this, 10));
         }
     }
 
@@ -783,7 +1086,7 @@ public class MainActivity extends Activity
             column.addView(Ui.button(this, theme,
                     "Import library (BibTeX / RIS)", v -> onImport()),
                     Ui.stacked(this, 10));
-            column.addView(Ui.button(this, theme, "Set up sync",
+            column.addView(Ui.button(this, theme, "Sync (not available yet)",
                     v -> onSync()), Ui.stacked(this, 10));
             TextView hint = Ui.text(this,
                     "Tap ☰ any time for Collections, Tags and Reading Queue.",
@@ -832,11 +1135,18 @@ public class MainActivity extends Activity
         boolean inSelection = selected.contains(id);
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
+        boolean highlighted = inSelection || isSelected;
         card.setBackground(Ui.rounded(this,
-                inSelection || isSelected ? theme.cardActiveBg : theme.cardBg,
-                inSelection || isSelected ? theme.accent : theme.border, 10));
+                highlighted ? theme.cardActiveBg : theme.cardBg,
+                highlighted ? theme.accent : theme.border, 10));
         card.setPadding(Ui.dp(this, 14), Ui.dp(this, 12),
                 Ui.dp(this, 14), Ui.dp(this, 12));
+        String titleText = Ui.str(item, "title");
+        String cardState = !selected.isEmpty()
+                ? (inSelection ? "selected" : "not selected") : "not selected";
+        card.setContentDescription(titleText + (selected.isEmpty()
+                ? "" : ", " + cardState));
+        Ui.markSelected(card, inSelection, cardState);
         card.setClickable(true);
         card.setOnClickListener(v -> {
             if (!selected.isEmpty()) {
@@ -860,17 +1170,24 @@ public class MainActivity extends Activity
             TextView check = Ui.text(this, inSelection ? "☑" : "☐", 20,
                     inSelection ? theme.accent : theme.textFaint, false);
             check.setPadding(0, 0, Ui.dp(this, 10), 0);
+            check.setContentDescription(titleText + ", " + cardState);
+            Ui.markSelected(check, inSelection, cardState);
             titleRow.addView(check);
         }
         TextView title = Ui.oneLine(
-                Ui.text(this, Ui.str(item, "title"), 16, theme.text, true), 2);
-        title.setMinHeight(Ui.dp(this, 52));
+                Ui.text(this, titleText, 16, theme.text, true), 2);
+        title.setIncludeFontPadding(true);
+        title.setLineSpacing(Ui.dp(this, 1), 1f);
         title.setPadding(0, 0, 0, Ui.dp(this, 4));
         titleRow.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         boolean favorite = item.optBoolean("is_favorite", false);
         TextView star = Ui.iconButton(this, theme, favorite ? "★" : "☆",
-                favorite ? "Unstar" : "Star", v -> {
+                (favorite ? "Unstar " : "Star ") + titleText, v -> {
+                    if (!selected.isEmpty()) {
+                        toggleSelected(id);
+                        return;
+                    }
                     JSONObject stored = LocalDb.get(this).item(id);
                     if (stored != null) {
                         try {
@@ -879,27 +1196,32 @@ public class MainActivity extends Activity
                             // A boolean cannot fail to serialise.
                         }
                         LocalDb.get(this).update(id, stored);
-                        Store.clearOverlay(this, id);
+                        // Only the star was written; overlay title/DOI/
+                        // reading/tags must survive (audit B10).
+                        Store.clearOverlayFields(this, id, "is_favorite");
                     }
                     loadData();
                     renderAll();
                 });
         star.setTextColor(favorite ? theme.accent : theme.textFaint);
+        Ui.markSelected(star, favorite, favorite ? "selected" : "not selected");
         titleRow.addView(star);
         card.addView(titleRow);
 
-        String meta = Ui.join(" · ",
-                Ui.str(item, "creators"),
-                item.isNull("year") ? "" : String.valueOf(item.optInt("year")),
-                Ui.typeLabel(Ui.str(item, "item_type")));
-        if (!meta.isEmpty()) {
-            card.addView(Ui.oneLine(Ui.text(this, meta, 13, theme.textMuted, false), 1),
-                    Ui.stacked(this, 4));
+        String creators = Ui.str(item, "creators");
+        if (!creators.isEmpty()) {
+            card.addView(Ui.oneLine(Ui.text(this, creators, 13,
+                    theme.textMuted, false), 2), Ui.stacked(this, 4));
         }
-        String venue = Ui.str(item, "container_title");
-        if (!venue.isEmpty()) {
-            card.addView(Ui.oneLine(Ui.text(this, venue, 13, theme.textFaint, false), 1),
-                    Ui.stacked(this, 2));
+        String meta = Ui.join(" · ",
+                item.isNull("year") ? "" : String.valueOf(item.optInt("year")),
+                Ui.typeLabel(Ui.str(item, "item_type")),
+                Ui.str(item, "container_title"));
+        if (!meta.isEmpty()) {
+            // Year and type lead the line, so they remain visible even when
+            // a long venue has to be ellipsised.
+            card.addView(Ui.oneLine(Ui.text(this, meta, 13,
+                    theme.textFaint, false), 1), Ui.stacked(this, 2));
         }
 
         LinearLayout bottom = new LinearLayout(this);
@@ -912,8 +1234,13 @@ public class MainActivity extends Activity
         JSONArray tagArray = Ui.array(item, "tags");
         for (int i = 0; i < tagArray.length(); i++) {
             String tag = tagArray.optString(i);
-            TextView pill = Ui.tagPill(this, theme, tag,
-                    v -> setScope("tag", tag, "#" + tag));
+            TextView pill = Ui.tagPill(this, theme, tag, v -> {
+                if (!selected.isEmpty()) {
+                    toggleSelected(id);
+                } else {
+                    setScope("tag", tag, "#" + tag);
+                }
+            });
             LinearLayout.LayoutParams pillParams = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -927,7 +1254,7 @@ public class MainActivity extends Activity
         int priority = item.optInt("priority", 0);
         String reading = priority > 0 ? status + " · P" + priority : status;
         TextView readingView = Ui.oneLine(Ui.text(this, reading, 12,
-                "read".equalsIgnoreCase(status) ? theme.textFaint : theme.tagText,
+                "Read".equalsIgnoreCase(status) ? theme.textFaint : theme.tagText,
                 false), 1);
         readingView.setPadding(Ui.dp(this, 8), 0, 0, 0);
         bottom.addView(readingView);
@@ -1009,6 +1336,9 @@ public class MainActivity extends Activity
         renderDrawer();
         drawerLayer.setVisibility(View.VISIBLE);
         drawerOpen = true;
+        if (root != null) {
+            root.setDrawerOpen(true);
+        }
     }
 
     private void closeDrawer() {
@@ -1016,6 +1346,20 @@ public class MainActivity extends Activity
             drawerLayer.setVisibility(View.GONE);
         }
         drawerOpen = false;
+        if (root != null) {
+            root.setDrawerOpen(false);
+        }
+    }
+
+    private void togglePermanentDrawer() {
+        permanentDrawerVisible = !permanentDrawerVisible;
+        if (drawerScroll != null) {
+            drawerScroll.setVisibility(permanentDrawerVisible
+                    ? View.VISIBLE : View.GONE);
+        }
+        if (root != null) {
+            root.setDrawerOpen(false);
+        }
     }
 
     private int countWhere(String kind) {
@@ -1088,24 +1432,11 @@ public class MainActivity extends Activity
                 String.valueOf(countWhere("queue")),
                 "queue".equals(scopeKind),
                 v -> setScope("queue", "", "Reading Queue")), Ui.stacked(this, 2));
-        drawerColumn.addView(drawerRow("🗑", "Trash",
+        drawerColumn.addView(drawerRow("⌫", "Trash",
                 String.valueOf(trashItems.size()),
                 "trash".equals(scopeKind),
                 v -> setScope("trash", "", "Trash")), Ui.stacked(this, 2));
-        int duplicates = 0;
-        Map<String, Integer> doiCounts = new HashMap<>();
-        for (JSONObject item : items) {
-            String doi = Ui.str(item, "doi").toLowerCase(Locale.ROOT);
-            if (!doi.isEmpty()) {
-                Integer count = doiCounts.get(doi);
-                doiCounts.put(doi, count == null ? 1 : count + 1);
-            }
-        }
-        for (int count : doiCounts.values()) {
-            if (count > 1) {
-                duplicates += count;
-            }
-        }
+        int duplicates = duplicateIds(items).size();
         drawerColumn.addView(drawerRow("▦", "Duplicates",
                 duplicates == 0 ? "—" : String.valueOf(duplicates),
                 "duplicates".equals(scopeKind),
@@ -1131,14 +1462,14 @@ public class MainActivity extends Activity
             }
             drawerColumn.addView(drawerRow("›", name, String.valueOf(count),
                     "collection".equals(scopeKind) && name.equals(scopeId),
-                    v -> setScope("collection", name, name)), Ui.stacked(this, 2));
+                    v -> setScope("collection", name, name),
+                    v -> { showCollectionActions(name); return true; }), Ui.stacked(this, 2));
         }
 
         drawerColumn.addView(sectionHeader("SAVED SEARCHES", v ->
                 Dialogs.prompt(this, theme, "Save search", "Search name",
                         "Save", name -> {
-                            Store.addSavedSearch(this, name,
-                                    query.isEmpty() ? name : query);
+                            Store.addSavedSearch(this, name, query);
                             renderDrawer();
                         })), Ui.stacked(this, 20));
         JSONArray searches = Store.savedSearches(this);
@@ -1154,7 +1485,8 @@ public class MainActivity extends Activity
             String name = search.optString("name");
             drawerColumn.addView(drawerRow("◎", name, "",
                     "saved_search".equals(scopeKind) && name.equals(scopeId),
-                    v -> setScope("saved_search", name, name)), Ui.stacked(this, 2));
+                    v -> setScope("saved_search", name, name),
+                    v -> { showSavedSearchActions(name); return true; }), Ui.stacked(this, 2));
         }
 
         drawerColumn.addView(sectionHeader("FEEDS", v -> Ui.toast(this,
@@ -1166,21 +1498,32 @@ public class MainActivity extends Activity
         drawerColumn.addView(Ui.sectionLabel(this, theme, "TAGS"),
                 Ui.stacked(this, 20));
         Map<String, Integer> tagCounts = new HashMap<>();
+        Map<String, String> tagDisplayNames = new HashMap<>();
         for (JSONObject item : items) {
+            Set<String> perPaper = new HashSet<>();
             JSONArray tags = Ui.array(item, "tags");
             for (int i = 0; i < tags.length(); i++) {
                 String tag = tags.optString(i);
-                Integer count = tagCounts.get(tag);
-                tagCounts.put(tag, count == null ? 1 : count + 1);
+                String key = fold(tag).trim();
+                if (key.isEmpty() || !perPaper.add(key)) {
+                    continue;
+                }
+                Integer count = tagCounts.get(key);
+                tagCounts.put(key, count == null ? 1 : count + 1);
+                if (!tagDisplayNames.containsKey(key)) {
+                    tagDisplayNames.put(key, tag);
+                }
             }
         }
         if (tagCounts.isEmpty()) {
             drawerColumn.addView(drawerNote("No tags yet."), Ui.stacked(this, 6));
         } else {
             Ui.FlowLayout tagFlow = new Ui.FlowLayout(this);
-            List<String> tagNames = new ArrayList<>(tagCounts.keySet());
-            Collections.sort(tagNames, String.CASE_INSENSITIVE_ORDER);
-            for (String tag : tagNames) {
+            List<String> tagKeys = new ArrayList<>(tagCounts.keySet());
+            Collections.sort(tagKeys, (a, b) ->
+                    tagDisplayNames.get(a).compareToIgnoreCase(tagDisplayNames.get(b)));
+            for (String key : tagKeys) {
+                String tag = tagDisplayNames.get(key);
                 tagFlow.addView(Ui.tagPill(this, theme, tag,
                         v -> setScope("tag", tag, "#" + tag)));
             }
@@ -1196,7 +1539,7 @@ public class MainActivity extends Activity
                 Ui.dp(this, 14), Ui.dp(this, 12));
         group.setMinimumHeight(Ui.dp(this, 48));
         group.addView(Ui.text(this, "Not set up", 15, theme.text, true));
-        group.addView(Ui.text(this, "Open Sync to join a group", 13,
+        group.addView(Ui.text(this, "Sync is not available yet on this device", 13,
                 theme.textMuted, false), Ui.stacked(this, 3));
         group.setClickable(true);
         group.setOnClickListener(v -> {
@@ -1223,6 +1566,73 @@ public class MainActivity extends Activity
         drawerColumn.addView(footer, Ui.stacked(this, 24));
     }
 
+    private void showCollectionActions(String name) {
+        showDrawerItemActions("Collection", name, true);
+    }
+
+    private void showSavedSearchActions(String name) {
+        showDrawerItemActions("Saved search", name, false);
+    }
+
+    private void showDrawerItemActions(String kind, String name, boolean collection) {
+        LinearLayout column = Ui.panelColumn(this);
+        column.addView(Ui.text(this, kind, 19, theme.text, true));
+        column.addView(Ui.text(this, name, 14, theme.textMuted, false),
+                Ui.stacked(this, 6));
+        Ui.FlowLayout buttons = new Ui.FlowLayout(this);
+        column.addView(buttons, Ui.stacked(this, 14));
+        android.app.Dialog dialog = Ui.showPanel(this, theme, column);
+        buttons.addView(Ui.button(this, theme, "Cancel", v -> dialog.dismiss()));
+        buttons.addView(Ui.button(this, theme, "Rename", v -> {
+            dialog.dismiss();
+            Dialogs.prompt(this, theme, "Rename " + kind.toLowerCase(Locale.ROOT),
+                    kind + " name", "Rename", name, value -> {
+                        boolean renamed = collection
+                                ? Store.renameCollection(this, name, value)
+                                : Store.renameSavedSearch(this, name, value);
+                        if (!renamed) {
+                            Ui.toast(this, "Could not rename " + kind.toLowerCase(Locale.ROOT)
+                                    + ". The name may already be in use.");
+                            return;
+                        }
+                        if ((collection && "collection".equals(scopeKind)
+                                || !collection && "saved_search".equals(scopeKind))
+                                && name.equals(scopeId)) {
+                            scopeId = value;
+                            scopeTitle = value;
+                        }
+                        loadData();
+                        renderAll();
+                        Ui.toast(this, kind + " renamed.");
+                    });
+        }));
+        buttons.addView(Ui.destructiveButton(this, theme, "Delete", v -> {
+            dialog.dismiss();
+            Dialogs.confirm(this, theme, "Delete " + kind.toLowerCase(Locale.ROOT) + "?",
+                    collection
+                            ? "The collection will be removed from papers. The papers themselves are not deleted."
+                            : "The saved search will be removed. The papers themselves are not deleted.",
+                    "Delete", () -> {
+                        boolean deleted = collection
+                                ? Store.deleteCollection(this, name)
+                                : Store.deleteSavedSearch(this, name);
+                        if (!deleted) {
+                            Ui.toast(this, "Could not delete " + kind.toLowerCase(Locale.ROOT) + ".");
+                            return;
+                        }
+                        loadData();
+                        if ((collection && "collection".equals(scopeKind)
+                                || !collection && "saved_search".equals(scopeKind))
+                                && name.equals(scopeId)) {
+                            onLibrary();
+                        } else {
+                            renderAll();
+                        }
+                        Ui.toast(this, kind + " deleted; papers were kept.");
+                    });
+        }));
+    }
+
     private View sectionHeader(String label, View.OnClickListener onPlus) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -1241,6 +1651,12 @@ public class MainActivity extends Activity
 
     private View drawerRow(String icon, String label, String count, boolean isSelected,
                            View.OnClickListener onClick) {
+        return drawerRow(icon, label, count, isSelected, onClick, null);
+    }
+
+    private View drawerRow(String icon, String label, String count, boolean isSelected,
+                           View.OnClickListener onClick,
+                           View.OnLongClickListener onLongClick) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1263,8 +1679,15 @@ public class MainActivity extends Activity
         if (!count.isEmpty()) {
             row.addView(Ui.text(this, count, 13, theme.textFaint, false));
         }
+        String description = label + (count.isEmpty() ? "" : " (" + count + ")")
+                + (isSelected ? ", selected" : ", not selected");
+        row.setContentDescription(description);
+        Ui.markSelected(row, isSelected, isSelected ? "selected" : "not selected");
         row.setClickable(true);
         row.setOnClickListener(onClick);
+        if (onLongClick != null) {
+            row.setOnLongClickListener(onLongClick);
+        }
         return row;
     }
 
@@ -1286,6 +1709,16 @@ public class MainActivity extends Activity
             return;
         }
         JSONObject merged = Store.applyLocal(this, item);
+        if (merged.optBoolean("deleted", false)) {
+            detailPane.addView(Ui.text(this, Ui.str(merged, "title") + " is in Trash.",
+                    18, theme.text, true), Ui.stacked(this, 10));
+            detailPane.addView(Ui.text(this,
+                    "Restore it from Trash before opening its details.", 14,
+                    theme.textMuted, false), Ui.stacked(this, 10));
+            detailPane.addView(Ui.button(this, theme, "Open Trash",
+                    v -> setScope("trash", "", "Trash")), Ui.stacked(this, 10));
+            return;
+        }
         detailPane.addView(Ui.text(this, Ui.str(merged, "title"), 18,
                 theme.text, true), Ui.stacked(this, 10));
         String meta = Ui.join(" · ", Ui.str(merged, "creators"),
@@ -1309,7 +1742,9 @@ public class MainActivity extends Activity
 
     @Override
     public void onLogo() {
-        if (drawerOpen) {
+        if (permanentDrawer()) {
+            togglePermanentDrawer();
+        } else if (drawerOpen) {
             closeDrawer();
         } else {
             openDrawer();
@@ -1350,12 +1785,7 @@ public class MainActivity extends Activity
     public void onSearch() {
         searchActive = true;
         renderAll();
-        searchBox.requestFocus();
-        InputMethodManager keyboard = (InputMethodManager)
-                getSystemService(INPUT_METHOD_SERVICE);
-        if (keyboard != null) {
-            keyboard.showSoftInput(searchBox, InputMethodManager.SHOW_IMPLICIT);
-        }
+        focusSearch();
     }
 
     @Override
@@ -1363,15 +1793,15 @@ public class MainActivity extends Activity
         closeDrawer();
         searchActive = false;
         query = "";
-        if (searchBox != null) {
-            searchBox.setText("");
+        setSearchBoxTextSilently("");
+        if (searchHandler != null) {
+            searchHandler.removeCallbacksAndMessages(null);
         }
         setScope("all", "", "Library");
     }
 
     @Override
     public void onQueue() {
-        searchActive = false;
         setScope("queue", "", "Reading Queue");
     }
 
@@ -1395,11 +1825,15 @@ public class MainActivity extends Activity
         scopeTitle = "Library";
         query = "";
         searchActive = false;
-        if (searchBox != null) {
-            searchBox.setText("");
+        setSearchBoxTextSilently("");
+        if (searchHandler != null) {
+            searchHandler.removeCallbacksAndMessages(null);
         }
-        if (id != null && !id.isEmpty()) {
+        if (id != null && !id.isEmpty() && widePanes()) {
             Store.setSelectedId(this, id);
+        } else {
+            // A phone card must not retain a stale accent highlight after add.
+            Store.setSelectedId(this, "");
         }
         loadData();
         renderAll();
@@ -1446,31 +1880,55 @@ public class MainActivity extends Activity
             return;
         }
         Uri uri = data.getData();
-        try (InputStream in = getContentResolver().openInputStream(uri);
-             ByteArrayOutputStream buffer = new ByteArrayOutputStream()) {
-            if (in == null) {
-                throw new java.io.IOException("Could not open the file.");
-            }
-            byte[] chunk = new byte[8192];
-            int read;
-            while ((read = in.read(chunk)) > 0) {
-                buffer.write(chunk, 0, read);
-                if (buffer.size() > 16 * 1024 * 1024) {
-                    throw new java.io.IOException("That file is larger than 16 MB.");
+        importExecutor.execute(() -> {
+            List<Map<String, String>> skipped = new ArrayList<>();
+            try (InputStream in = getContentResolver().openInputStream(uri);
+                 ByteArrayOutputStream buffer = new ByteArrayOutputStream()) {
+                if (in == null) {
+                    throw new java.io.IOException("Could not open the file.");
                 }
+                byte[] chunk = new byte[8192];
+                int read;
+                while ((read = in.read(chunk)) > 0) {
+                    buffer.write(chunk, 0, read);
+                    if (buffer.size() > 16 * 1024 * 1024) {
+                        throw new java.io.IOException("That file is larger than 16 MB.");
+                    }
+                }
+                int added = Dialogs.importText(this,
+                        buffer.toString(StandardCharsets.UTF_8.name()), skipped);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    showImportResult(added, skipped.size());
+                });
+            } catch (Exception e) {
+                String message = Ui.errorMessage(e);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        Ui.toast(MainActivity.this, "Import failed: " + message);
+                    }
+                });
             }
-            int added = Dialogs.importText(this,
-                    buffer.toString(StandardCharsets.UTF_8.name()));
-            if (added == 0) {
-                Ui.toast(this, "No BibTeX/RIS entries with a title found — "
-                        + "nothing was imported.");
-            } else {
-                Ui.toast(this, "Imported " + added
-                        + (added == 1 ? " paper." : " papers."));
-                manualAdded("");
-            }
-        } catch (Exception e) {
-            Ui.toast(this, "Import failed: " + e.getMessage());
+        });
+    }
+
+    private void showImportResult(int added, int skipped) {
+        if (added == 0 && skipped == 0) {
+            Ui.toast(this, "No BibTeX/RIS entries with a title found — "
+                    + "nothing was imported.");
+            return;
+        }
+        String message = "Imported " + added
+                + (added == 1 ? " paper" : " papers");
+        if (skipped > 0) {
+            message += ", skipped " + skipped + " duplicate"
+                    + (skipped == 1 ? "" : "s");
+        }
+        Ui.toast(this, message + ".");
+        if (added > 0) {
+            manualAdded("");
         }
     }
 }

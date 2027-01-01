@@ -10,8 +10,6 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
-import android.view.Gravity;
-import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -42,11 +40,13 @@ public final class Updates {
     private static final String PREFS = "scholara";
     private static final String KEY_AUTO_CHECK = "auto_check_updates";
     private static final String KEY_LAST_CHECK = "last_update_check_ms";
+    private static final long AUTO_CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L;
+    private static final long MAX_DOWNLOAD_BYTES = 300L * 1024L * 1024L;
     private static final ExecutorService EXECUTOR =
             Executors.newSingleThreadExecutor();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    /** Auto-check runs at most once per process. */
-    private static boolean autoChecked = false;
+    /** Auto-check runs at most once per process after a successful check. */
+    private static volatile boolean autoChecked = false;
 
     public static boolean autoCheckEnabled(Context context) {
         return prefs(context).getBoolean(KEY_AUTO_CHECK, true);
@@ -65,9 +65,26 @@ public final class Updates {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
+    private static boolean activityGone(Activity activity) {
+        return activity.isFinishing() || activity.isDestroyed();
+    }
+
+    private static void dismissSafely(Dialog dialog) {
+        try {
+            if (dialog.isShowing()) {
+                dialog.dismiss();
+            }
+        } catch (IllegalArgumentException ignored) {
+            // The activity may already have torn down its window.
+        }
+    }
+
     /** Launch-time check: silent unless a newer release exists. */
     public static void autoCheck(Activity activity, Theme theme) {
-        if (autoChecked || !autoCheckEnabled(activity)) {
+        long now = System.currentTimeMillis();
+        long last = lastCheckMs(activity);
+        if (autoChecked || !autoCheckEnabled(activity)
+                || (last > 0 && now - last < AUTO_CHECK_INTERVAL_MS)) {
             return;
         }
         autoChecked = true;
@@ -85,13 +102,14 @@ public final class Updates {
         EXECUTOR.execute(() -> {
             try {
                 String body = Metadata.httpGet(MobileLogic.RELEASES_API_URL);
+                MobileLogic.ReleaseInfo newer =
+                        MobileLogic.newerRelease(body, Theme.VERSION);
+                // A failed request or parse must remain eligible next launch.
                 prefs(activity).edit()
                         .putLong(KEY_LAST_CHECK, System.currentTimeMillis())
                         .apply();
-                MobileLogic.ReleaseInfo newer =
-                        MobileLogic.newerRelease(body, Theme.VERSION);
                 MAIN.post(() -> {
-                    if (activity.isFinishing()) {
+                    if (activityGone(activity)) {
                         return;
                     }
                     if (newer != null) {
@@ -102,10 +120,16 @@ public final class Updates {
                     }
                 });
             } catch (Exception e) {
-                if (manual) {
-                    MAIN.post(() -> Ui.toast(activity,
-                            "Could not check for updates — check the "
-                                    + "connection and try again."));
+                if (!manual) {
+                    autoChecked = false;
+                } else {
+                    MAIN.post(() -> {
+                        if (activityGone(activity)) {
+                            return;
+                        }
+                        Ui.toastError(activity,
+                                "Could not check for updates — ", e);
+                    });
                 }
             }
         });
@@ -134,9 +158,7 @@ public final class Updates {
                     false), Ui.stacked(activity, 10));
         }
 
-        LinearLayout buttons = new LinearLayout(activity);
-        buttons.setOrientation(LinearLayout.HORIZONTAL);
-        buttons.setGravity(Gravity.END);
+        Ui.FlowLayout buttons = new Ui.FlowLayout(activity);
         column.addView(buttons, Ui.stacked(activity, 16));
 
         Dialog dialog = Ui.showPanel(activity, theme, column);
@@ -146,13 +168,13 @@ public final class Updates {
             dialog.dismiss();
             Dialogs.openUrl(activity, release.htmlUrl.isEmpty()
                     ? MobileLogic.RELEASES_PAGE_URL : release.htmlUrl);
-        }), Ui.wrap(activity, 8, 0));
+        }));
         if (!release.apkUrl.isEmpty()) {
             buttons.addView(Ui.button(activity, theme, "Update", true, false,
                     v -> {
                         dialog.dismiss();
                         downloadAndInstall(activity, theme, release);
-                    }), Ui.wrap(activity, 8, 0));
+                    }));
         }
     }
 
@@ -162,10 +184,25 @@ public final class Updates {
      * is missing, explain and open the system setting; the verified
      * file stays cached so tapping Update again installs at once.
      */
+    private static String apkFileName(String version) {
+        String safe = version == null ? "" : version.replaceAll(
+                "[^A-Za-z0-9._-]", "-");
+        // ApkProvider rejects dot-dot path components; keep normal versions
+        // readable while making unusual tags safe for the provider too.
+        safe = safe.replaceAll("\\.{2,}", "-");
+        while (safe.endsWith(".")) {
+            safe = safe.substring(0, safe.length() - 1);
+        }
+        if (safe.isEmpty()) {
+            safe = "unknown";
+        }
+        return "scholara-" + safe + ".apk";
+    }
+
     private static void downloadAndInstall(Activity activity, Theme theme,
                                            MobileLogic.ReleaseInfo release) {
         File dir = new File(activity.getCacheDir(), "updates");
-        File apk = new File(dir, "scholara-" + release.version() + ".apk");
+        File apk = new File(dir, apkFileName(release.version()));
 
         LinearLayout column = Ui.panelColumn(activity);
         column.addView(Ui.text(activity, "Downloading update", 19,
@@ -178,23 +215,38 @@ public final class Updates {
 
         EXECUTOR.execute(() -> {
             try {
+                if (apk.exists() && release.apkSize > 0
+                        && apk.length() != release.apkSize && !apk.delete()) {
+                    throw new IllegalStateException("cannot remove stale cached APK");
+                }
                 if (!apk.isFile() || (release.apkSize > 0
                         && apk.length() != release.apkSize)) {
-                    download(release, apk, percent -> MAIN.post(() ->
-                            status.setText(percent >= 0
-                                    ? "Downloading… " + percent + "%"
-                                    : "Downloading…")));
+                    download(release, apk, percent -> MAIN.post(() -> {
+                        if (activityGone(activity)) {
+                            return;
+                        }
+                        status.setText(percent >= 0
+                                ? "Downloading… " + percent + "%"
+                                : "Downloading…");
+                    }));
                 }
                 verify(release, apk);
                 MAIN.post(() -> {
-                    progress.dismiss();
+                    if (activityGone(activity)) {
+                        dismissSafely(progress);
+                        return;
+                    }
+                    dismissSafely(progress);
                     install(activity, theme, apk);
                 });
             } catch (Exception e) {
                 MAIN.post(() -> {
-                    progress.dismiss();
-                    Ui.toast(activity, "Update download failed: "
-                            + e.getMessage());
+                    if (activityGone(activity)) {
+                        dismissSafely(progress);
+                        return;
+                    }
+                    dismissSafely(progress);
+                    Ui.toastError(activity, "Update download failed: ", e);
                 });
             }
         });
@@ -204,81 +256,111 @@ public final class Updates {
                                  java.util.function.IntConsumer onPercent)
             throws Exception {
         File parent = apk.getParentFile();
-        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+        if (parent == null) {
+            throw new IllegalStateException("missing cache folder");
+        }
+        if (!parent.isDirectory() && !parent.mkdirs()) {
             throw new IllegalStateException("cannot create cache folder");
         }
         File partial = new File(parent, apk.getName() + ".part");
-        HttpURLConnection connection =
-                (HttpURLConnection) new URL(release.apkUrl).openConnection();
-        connection.setRequestProperty("User-Agent", Metadata.userAgent());
-        connection.setConnectTimeout(15000);
-        connection.setReadTimeout(60000);
-        connection.setInstanceFollowRedirects(true);
-        int status = connection.getResponseCode();
-        if (status < 200 || status >= 300) {
-            connection.disconnect();
-            throw new IllegalStateException("server answered HTTP " + status);
-        }
-        long total = release.apkSize > 0
-                ? release.apkSize : connection.getContentLengthLong();
-        long done = 0;
-        int lastPercent = -1;
-        try (InputStream in = connection.getInputStream();
-             FileOutputStream out = new FileOutputStream(partial)) {
-            byte[] buffer = new byte[65536];
-            int read;
-            while ((read = in.read(buffer)) > 0) {
-                out.write(buffer, 0, read);
-                done += read;
-                if (total > 0) {
-                    int percent = (int) (done * 100 / total);
-                    if (percent != lastPercent) {
-                        lastPercent = percent;
-                        onPercent.accept(percent);
+        HttpURLConnection connection = null;
+        try {
+            connection = (HttpURLConnection) new URL(release.apkUrl).openConnection();
+            connection.setRequestProperty("User-Agent", Metadata.userAgent());
+            connection.setConnectTimeout(15000);
+            connection.setReadTimeout(60000);
+            connection.setInstanceFollowRedirects(true);
+            int status = connection.getResponseCode();
+            if (status < 200 || status >= 300) {
+                throw new IllegalStateException("server answered HTTP " + status);
+            }
+            long total = release.apkSize > 0
+                    ? release.apkSize : connection.getContentLengthLong();
+            long cap = release.apkSize > 0
+                    ? Math.min(release.apkSize, MAX_DOWNLOAD_BYTES)
+                    : MAX_DOWNLOAD_BYTES;
+            long done = 0;
+            int lastPercent = -1;
+            try (InputStream in = connection.getInputStream();
+                 FileOutputStream out = new FileOutputStream(partial)) {
+                byte[] buffer = new byte[65536];
+                int read;
+                while ((read = in.read(buffer)) > 0) {
+                    done += read;
+                    if (done > cap) {
+                        throw new IllegalStateException("download exceeds size limit");
+                    }
+                    out.write(buffer, 0, read);
+                    if (total > 0) {
+                        int percent = (int) Math.min(100,
+                                Math.max(0, done * 100 / total));
+                        if (percent != lastPercent) {
+                            lastPercent = percent;
+                            onPercent.accept(percent);
+                        }
                     }
                 }
             }
+            if (apk.exists() && !apk.delete()) {
+                throw new IllegalStateException("cannot replace cached APK");
+            }
+            if (!partial.renameTo(apk)) {
+                throw new IllegalStateException("cannot finish download");
+            }
+        } catch (Exception e) {
+            if (partial.exists() && !partial.delete()) {
+                e.addSuppressed(new IllegalStateException("cannot delete partial download"));
+            }
+            throw e;
         } finally {
-            connection.disconnect();
-        }
-        if (apk.exists() && !apk.delete()) {
-            throw new IllegalStateException("cannot replace cached APK");
-        }
-        if (!partial.renameTo(apk)) {
-            throw new IllegalStateException("cannot finish download");
+            if (connection != null) {
+                connection.disconnect();
+            }
         }
     }
 
     private static void verify(MobileLogic.ReleaseInfo release, File apk)
             throws Exception {
-        if (release.apkSize > 0 && apk.length() != release.apkSize) {
-            throw new IllegalStateException("downloaded size " + apk.length()
-                    + " does not match the release (" + release.apkSize
-                    + "); not installing.");
-        }
-        String digest = release.apkDigest;
-        if (digest != null && digest.startsWith("sha256:")) {
-            String expected = digest.substring("sha256:".length()).trim();
-            MessageDigest sha = MessageDigest.getInstance("SHA-256");
-            try (InputStream in = new FileInputStream(apk)) {
-                byte[] buffer = new byte[65536];
-                int read;
-                while ((read = in.read(buffer)) > 0) {
-                    sha.update(buffer, 0, read);
+        try {
+            if (release.apkSize > 0 && apk.length() != release.apkSize) {
+                throw new IllegalStateException("downloaded size " + apk.length()
+                        + " does not match the release (" + release.apkSize
+                        + "); not installing.");
+            }
+            String digest = release.apkDigest;
+            if (digest != null && digest.startsWith("sha256:")) {
+                String expected = digest.substring("sha256:".length()).trim();
+                MessageDigest sha = MessageDigest.getInstance("SHA-256");
+                try (InputStream in = new FileInputStream(apk)) {
+                    byte[] buffer = new byte[65536];
+                    int read;
+                    while ((read = in.read(buffer)) > 0) {
+                        sha.update(buffer, 0, read);
+                    }
+                }
+                StringBuilder actual = new StringBuilder();
+                for (byte b : sha.digest()) {
+                    actual.append(String.format("%02x", b));
+                }
+                if (!expected.equalsIgnoreCase(actual.toString())) {
+                    throw new IllegalStateException(
+                            "checksum mismatch; not installing.");
                 }
             }
-            StringBuilder actual = new StringBuilder();
-            for (byte b : sha.digest()) {
-                actual.append(String.format("%02x", b));
+        } catch (Exception e) {
+            // A bad cached file must not poison every later Update tap.
+            if (apk.exists() && !apk.delete()) {
+                e.addSuppressed(new IllegalStateException(
+                        "cannot delete invalid cached APK"));
             }
-            if (!expected.equalsIgnoreCase(actual.toString())) {
-                throw new IllegalStateException(
-                        "checksum mismatch; not installing.");
-            }
+            throw e;
         }
     }
 
     private static void install(Activity activity, Theme theme, File apk) {
+        if (activityGone(activity)) {
+            return;
+        }
         if (Build.VERSION.SDK_INT >= 26
                 && !activity.getPackageManager().canRequestPackageInstalls()) {
             Dialogs.confirm(activity, theme, "Allow installs from Scholara?",
@@ -287,15 +369,20 @@ public final class Updates {
                             + "setting, allow it, then tap Update again — "
                             + "the verified download is kept.",
                     "Open settings", () -> {
+                        if (activityGone(activity)) {
+                            return;
+                        }
                         Intent intent = new Intent(
                                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                                 Uri.parse("package:" + activity.getPackageName()));
                         try {
                             activity.startActivity(intent);
                         } catch (Exception e) {
-                            Ui.toast(activity,
-                                    "Open Settings → Apps → Scholara → "
-                                            + "Install unknown apps.");
+                            if (!activityGone(activity)) {
+                                Ui.toastError(activity,
+                                        "Open Settings → Apps → Scholara → "
+                                                + "Install unknown apps. ", e);
+                            }
                         }
                     });
             return;
@@ -309,7 +396,9 @@ public final class Updates {
         try {
             activity.startActivity(intent);
         } catch (Exception e) {
-            Ui.toast(activity, "No installer found for the update APK.");
+            if (!activityGone(activity)) {
+                Ui.toastError(activity, "No installer found for the update APK. ", e);
+            }
         }
     }
 }
