@@ -11,6 +11,7 @@
 
 pub mod backup;
 pub mod settings_file;
+pub mod update;
 
 use scholara_db::{DbError, LibraryDb};
 // The importer trait has to be in scope: `import` is a trait method.

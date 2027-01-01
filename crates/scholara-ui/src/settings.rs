@@ -75,25 +75,33 @@ impl Settings {
     }
 }
 
-/// Whether (and how) the app checks for a newer stable release.
+/// Whether the app checks for a newer release.
 ///
 /// Checking is on by default — it is the only network call the app makes
-/// unprompted, and it is one GET to GitHub's releases API. Installing one
-/// is **off** by default: a newer stable release shows a banner the user
-/// acts on, unless they opt into silent installs here.
+/// unprompted, at most one GET to GitHub's releases API per day — and
+/// the toggle in Settings turns it off. Installing is never silent:
+/// a newer release shows a banner ("Update now / Later / Turn off
+/// auto-check") and only the user's click downloads anything. The
+/// shared logic lives in `scholara_core::update`; this struct is the
+/// desktop's typed view of the same `updates` object the CLI reads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateSettings {
-    /// Periodically check for a newer stable release.
+    /// Periodically check for a newer release (at most once a day).
     #[serde(default = "default_true")]
     pub check: bool,
-    /// Install a newer stable release without asking (AppImage only;
-    /// other installs still need the user's click on the download).
+    /// Legacy field from builds that offered silent AppImage installs.
+    /// Kept so old settings files round-trip; never acted on.
     #[serde(default)]
     pub auto_install: bool,
-    /// The newest version the user dismissed; not offered again until a
-    /// different one appears. Empty means nothing dismissed.
+    /// The newest version the user dismissed ("Later"); not offered
+    /// again until a different one appears. Empty means nothing dismissed.
     #[serde(default)]
     pub dismissed_version: String,
+    /// Unix seconds of the last update check (manual or automatic);
+    /// automatic checks run at most once a day. 0 = never checked.
+    /// Absent in older settings files, hence defaulted.
+    #[serde(default)]
+    pub last_check_unix: i64,
 }
 
 impl Default for UpdateSettings {
@@ -102,6 +110,7 @@ impl Default for UpdateSettings {
             check: true,
             auto_install: false,
             dismissed_version: String::new(),
+            last_check_unix: 0,
         }
     }
 }
@@ -302,6 +311,7 @@ mod tests {
                 check: true,
                 auto_install: true,
                 dismissed_version: "v0.1.0".into(),
+                last_check_unix: 1_700_000_000,
             },
             ..Default::default()
         };
@@ -336,10 +346,18 @@ mod tests {
             serde_json::from_str(r#"{"theme":"parchment"}"#).expect("the old file parses");
         assert_eq!(settings.theme, ThemeId::Parchment);
         assert_eq!(settings.group, GroupSettings::default());
-        // …and no `updates` key either: checks on, installs off.
+        // …and no `updates` key either: checks on by default.
         assert_eq!(settings.updates, UpdateSettings::default());
         assert!(settings.updates.check);
-        assert!(!settings.updates.auto_install);
+        assert_eq!(settings.updates.last_check_unix, 0);
+        // An old `updates` object without `last_check_unix` also loads.
+        let old_updates: Settings = serde_json::from_str(
+            r#"{"theme":"ink","updates":{"check":false,"dismissed_version":"v0.1.0-alpha.9"}}"#,
+        )
+        .expect("old updates object parses");
+        assert!(!old_updates.updates.check);
+        assert_eq!(old_updates.updates.dismissed_version, "v0.1.0-alpha.9");
+        assert_eq!(old_updates.updates.last_check_unix, 0);
     }
 
     #[test]

@@ -224,6 +224,18 @@ enum Cmd {
         /// Where to write the backup archive.
         path: PathBuf,
     },
+    /// Check for a newer Scholara release on GitHub, and update this
+    /// CLI in place (with a backup of the old binary) after asking.
+    /// `update --check` only reports; `update` asks first unless
+    /// `--yes` is given. Never touches the library or the daemon.
+    Update {
+        /// Only check and report; download and install nothing.
+        #[arg(long)]
+        check: bool,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Colour themes: the built-ins (Midnight, Parchment, Ink) and your
     /// custom themes, in the settings file the desktop app uses.
     /// `theme list`, `theme apply <name>`, `theme import <file>`,
@@ -1291,6 +1303,107 @@ async fn connect_daemon(sock: &Path, db: &Path) -> Result<scholara_ipc::Client, 
     }
 }
 
+/// `scholara update [--check] [--yes]`.
+///
+/// Shared checker: `scholara_core::update` (same code as the desktop
+/// app). A check records `last_check_unix` in settings.json so the
+/// desktop's once-a-day automatic check stays honest. Installing
+/// downloads the CLI archive for this OS/arch, verifies size/digest,
+/// extracts the `scholara` binary and replaces the running executable
+/// only after consent, keeping a timestamped backup beside it. Any
+/// failure leaves the current binary untouched and says where the
+/// download is. Offline is a plain error, exit 1.
+async fn update_command(ctx: &Ctx, check_only: bool, yes: bool) {
+    use scholara_core::update;
+    let current = env!("CARGO_PKG_VERSION");
+    let platform = update::Platform::current(update::InstallKind::Cli);
+    let settings_path = ctx.settings_path();
+    let result = update::fetch_newest(current, &platform).await;
+    // Record the attempt either way (best effort: a settings write
+    // failure must not fail an update check).
+    let mut prefs = update::load_update_prefs(&settings_path);
+    prefs.last_check_unix = update::now_unix();
+    let _ = update::save_update_prefs(&settings_path, &prefs);
+    let info = match result {
+        Ok(Some(info)) => info,
+        Ok(None) => {
+            println!("scholara {current} — no release found on GitHub yet");
+            return;
+        }
+        Err(e) => {
+            eprintln!("update: {e}");
+            std::process::exit(1);
+        }
+    };
+    if !update::is_newer(&info.tag, current) {
+        println!(
+            "scholara {current} is up to date (latest release: {})",
+            info.tag
+        );
+        return;
+    }
+    println!("Update available: {} (you have {current})", info.tag);
+    println!("Release: {}", info.page_url);
+    let Some(asset) = info.asset() else {
+        println!("No CLI download for this platform in that release — see the release page.");
+        return;
+    };
+    println!("Download: {} ({} bytes)", asset.name, asset.size);
+    if check_only {
+        println!("Run `scholara update` to install it.");
+        return;
+    }
+    if !yes {
+        use std::io::Write;
+        print!("Download and replace this scholara binary (a backup is kept)? [y/N] ");
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer).is_err()
+            || !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
+        {
+            println!("Not updating.");
+            return;
+        }
+    }
+    let dir = update::downloads_dir();
+    let archive = match update::download_asset(&asset, &dir).await {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("update: {e}");
+            std::process::exit(1);
+        }
+    };
+    println!("Downloaded and verified: {}", archive.display());
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("update: cannot locate the running binary: {e}");
+            println!("{}", update::install_instructions(&platform, &archive));
+            std::process::exit(1);
+        }
+    };
+    let staged = match update::extract_cli_binary(&archive, &dir) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("update: {e}");
+            println!("{}", update::install_instructions(&platform, &archive));
+            std::process::exit(1);
+        }
+    };
+    match update::replace_with_backup(&staged, &exe) {
+        Ok(backup) => {
+            println!("Updated {} -> {}", current, info.tag);
+            println!("Previous binary kept at {}", backup.display());
+            println!("Restart scholara-d if it is running, so the daemon matches.");
+        }
+        Err(e) => {
+            eprintln!("update: {e}");
+            println!("{}", update::install_instructions(&platform, &archive));
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     // Windows gives the main thread a 1 MiB stack; the CLI dispatch +
     // engine call chain (add-by-identifier, PDF identification, sync)
@@ -1757,6 +1870,9 @@ async fn run() {
         }
         Cmd::Theme { action } => {
             theme_command(&ctx, action);
+        }
+        Cmd::Update { check, yes } => {
+            update_command(&ctx, check, yes).await;
         }
         Cmd::DeletePermanent { id } => {
             let mut writer = open_writer(&ctx).await;
