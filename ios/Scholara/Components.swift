@@ -31,6 +31,54 @@ struct LogoBadge: View {
     }
 }
 
+/// The update mark: a download arrow into a tray, drawn with the
+/// same 2-unit stroke as the desktop Lucide-style icon set (no
+/// emoji, no font glyph), in an accent-tinted badge. Used by the
+/// Settings update row; Android draws the identical mark.
+struct DownloadBadge: View {
+    let palette: Palette
+    var size: CGFloat = 40
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 10)
+                .fill(palette.tagBg)
+            Canvas { context, canvasSize in
+                let side = min(canvasSize.width, canvasSize.height)
+                let inset = side * 0.24
+                let u = (side - 2 * inset) / 24
+                func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                    CGPoint(x: inset + x * u, y: inset + y * u)
+                }
+                var path = Path()
+                // Tray: M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4
+                path.move(to: point(21, 15))
+                path.addLine(to: point(21, 19))
+                path.addQuadCurve(to: point(19, 21),
+                                  control: point(21, 21))
+                path.addLine(to: point(5, 21))
+                path.addQuadCurve(to: point(3, 19),
+                                  control: point(3, 21))
+                path.addLine(to: point(3, 15))
+                // Arrow head + shaft.
+                path.move(to: point(7, 10))
+                path.addLine(to: point(12, 15))
+                path.addLine(to: point(17, 10))
+                path.move(to: point(12, 15))
+                path.addLine(to: point(12, 3))
+                context.stroke(
+                    path,
+                    with: .color(palette.accent),
+                    style: StrokeStyle(lineWidth: 2 * u,
+                                       lineCap: .round,
+                                       lineJoin: .round))
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityLabel("Automatic updates")
+    }
+}
+
 /// A 48pt icon button (☰, ＋, ⌕, ⋮, ✕…): every glyph the same
 /// 24pt in the same 48pt square, so a row sits on one baseline.
 /// Identical on Android.

@@ -8,7 +8,9 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
+import android.content.res.ColorStateList;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 
 /**
@@ -158,24 +160,50 @@ public class SettingsActivity extends Activity
                 theme.textMuted, false), Ui.stacked(this, 3));
         column.addView(about, Ui.stacked(this, 8));
 
-        // UPDATES
+        // UPDATES — download icon badge + label/description + a
+        // real switch, identical to desktop and iOS.
         column.addView(Ui.sectionLabel(this, theme, "UPDATES"),
                 Ui.stacked(this, 24));
-        boolean autoCheck = Updates.autoCheckEnabled(this);
-        TextView autoToggle = Ui.button(this, theme,
-                "Automatically check for updates: " + (autoCheck ? "On" : "Off"),
-                false, autoCheck, v -> {
-                    boolean next = !Updates.autoCheckEnabled(this);
-                    Updates.setAutoCheckEnabled(this, next);
-                    ((TextView) v).setText("Automatically check for updates: "
-                            + (next ? "On" : "Off"));
-                });
-        autoToggle.setGravity(Gravity.CENTER_VERTICAL);
-        column.addView(autoToggle, Ui.stacked(this, 8));
+        LinearLayout updateRow = new LinearLayout(this);
+        updateRow.setOrientation(LinearLayout.HORIZONTAL);
+        updateRow.setGravity(Gravity.CENTER_VERTICAL);
+        updateRow.setMinimumHeight(Ui.dp(this, 64));
+        updateRow.setBackground(Ui.rounded(this, theme.cardBg, theme.border, 10));
+        updateRow.setPadding(Ui.dp(this, 12), Ui.dp(this, 10),
+                Ui.dp(this, 12), Ui.dp(this, 10));
+        updateRow.addView(Ui.downloadBadge(this, theme, 40),
+                new LinearLayout.LayoutParams(Ui.dp(this, 40), Ui.dp(this, 40)));
+        LinearLayout updateTitles = new LinearLayout(this);
+        updateTitles.setOrientation(LinearLayout.VERTICAL);
+        updateTitles.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 8), 0);
+        updateTitles.addView(Ui.text(this, "Automatic updates", 15,
+                theme.text, true));
+        updateTitles.addView(Ui.text(this,
+                "Check GitHub Releases once a day. Nothing installs "
+                        + "without your click.",
+                13, theme.textMuted, false), Ui.stacked(this, 2));
+        updateRow.addView(updateTitles, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Switch autoSwitch = new Switch(this);
+        autoSwitch.setChecked(Updates.autoCheckEnabled(this));
+        autoSwitch.setContentDescription("Automatic updates");
+        autoSwitch.setThumbTintList(new ColorStateList(
+                new int[][]{{android.R.attr.state_checked}, {}},
+                new int[]{theme.onAccent, theme.textFaint}));
+        autoSwitch.setTrackTintList(new ColorStateList(
+                new int[][]{{android.R.attr.state_checked}, {}},
+                new int[]{theme.accent, theme.buttonBg}));
+        autoSwitch.setOnCheckedChangeListener((button, checked) ->
+                Updates.setAutoCheckEnabled(this, checked));
+        updateRow.addView(autoSwitch);
+        column.addView(updateRow, Ui.stacked(this, 8));
+        long lastCheck = Updates.lastCheckMs(this);
+        String lastChecked = lastCheck > 0
+                ? new java.text.SimpleDateFormat("yyyy-MM-dd",
+                        java.util.Locale.US).format(new java.util.Date(lastCheck))
+                : "never";
         column.addView(Ui.text(this,
-                "When on, Scholara checks GitHub Releases at launch and "
-                        + "asks before downloading anything. Nothing "
-                        + "installs silently.",
+                "Scholara v" + Theme.VERSION + " · Last checked: " + lastChecked,
                 13, theme.textMuted, false), Ui.stacked(this, 8));
         column.addView(Ui.button(this, theme, "Check for updates",
                 v -> Updates.check(this, theme, true)), Ui.stacked(this, 10));

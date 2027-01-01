@@ -3,6 +3,9 @@ package org.scholara.android;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PorterDuff;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -270,6 +273,55 @@ public final class Ui {
             badge.setFocusable(true);
             badge.setOnClickListener(onClick);
         }
+        return badge;
+    }
+
+    /**
+     * The update mark: a download arrow into a tray, drawn with the
+     * same 2-unit stroke as the desktop Lucide-style icon set (no
+     * emoji, no font glyph), in an accent-tinted badge. Used by the
+     * Settings update row and the update-available dialog; iOS draws
+     * the identical mark.
+     */
+    public static FrameLayout downloadBadge(Context context, Theme theme,
+                                            float sizeDp) {
+        FrameLayout badge = new FrameLayout(context);
+        badge.setBackground(rounded(context, theme.tagBg, 0, 10));
+        badge.setContentDescription("Automatic updates");
+        View icon = new View(context) {
+            @Override
+            protected void onDraw(Canvas canvas) {
+                super.onDraw(canvas);
+                float side = Math.min(getWidth(), getHeight());
+                float inset = side * 0.24f;
+                canvas.translate(inset, inset);
+                float u = (side - 2 * inset) / 24f;
+                Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                paint.setColor(theme.accent);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(2f * u);
+                paint.setStrokeCap(Paint.Cap.ROUND);
+                paint.setStrokeJoin(Paint.Join.ROUND);
+                Path path = new Path();
+                // Tray: M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4
+                path.moveTo(21 * u, 15 * u);
+                path.lineTo(21 * u, 19 * u);
+                path.quadTo(21 * u, 21 * u, 19 * u, 21 * u);
+                path.lineTo(5 * u, 21 * u);
+                path.quadTo(3 * u, 21 * u, 3 * u, 19 * u);
+                path.lineTo(3 * u, 15 * u);
+                // Arrow head: 7 10 -> 12 15 -> 17 10; shaft 12 3 -> 12 15
+                path.moveTo(7 * u, 10 * u);
+                path.lineTo(12 * u, 15 * u);
+                path.lineTo(17 * u, 10 * u);
+                path.moveTo(12 * u, 15 * u);
+                path.lineTo(12 * u, 3 * u);
+                canvas.drawPath(path, paint);
+            }
+        };
+        badge.addView(icon, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
         return badge;
     }
 

@@ -21,6 +21,7 @@ const HIGHLIGHTER: &[u8] = include_bytes!("../assets/icons/highlighter.svg");
 const COPY: &[u8] = include_bytes!("../assets/icons/copy.svg");
 const TRASH: &[u8] = include_bytes!("../assets/icons/trash.svg");
 const SEARCH: &[u8] = include_bytes!("../assets/icons/search.svg");
+const DOWNLOAD: &[u8] = include_bytes!("../assets/icons/download.svg");
 
 fn icon(data: &[u8], size: f32) -> Icon {
     Icon::default().data(data).size(px(size))
@@ -85,4 +86,10 @@ pub fn trash(size: f32) -> Icon {
 /// same stroke style as the Lucide set).
 pub fn search(size: f32) -> Icon {
     icon(SEARCH, size)
+}
+
+/// Automatic updates in Settings and the update banner (an arrow
+/// into a tray; drawn for Scholara, same stroke style as the set).
+pub fn download(size: f32) -> Icon {
+    icon(DOWNLOAD, size)
 }

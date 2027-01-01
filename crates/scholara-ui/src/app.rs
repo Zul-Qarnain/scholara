@@ -2192,8 +2192,15 @@ impl ScholaraApp {
         use crate::updater::UpdateState;
         match &self.update_state {
             UpdateState::Idle => {
-                "Automatic checks run at most once a day; updates never install without your click."
-                    .to_string()
+                let last = if self.update_prefs.last_check_unix > 0 {
+                    trashed_date(self.update_prefs.last_check_unix.saturating_mul(1000))
+                } else {
+                    "never".to_string()
+                };
+                format!(
+                    "Scholara v{} · Last checked: {last}",
+                    env!("CARGO_PKG_VERSION")
+                )
             }
             UpdateState::Checking => "Checking for updates…".to_string(),
             UpdateState::Available(info) => format!("Update available: {}", info.tag),
@@ -2289,6 +2296,18 @@ impl ScholaraApp {
             .bg(palette::card_active_bg())
             .border_b_1()
             .border_color(palette::accent())
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .size(px(32.))
+                    .rounded_md()
+                    .bg(palette::tag_bg())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(palette::accent())
+                    .child(crate::icons::download(17.)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -4014,78 +4033,102 @@ impl ScholaraApp {
             );
         }
 
-        // The update toggles, built like the theme rows: a clickable
-        // row whose right-hand state is the whole control.
+        // The update row: download icon in an accent badge, label
+        // and description, and a real switch on the right — the
+        // same row on Android and iOS, so Settings reads identically
+        // on every device.
         let prefs = self.update_prefs.clone();
-        let toggle_row =
-            |id: &'static str,
-             title: &'static str,
-             desc: &'static str,
-             on: bool,
-             row_entity: Entity<ScholaraApp>,
-             act: fn(&mut ScholaraApp, &mut Context<ScholaraApp>)| {
-                div()
-                    .id(id)
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded_md()
-                    .bg(palette::card_bg())
-                    .border_1()
-                    .border_color(palette::border())
-                    .hover(|style| style.border_color(palette::accent()))
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(palette::text())
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(palette::text_muted())
-                                    .child(desc),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(if on {
-                                palette::accent()
-                            } else {
-                                palette::text_faint()
-                            })
-                            .child(if on { "On" } else { "Off" }),
-                    )
-                    .on_click(move |_, _window, cx| {
-                        row_entity.update(cx, act);
-                    })
-            };
-        let update_rows = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(toggle_row(
-                "toggle-update-check",
-                "Automatically check for updates",
-                "On by default: at most one check a day against GitHub Releases.                  Updates never install without your click.",
-                prefs.check,
-                entity.clone(),
-                ScholaraApp::toggle_update_check,
-            ));
+        let auto_on = prefs.check;
+        let toggle_entity = entity.clone();
+        let update_rows = div().flex().flex_col().gap(px(6.)).child(
+            div()
+                .id("toggle-update-check")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded_md()
+                .bg(palette::card_bg())
+                .border_1()
+                .border_color(palette::border())
+                .hover(|style| style.border_color(palette::accent()))
+                .cursor_pointer()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .size(px(40.))
+                        .rounded_md()
+                        .bg(palette::tag_bg())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(palette::accent())
+                        .child(crate::icons::download(20.)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette::text())
+                                .child("Automatic updates"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(palette::text_muted())
+                                .child(
+                                    "Check GitHub Releases once a day. \
+                                         Nothing installs without your click.",
+                                ),
+                        ),
+                )
+                .child(
+                    // The switch: accent track + knob right when
+                    // on, muted track + knob left when off.
+                    div()
+                        .flex_shrink_0()
+                        .w(px(40.))
+                        .h(px(22.))
+                        .rounded_full()
+                        .bg(if auto_on {
+                            palette::accent()
+                        } else {
+                            palette::button_bg()
+                        })
+                        .border_1()
+                        .border_color(if auto_on {
+                            palette::accent()
+                        } else {
+                            palette::border()
+                        })
+                        .flex()
+                        .items_center()
+                        .px(px(2.))
+                        .child(
+                            div()
+                                .size(px(16.))
+                                .rounded_full()
+                                .bg(if auto_on {
+                                    palette::on_accent()
+                                } else {
+                                    palette::text_faint()
+                                })
+                                .when(auto_on, |knob| knob.ml(px(18.))),
+                        ),
+                )
+                .on_click(move |_, _window, cx| {
+                    toggle_entity.update(cx, ScholaraApp::toggle_update_check);
+                }),
+        );
 
         div()
             .flex_1()

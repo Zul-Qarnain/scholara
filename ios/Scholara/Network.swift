@@ -427,6 +427,7 @@ struct ReleaseInfo: Identifiable {
 
 enum UpdateChecker {
     private static let autoCheckKey = "scholara.autoCheckUpdates"
+    private static let lastCheckKey = "scholara.lastUpdateCheck"
     private static var autoChecked = false
 
     static var autoCheckEnabled: Bool {
@@ -436,6 +437,12 @@ enum UpdateChecker {
                 : UserDefaults.standard.bool(forKey: autoCheckKey)
         }
         set { UserDefaults.standard.set(newValue, forKey: autoCheckKey) }
+    }
+
+    /// When the last check completed, nil if never.
+    static var lastCheck: Date? {
+        let value = UserDefaults.standard.double(forKey: lastCheckKey)
+        return value > 0 ? Date(timeIntervalSince1970: value) : nil
     }
 
     /// Compare "0.1.0-alpha.9"-style versions (optional leading v):
@@ -534,6 +541,8 @@ enum UpdateChecker {
                             "Could not check for updates — check the connection and try again."])))
                     return
                 }
+                UserDefaults.standard.set(
+                    Date().timeIntervalSince1970, forKey: lastCheckKey)
                 let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
                 completion(.success(newerRelease(
                     from: body, current: ScholaraVersion.current)))

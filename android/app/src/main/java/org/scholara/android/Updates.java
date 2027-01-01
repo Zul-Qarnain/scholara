@@ -41,6 +41,7 @@ public final class Updates {
 
     private static final String PREFS = "scholara";
     private static final String KEY_AUTO_CHECK = "auto_check_updates";
+    private static final String KEY_LAST_CHECK = "last_update_check_ms";
     private static final ExecutorService EXECUTOR =
             Executors.newSingleThreadExecutor();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -53,6 +54,11 @@ public final class Updates {
 
     public static void setAutoCheckEnabled(Context context, boolean enabled) {
         prefs(context).edit().putBoolean(KEY_AUTO_CHECK, enabled).apply();
+    }
+
+    /** Epoch millis of the last completed check, 0 if never. */
+    public static long lastCheckMs(Context context) {
+        return prefs(context).getLong(KEY_LAST_CHECK, 0);
     }
 
     private static SharedPreferences prefs(Context context) {
@@ -79,6 +85,9 @@ public final class Updates {
         EXECUTOR.execute(() -> {
             try {
                 String body = Metadata.httpGet(MobileLogic.RELEASES_API_URL);
+                prefs(activity).edit()
+                        .putLong(KEY_LAST_CHECK, System.currentTimeMillis())
+                        .apply();
                 MobileLogic.ReleaseInfo newer =
                         MobileLogic.newerRelease(body, Theme.VERSION);
                 MAIN.post(() -> {
@@ -105,6 +114,9 @@ public final class Updates {
     private static void showUpdateDialog(Activity activity, Theme theme,
                                          MobileLogic.ReleaseInfo release) {
         LinearLayout column = Ui.panelColumn(activity);
+        column.addView(Ui.downloadBadge(activity, theme, 44),
+                new LinearLayout.LayoutParams(Ui.dp(activity, 44),
+                        Ui.dp(activity, 44)));
         column.addView(Ui.text(activity, "Update available", 19,
                 theme.text, true));
         String label = release.name.isEmpty()

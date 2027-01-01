@@ -725,20 +725,38 @@ struct SettingsView: View {
 
                     SectionLabel(palette: palette, title: "UPDATES")
                         .padding(.top, 10)
-                    Toggle(isOn: $autoCheckUpdates) {
-                        Text("Automatically check for updates")
-                            .font(.system(size: 15))
-                            .foregroundColor(palette.text)
+                    // Download icon badge + label/description + a
+                    // real switch, identical to desktop and Android.
+                    HStack(spacing: 12) {
+                        DownloadBadge(palette: palette, size: 40)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Automatic updates")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(palette.text)
+                            Text("Check GitHub Releases once a day. Nothing installs without your click.")
+                                .font(.system(size: 13))
+                                .foregroundColor(palette.textMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        Toggle("", isOn: $autoCheckUpdates)
+                            .labelsHidden()
+                            .tint(palette.accent)
+                            .onChange(of: autoCheckUpdates) { enabled in
+                                UpdateChecker.autoCheckEnabled = enabled
+                            }
                     }
-                    .tint(palette.accent)
-                    .frame(minHeight: 48)
-                    .onChange(of: autoCheckUpdates) { enabled in
-                        UpdateChecker.autoCheckEnabled = enabled
-                    }
-                    Text("When on, Scholara checks GitHub Releases at launch and asks before doing anything. iOS cannot install updates itself, so an update opens the release page.")
+                    .padding(12)
+                    .frame(minHeight: 64)
+                    .background(palette.cardBg)
+                    .cornerRadius(10)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(palette.border, lineWidth: 1)
+                    )
+                    Text("Scholara v\(ScholaraVersion.current) · Last checked: \(UpdateChecker.lastCheck.map { $0.formatted(.iso8601.year().month().day()) } ?? "never")")
                         .font(.system(size: 13))
                         .foregroundColor(palette.textMuted)
-                        .fixedSize(horizontal: false, vertical: true)
                     BarButton(palette: palette,
                               title: checkingUpdates
                                 ? "Checking…" : "Check for updates") {
