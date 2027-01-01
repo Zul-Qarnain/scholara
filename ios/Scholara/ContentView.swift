@@ -52,7 +52,7 @@ struct ContentView: View {
             let permanentDrawer = width >= 600
             let widePanes = width >= 840
 
-            ZStack(alignment: .bottom) {
+            ZStack(alignment: .top) {
                 palette.appBg.ignoresSafeArea()
 
                 VStack(spacing: 0) {
@@ -136,7 +136,7 @@ struct ContentView: View {
                         onSettings: { screen = .settings }
                     )
                 }
-                .frame(width: geometry.size.width, height: geometry.size.height)
+                .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
 
                 // Edge-swipe affordance (left 24pt strip).
                 if !permanentDrawer, !showSidebar {
