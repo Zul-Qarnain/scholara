@@ -136,6 +136,7 @@ struct ContentView: View {
                         onSettings: { screen = .settings }
                     )
                 }
+                .frame(width: geometry.size.width, height: geometry.size.height)
 
                 // Edge-swipe affordance (left 24pt strip).
                 if !permanentDrawer, !showSidebar {

@@ -98,7 +98,6 @@ public final class Ui {
         view.setTextSize(sizeSp);
         view.setTextColor(color);
         view.setIncludeFontPadding(true);
-        view.setLineSpacing(0f, 1.15f);
         if (bold) {
             view.setTypeface(Typeface.DEFAULT_BOLD);
         }
