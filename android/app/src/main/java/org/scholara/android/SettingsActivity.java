@@ -21,6 +21,7 @@ public class SettingsActivity extends Activity
         implements Ui.TopBarHost, Dialogs.Host {
 
     private Theme theme;
+    private boolean firstResume = true;
     private ScrollView scroll;
     private LinearLayout backupSection;
 
@@ -38,11 +39,15 @@ public class SettingsActivity extends Activity
     @Override
     protected void onResume() {
         super.onResume();
-        // Returning from the theme editor: repaint if the theme changed,
-        // otherwise refresh custom-theme rows.
-        if (!Theme.load(this).name.equals(theme.name)) {
-            recreate();
+        if (firstResume) {
+            firstResume = false;
+            return;
         }
+        // Returning from the theme editor / backup restore: rebuild so
+        // custom-theme rows and colours are current.
+        theme = Theme.load(this);
+        Ui.applyWindow(this, theme);
+        buildUi();
     }
 
     private void buildUi() {
