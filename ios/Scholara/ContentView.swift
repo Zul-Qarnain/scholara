@@ -693,6 +693,8 @@ struct ContentView: View {
             content()
                 .padding(.leading, insets.left)
                 .padding(.trailing, insets.right)
+                .padding(.top, insets.top + 12)
+                .padding(.bottom, insets.bottom + 12)
         }
         .accessibilityAddTraits(.isModal)
     }

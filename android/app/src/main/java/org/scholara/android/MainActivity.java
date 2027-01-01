@@ -1008,6 +1008,17 @@ public class MainActivity extends Activity
 
     private Comparator<JSONObject> comparator() {
         return (a, b) -> {
+            if ("queue".equals(scopeKind)) {
+                // Queue order is priority first (1 highest, 0 unset
+                // last), then the chosen sort, matching iOS.
+                int pa = a.optInt("priority", 0);
+                int pb = b.optInt("priority", 0);
+                int byPriority = Integer.compare(
+                        pa > 0 ? pa : 4, pb > 0 ? pb : 4);
+                if (byPriority != 0) {
+                    return byPriority;
+                }
+            }
             switch (sort) {
                 case "oldest":
                     return Integer.compare(a.optInt("_seq"), b.optInt("_seq"));
@@ -1177,8 +1188,16 @@ public class MainActivity extends Activity
         TextView title = Ui.oneLine(
                 Ui.text(this, titleText, 16, theme.text, true), 2);
         title.setIncludeFontPadding(true);
-        title.setLineSpacing(Ui.dp(this, 1), 1f);
         title.setPadding(0, 0, 0, Ui.dp(this, 4));
+        // A weighted maxLines=2 title in a horizontal row can be
+        // measured one line tall and clip its second line; reserve
+        // the full two-line height once layout knows the line count.
+        title.post(() -> {
+            if (title.getLineCount() > 1) {
+                title.setMinimumHeight(title.getLineHeight() * 2
+                        + Ui.dp(this, 4));
+            }
+        });
         titleRow.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         boolean favorite = item.optBoolean("is_favorite", false);

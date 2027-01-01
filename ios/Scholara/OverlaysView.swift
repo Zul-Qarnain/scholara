@@ -1528,6 +1528,7 @@ struct ThemeEditorView: View {
                         .cornerRadius(8)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14)
             .background(previewPalette.cardBg)
             .cornerRadius(10)
