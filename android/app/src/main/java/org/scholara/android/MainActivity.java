@@ -150,6 +150,12 @@ public class MainActivity extends Activity
             case "backup":
                 showBackup();
                 break;
+            case "settings-updates": {
+                Intent intent = new Intent(this, SettingsActivity.class);
+                intent.putExtra("focus", "updates");
+                startActivity(intent);
+                break;
+            }
             case "theme-editor":
                 showThemeEditor(null);
                 break;

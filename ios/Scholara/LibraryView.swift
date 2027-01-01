@@ -138,6 +138,12 @@ struct LibraryView: View {
                 selection = Set(papers.map { $0.id })
             }
         }
+        .onChange(of: startSelectAll) { wanted in
+            // CI routing flips this after the view has appeared.
+            if wanted && selection.isEmpty {
+                selection = Set(papers.map { $0.id })
+            }
+        }
         .alert("Move to Trash?", isPresented: $confirmTrash) {
             Button("Cancel", role: .cancel) {}
             Button("Move to Trash", role: .destructive) {

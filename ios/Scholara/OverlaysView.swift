@@ -577,6 +577,7 @@ struct SettingsView: View {
     /// CI screenshot routing: open the theme editor / backup at once.
     var startWithThemeEditor: Bool = false
     var focusBackup: Bool = false
+    var focusUpdates: Bool = false
 
     @State private var editingTheme: CustomTheme? = nil
     @State private var showThemeEditor = false
@@ -725,6 +726,7 @@ struct SettingsView: View {
 
                     SectionLabel(palette: palette, title: "UPDATES")
                         .padding(.top, 10)
+                        .id("updates")
                     // Download icon badge + label/description + a
                     // real switch, identical to desktop and Android.
                     HStack(spacing: 12) {
@@ -782,6 +784,9 @@ struct SettingsView: View {
             .onAppear {
                 if focusBackup {
                     proxy.scrollTo("backup", anchor: .top)
+                }
+                if focusUpdates {
+                    proxy.scrollTo("updates", anchor: .top)
                 }
                 if startWithThemeEditor {
                     showThemeEditor = true

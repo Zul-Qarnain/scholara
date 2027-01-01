@@ -26,6 +26,7 @@ public class SettingsActivity extends Activity
     private boolean firstResume = true;
     private ScrollView scroll;
     private LinearLayout backupSection;
+    private LinearLayout updatesSection;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -34,6 +35,8 @@ public class SettingsActivity extends Activity
         buildUi();
         if ("backup".equals(getIntent().getStringExtra("focus"))) {
             scroll.post(() -> scroll.smoothScrollTo(0, backupSection.getTop()));
+        } else if ("updates".equals(getIntent().getStringExtra("focus"))) {
+            scroll.post(() -> scroll.smoothScrollTo(0, updatesSection.getTop()));
         }
     }
 
@@ -162,8 +165,10 @@ public class SettingsActivity extends Activity
 
         // UPDATES — download icon badge + label/description + a
         // real switch, identical to desktop and iOS.
-        column.addView(Ui.sectionLabel(this, theme, "UPDATES"),
-                Ui.stacked(this, 24));
+        updatesSection = new LinearLayout(this);
+        updatesSection.setOrientation(LinearLayout.VERTICAL);
+        updatesSection.addView(Ui.sectionLabel(this, theme, "UPDATES"));
+        column.addView(updatesSection, Ui.stacked(this, 24));
         LinearLayout updateRow = new LinearLayout(this);
         updateRow.setOrientation(LinearLayout.HORIZONTAL);
         updateRow.setGravity(Gravity.CENTER_VERTICAL);

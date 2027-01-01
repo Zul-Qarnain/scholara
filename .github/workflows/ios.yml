@@ -103,6 +103,7 @@ jobs:
           shot add 1 add
           shot palette 1 palette
           shot select-all 1 select-all
+          shot settings-updates 1 settings-updates
           # Real DOI fetch (Attention Is All You Need) — network
           # round-trip, so this one waits longer before the shot.
           xcrun simctl terminate "$SIM_UDID" org.scholara.ios || true

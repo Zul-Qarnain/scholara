@@ -29,6 +29,7 @@ struct ContentView: View {
     @State private var showPalette = false
     @State private var addManuallyFirst = false
     @State private var settingsFocusBackup = false
+    @State private var settingsFocusUpdates = false
     @State private var settingsThemeEditor = false
     @State private var deleteConfirmFirst = false
     @State private var selectAllFirst = false
@@ -49,6 +50,17 @@ struct ContentView: View {
 
     private var palette: Palette { store.palette }
 
+    /// The window's real safe-area insets. GeometryReader under
+    /// `.ignoresSafeArea()` reports zero insets, which put the top
+    /// bar underneath the status bar / Dynamic Island (alpha.10
+    /// simulator screenshots); the window always knows the truth.
+    private var windowInsets: UIEdgeInsets {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow }?.safeAreaInsets ?? .zero
+    }
+
     var body: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
@@ -59,7 +71,7 @@ struct ContentView: View {
                 VStack(spacing: 0) {
                     // Safe areas painted the bar colour, top and
                     // bottom — never black, never a hardcoded height.
-                    palette.barBg.frame(height: geometry.safeAreaInsets.top)
+                    palette.barBg.frame(height: windowInsets.top)
                     TopBar(
                         palette: palette,
                         width: width,
@@ -140,7 +152,7 @@ struct ContentView: View {
                         },
                         onSettings: { screen = .settings }
                     )
-                    palette.barBg.frame(height: geometry.safeAreaInsets.bottom)
+                    palette.barBg.frame(height: windowInsets.bottom)
                 }
                 .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
                 .background(palette.barBg)
@@ -170,8 +182,8 @@ struct ContentView: View {
                 if showSidebar, !permanentDrawer {
                     HStack(spacing: 0) {
                         sidebar(showClose: true,
-                                topInset: geometry.safeAreaInsets.top,
-                                bottomInset: geometry.safeAreaInsets.bottom)
+                                topInset: windowInsets.top,
+                                bottomInset: windowInsets.bottom)
                             .frame(width: min(width * 0.85, 320))
                             .frame(maxHeight: .infinity)
                             .background(palette.panelBg)
@@ -379,7 +391,8 @@ struct ContentView: View {
                 store: store,
                 onBack: { screen = .library },
                 startWithThemeEditor: settingsThemeEditor,
-                focusBackup: settingsFocusBackup
+                focusBackup: settingsFocusBackup,
+                focusUpdates: settingsFocusUpdates
             )
         }
     }
@@ -485,6 +498,9 @@ struct ContentView: View {
             screen = .settings
         case "backup":
             settingsFocusBackup = true
+            screen = .settings
+        case "settings-updates":
+            settingsFocusUpdates = true
             screen = .settings
         case "theme-editor":
             settingsThemeEditor = true
