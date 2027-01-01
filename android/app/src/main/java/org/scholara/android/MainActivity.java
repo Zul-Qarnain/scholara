@@ -1190,14 +1190,13 @@ public class MainActivity extends Activity
         title.setIncludeFontPadding(true);
         title.setPadding(0, 0, 0, Ui.dp(this, 4));
         // A weighted maxLines=2 title in a horizontal row can be
-        // measured one line tall and clip its second line; reserve
-        // the full two-line height once layout knows the line count.
-        title.post(() -> {
-            if (title.getLineCount() > 1) {
-                title.setMinimumHeight(title.getLineHeight() * 2
-                        + Ui.dp(this, 4));
-            }
-        });
+        // measured short and clip its second line. Reserve the
+        // two-line height up front when the title will wrap.
+        int titleWidthPx = getResources().getDisplayMetrics().widthPixels
+                - Ui.dp(this, 14 + 14 + 48 + 10);
+        if (title.getPaint().measureText(titleText) > titleWidthPx) {
+            title.setMinLines(2);
+        }
         titleRow.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         boolean favorite = item.optBoolean("is_favorite", false);
