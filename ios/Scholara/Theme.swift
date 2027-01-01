@@ -192,31 +192,108 @@ struct CustomTheme: Codable, Equatable, Identifiable {
         Palette(colors: colors, isDark: isDark)
     }
 
-    /// Export JSON with roles in the shared order.
-    func exportJSON() -> String {
-        var parts: [String] = []
-        for role in ThemeRoles.all {
-            let hex = HexColor.normalise(colors[role] ?? "") ?? "#000000"
-            parts.append("\"\(role)\":\"\(hex)\"")
-        }
-        let escapedName = name
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        return "{\"name\":\"\(escapedName)\",\"is_dark\":\(isDark),"
-            + "\"colors\":{\(parts.joined(separator: ","))}}"
+    /// Builtin names a custom theme may not take (case-insensitive):
+    /// "custom:Midnight" next to the builtin Midnight is a trap.
+    static func isReservedName(_ raw: String) -> Bool {
+        let name = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        return ThemeId.allCases.contains { $0.label.lowercased() == name }
     }
 
+    /// A copy of this palette under a new name (new-theme starting
+    /// point clones the ACTIVE palette, not always Midnight).
+    func cloned(named newName: String) -> CustomTheme {
+        CustomTheme(name: newName, isDark: isDark, colors: colors)
+    }
+
+    /// Export JSON. JSONSerialization escapes control characters in
+    /// the name, so an imported name with a newline re-exports as
+    /// valid JSON that imports again.
+    func exportJSON() -> String {
+        var colours: [String: String] = [:]
+        for role in ThemeRoles.all {
+            colours[role] = HexColor.normalise(colors[role] ?? "") ?? "#000000"
+        }
+        let object: [String: Any] = [
+            "name": name, "is_dark": isDark, "colors": colours
+        ]
+        guard let data = try? JSONSerialization.data(
+                withJSONObject: object, options: [.sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return text
+    }
+
+    /// Import a theme JSON. Accepts the shared shape
+    /// {"name","is_dark","colors":{roles}} and the flat shape with
+    /// roles at the top level; a missing is_dark is inferred from
+    /// the app_bg luminance (same rule as Android).
     static func fromJSON(_ data: Data) -> CustomTheme? {
-        guard let theme = try? JSONDecoder().decode(CustomTheme.self, from: data),
-              theme.isValid else {
+        guard let object = try? JSONSerialization.jsonObject(with: data),
+              let root = object as? [String: Any] else {
             return nil
         }
-        var normalised = theme
+        let name = ((root["name"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        var colours: [String: String] = [:]
+        let nested = root["colors"] as? [String: Any] ?? [:]
         for role in ThemeRoles.all {
-            normalised.colors[role] = HexColor.normalise(theme.colors[role] ?? "")
+            let raw = (nested[role] as? String) ?? (root[role] as? String) ?? ""
+            guard let hex = HexColor.normalise(raw) else { return nil }
+            colours[role] = hex
         }
-        normalised.name = theme.name.trimmingCharacters(in: .whitespaces)
-        return normalised
+        let dark: Bool
+        if let flag = root["is_dark"] as? Bool {
+            dark = flag
+        } else if let flag = root["isDark"] as? Bool {
+            dark = flag
+        } else {
+            dark = HexColor.isDark(colours["app_bg"] ?? "#000000")
+        }
+        let theme = CustomTheme(name: name, isDark: dark, colors: colours)
+        return theme.isValid ? theme : nil
+    }
+}
+
+extension CustomTheme {
+    private struct DynamicKey: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
+
+    /// Tolerant decoding: missing keys take defaults, roles may sit
+    /// at the top level instead of under "colors", and a missing
+    /// is_dark is inferred from app_bg luminance. A theme saved by
+    /// an older/newer build must never make the whole library
+    /// undecodable.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: DynamicKey.self)
+        func string(_ key: String) -> String? {
+            guard let codingKey = DynamicKey(stringValue: key) else { return nil }
+            return (try? container.decodeIfPresent(String.self, forKey: codingKey)) ?? nil
+        }
+        func bool(_ key: String) -> Bool? {
+            guard let codingKey = DynamicKey(stringValue: key) else { return nil }
+            return (try? container.decodeIfPresent(Bool.self, forKey: codingKey)) ?? nil
+        }
+        name = string("name") ?? ""
+        var decoded: [String: String] = [:]
+        if let coloursKey = DynamicKey(stringValue: "colors"),
+           let nested = (try? container.decodeIfPresent(
+                [String: String].self, forKey: coloursKey)) ?? nil {
+            decoded = nested
+        }
+        for role in ThemeRoles.all where decoded[role] == nil {
+            if let value = string(role) { decoded[role] = value }
+        }
+        colors = decoded
+        if let flag = bool("is_dark") ?? bool("isDark") {
+            isDark = flag
+        } else {
+            isDark = HexColor.isDark(decoded["app_bg"] ?? "#000000")
+        }
     }
 }
 
@@ -306,7 +383,49 @@ enum HexColor {
         return nil
     }
 
-    private static func luminance(_ hex: String) -> Double {
+    /// True when the colour reads as a dark background (relative
+    /// luminance below the mid-point), for inferring is_dark.
+    static func isDark(_ hex: String) -> Bool {
+        luminance(hex) < 0.18
+    }
+
+    /// Why a draft theme cannot save, or nil when it can. A bad hex
+    /// value is reported as a hex error naming the role — never
+    /// disguised as a contrast warning.
+    static func validationError(name: String,
+                                colors: [String: String]) -> String? {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { return "Give the theme a name." }
+        if CustomTheme.isReservedName(trimmed) {
+            return "\"\(trimmed)\" is a built-in theme name — pick another."
+        }
+        for role in ThemeRoles.all
+        where normalise(colors[role] ?? "") == nil {
+            let label = ThemeRoles.labels[role] ?? role
+            return "\(label) is not a valid hex colour (use #RRGGBB)."
+        }
+        return nil
+    }
+
+    /// Contrast warning for a draft whose hex values are all valid,
+    /// or nil when text/accent contrast is readable.
+    static func contrastWarning(colors: [String: String]) -> String? {
+        guard let text = normalise(colors["text"] ?? ""),
+              let appBg = normalise(colors["app_bg"] ?? ""),
+              let accent = normalise(colors["accent"] ?? ""),
+              let onAccent = normalise(colors["on_accent"] ?? "") else {
+            return nil
+        }
+        if contrastRatio(text, appBg) < 4.5 {
+            return "Text on the app background has low contrast."
+        }
+        if contrastRatio(onAccent, accent) < 3.0 {
+            return "Text on the accent colour has low contrast."
+        }
+        return nil
+    }
+
+    static func luminance(_ hex: String) -> Double {
         guard let value = normalise(hex) else { return 0 }
         let digits = Array(value.dropFirst())
         var channels: [Double] = []

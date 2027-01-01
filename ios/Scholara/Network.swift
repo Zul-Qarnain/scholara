@@ -12,7 +12,20 @@ import FoundationNetworking
 // notifies and opens the release page; nothing is silent.
 
 enum ScholaraVersion {
-    static let current = "0.1.0-alpha.10"
+    /// Single source of truth: the bundle marketing version
+    /// (CFBundleShortVersionString), with the last known release
+    /// as fallback when the bundle carries none. The project must
+    /// keep the prerelease suffix in MARKETING_VERSION (e.g.
+    /// 0.1.0-alpha.11) or update comparison sees a plain release.
+    static let current: String = {
+        let bundle = Bundle.main.object(
+            forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        if let bundle = bundle,
+           !bundle.trimmingCharacters(in: .whitespaces).isEmpty {
+            return bundle.trimmingCharacters(in: .whitespaces)
+        }
+        return "0.1.0-alpha.10"
+    }()
     static let userAgent =
         "Scholara/\(current) (iOS; +https://github.com/Zul-Qarnain/scholara)"
     static let releasesAPI =
@@ -32,6 +45,42 @@ struct FetchedPaper {
     var abstractText = ""
     var type = "journal-article"
     var source = ""
+    var isbn = ""
+    var arxivId = ""
+    var volume = ""
+    var pages = ""
+    var publisher = ""
+}
+
+/// Handle for an in-flight metadata fetch. Cancelling (or starting
+/// a newer fetch) guarantees the completion is never called, so a
+/// cancelled/superseded fetch cannot add a paper behind the UI.
+final class MetadataFetchHandle {
+    private let lock = NSLock()
+    private var task: URLSessionDataTask?
+    private(set) var isCancelled = false
+
+    func cancel() {
+        lock.lock()
+        isCancelled = true
+        let current = task
+        lock.unlock()
+        current?.cancel()
+    }
+
+    func attach(_ newTask: URLSessionDataTask) {
+        lock.lock()
+        task = newTask
+        let cancelled = isCancelled
+        lock.unlock()
+        if cancelled { newTask.cancel() }
+    }
+
+    var cancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isCancelled
+    }
 }
 
 enum MetadataFetcher {
@@ -69,10 +118,10 @@ enum MetadataFetcher {
         case .isbn:
             let isbn = bare.filter { $0.isNumber || $0 == "X" || $0 == "x" }
             if let u = url("https://openlibrary.org/search.json?q=isbn:\(isbn)"
-                           + "&fields=title,author_name,first_publish_year,publisher&limit=1") {
+                           + "&fields=title,author_name,first_publish_year,publisher,isbn&limit=5") {
                 result.append(("Open Library", u))
             }
-            if let u = url("https://www.googleapis.com/books/v1/volumes?q=isbn:\(isbn)") {
+            if let u = url("https://www.googleapis.com/books/v1/volumes?q=isbn:\(isbn)&maxResults=5") {
                 result.append(("Google Books", u))
             }
         case .pmid:
@@ -87,17 +136,53 @@ enum MetadataFetcher {
         return result
     }
 
-    /// Fetch, trying each source in order; completion on the main queue.
+    private static var currentHandle: MetadataFetchHandle?
+    private static let handleLock = NSLock()
+
+    /// Cancel the in-flight fetch, if any; its completion will
+    /// not be called.
+    static func cancelCurrentFetch() {
+        handleLock.lock()
+        let handle = currentHandle
+        currentHandle = nil
+        handleLock.unlock()
+        handle?.cancel()
+    }
+
+    /// Fetch, trying each source in order; completion on the main
+    /// queue. Starting a fetch supersedes (cancels) the previous
+    /// one. Errors from every source are reported together, so
+    /// "no record" (404) is distinguishable from "offline".
+    @discardableResult
     static func fetch(kind: IdentifierKind, value: String,
-                      completion: @escaping (Result<FetchedPaper, Error>) -> Void) {
+                      completion: @escaping (Result<FetchedPaper, Error>) -> Void)
+        -> MetadataFetchHandle {
+        let handle = MetadataFetchHandle()
+        handleLock.lock()
+        let previous = currentHandle
+        currentHandle = handle
+        handleLock.unlock()
+        previous?.cancel()
+
         let queue = sources(kind: kind, value: value)
-        func attempt(_ index: Int, lastError: String) {
+        func finish(_ result: Result<FetchedPaper, Error>) {
+            guard !handle.cancelled else { return }
+            handleLock.lock()
+            if currentHandle === handle { currentHandle = nil }
+            handleLock.unlock()
+            DispatchQueue.main.async {
+                if !handle.cancelled { completion(result) }
+            }
+        }
+        func attempt(_ index: Int, errors: [String]) {
+            guard !handle.cancelled else { return }
             guard index < queue.count else {
-                DispatchQueue.main.async {
-                    completion(.failure(NSError(
-                        domain: "Scholara.Metadata", code: 1,
-                        userInfo: [NSLocalizedDescriptionKey: lastError])))
-                }
+                let message = errors.isEmpty
+                    ? "No metadata source for this identifier."
+                    : errors.joined(separator: " ")
+                finish(.failure(NSError(
+                    domain: "Scholara.Metadata", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: message])))
                 return
             }
             let (source, url) = queue[index]
@@ -106,52 +191,130 @@ enum MetadataFetcher {
                              forHTTPHeaderField: "User-Agent")
             request.setValue("application/json, application/atom+xml, text/xml",
                              forHTTPHeaderField: "Accept")
-            request.timeoutInterval = 20
-            URLSession.shared.dataTask(with: request) { data, response, error in
+            request.timeoutInterval = 12
+            let task = URLSession.shared.dataTask(with: request) {
+                data, response, error in
+                guard !handle.cancelled else { return }
+                if let error = error as NSError?,
+                   error.domain == NSURLErrorDomain,
+                   error.code == NSURLErrorCancelled {
+                    return
+                }
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 if error != nil {
-                    attempt(index + 1, lastError:
-                        "Could not reach \(source) — check the connection and try again.")
+                    attempt(index + 1, errors: errors + [
+                        "Could not reach \(source) — check the connection and try again."
+                    ])
                     return
                 }
-                guard (200..<300).contains(status), let data = data,
-                      let body = String(data: data, encoding: .utf8) else {
-                    attempt(index + 1, lastError: status == 404
-                        ? "\(source) has no record for this \(kind.rawValue)."
-                        : "\(source) answered HTTP \(status).")
+                guard (200..<300).contains(status), let data = data else {
+                    attempt(index + 1, errors: errors + [
+                        status == 404
+                            ? "\(source) has no record for this \(kind.rawValue)."
+                            : "\(source) answered HTTP \(status)."
+                    ])
                     return
                 }
-                if var paper = parse(source: source, body: body),
+                guard data.count <= 4 * 1024 * 1024 else {
+                    attempt(index + 1, errors: errors + [
+                        "\(source) returned an unexpectedly large response."
+                    ])
+                    return
+                }
+                // Non-UTF-8 bodies (legacy XML encodings) decode as
+                // Latin-1 instead of failing the source outright.
+                let body = String(data: data, encoding: .utf8)
+                    ?? String(data: data, encoding: .isoLatin1) ?? ""
+                if var paper = parse(source: source, body: body,
+                                     kind: kind, value: value),
                    !paper.title.isEmpty {
                     paper.source = source
                     let stored = IdentifierValidator.storedDoiAndUrl(
                         kind: kind, value: value)
                     if paper.doi.isEmpty { paper.doi = stored.0 }
                     if paper.url.isEmpty { paper.url = stored.1 }
-                    DispatchQueue.main.async { completion(.success(paper)) }
+                    if kind == .isbn, paper.isbn.isEmpty {
+                        paper.isbn = IdentifierValidator.normalised(value)
+                    }
+                    if kind == .arxiv, paper.arxivId.isEmpty {
+                        paper.arxivId =
+                            IdentifierValidator.canonicalArxivId(value)
+                    }
+                    finish(.success(paper))
                 } else {
-                    attempt(index + 1, lastError:
-                        "\(source) has no record for this \(kind.rawValue).")
+                    attempt(index + 1, errors: errors + [
+                        "\(source) has no record for this \(kind.rawValue)."
+                    ])
                 }
-            }.resume()
+            }
+            handle.attach(task)
+            task.resume()
         }
-        attempt(0, lastError: "No metadata source for this identifier.")
+        attempt(0, errors: [])
+        return handle
     }
 
     // MARK: Parsing (mirrors Android MobileLogic)
 
     static func parse(source: String, body: String) -> FetchedPaper? {
+        parse(source: source, body: body, kind: nil, value: "")
+    }
+
+    /// Parse + verify the record really is the requested
+    /// identifier (ISBN hits checked against their ISBN fields,
+    /// DOI/arXiv/PMID checked when the record carries them), so a
+    /// fuzzy first hit can never store the wrong work.
+    static func parse(source: String, body: String,
+                      kind: IdentifierKind?, value: String) -> FetchedPaper? {
+        let paper: FetchedPaper?
         switch source {
-        case "Crossref": return parseCrossref(body)
-        case "OpenAlex": return parseOpenAlex(body)
-        case "arXiv": return parseArxiv(body)
-        case "Open Library": return parseOpenLibrary(body)
-        case "Google Books": return parseGoogleBooks(body)
+        case "Crossref": paper = parseCrossref(body)
+        case "OpenAlex": paper = parseOpenAlex(body)
+        case "arXiv": paper = parseArxiv(body)
+        case "Open Library":
+            paper = parseOpenLibrary(body, expectedISBN: value)
+        case "Google Books":
+            paper = parseGoogleBooks(body, expectedISBN: value)
         case "PubMed":
-            return body.trimmingCharacters(in: .whitespaces).hasPrefix("<")
+            paper = body.trimmingCharacters(in: .whitespaces).hasPrefix("<")
                 ? parsePubMedXml(body) : parsePubMedJson(body)
-        default: return nil
+        default: paper = nil
         }
+        guard var result = paper, let kind = kind else { return paper }
+        let bare = IdentifierValidator.normalised(value)
+        switch kind {
+        case .doi:
+            if !result.doi.isEmpty,
+               IdentifierValidator.normalised(result.doi).lowercased()
+                != bare.lowercased(),
+               IdentifierValidator.arxivId(fromDoi: bare) == nil {
+                return nil
+            }
+            if let arxiv = IdentifierValidator.arxivId(fromDoi: bare),
+               !result.arxivId.isEmpty,
+               IdentifierValidator.canonicalArxivId(result.arxivId)
+                .lowercased()
+                != IdentifierValidator.canonicalArxivId(arxiv).lowercased() {
+                return nil
+            }
+        case .arxiv:
+            if !result.arxivId.isEmpty,
+               IdentifierValidator.canonicalArxivId(result.arxivId)
+                .lowercased()
+                != IdentifierValidator.canonicalArxivId(bare).lowercased() {
+                return nil
+            }
+        case .isbn:
+            if !result.isbn.isEmpty,
+               IdentifierValidator.canonicalISBN13(result.isbn)
+                != IdentifierValidator.canonicalISBN13(bare) {
+                return nil
+            }
+        case .pmid:
+            break  // PubMed parsers key on the requested record.
+        }
+        if result.doi.isEmpty, kind == .doi { result.doi = bare }
+        return result
     }
 
     private static func json(_ body: String) -> [String: Any] {
@@ -206,17 +369,48 @@ enum MetadataFetcher {
             }
         paper.venue = clean((message["container-title"] as? [String])?.first)
         paper.doi = clean(message["DOI"] as? String)
-        for key in ["published", "issued", "published-print",
-                    "published-online", "created"] {
-            if let date = message[key] as? [String: Any],
-               let parts = date["date-parts"] as? [[Any]],
-               let year = parts.first?.first as? Int {
+        // Issued is the publication date; "created" is only the
+        // deposit date and must never invent a year.
+        for key in ["issued", "published", "published-print",
+                    "published-online"] {
+            guard let date = message[key] as? [String: Any] else { continue }
+            if let parts = date["date-parts"] as? [[Any]],
+               let first = parts.first?.first {
+                if let year = first as? Int, year > 0 {
+                    paper.year = year
+                    break
+                }
+                if let text = first as? String, let year = Int(text), year > 0 {
+                    paper.year = year
+                    break
+                }
+            }
+            let dateTime = clean(date["date-time"] as? String)
+            if dateTime.count >= 4,
+               let year = Int(dateTime.prefix(4)), year > 0 {
                 paper.year = year
                 break
             }
         }
         paper.abstractText = clean(stripTags(message["abstract"] as? String ?? ""))
-        paper.type = (message["type"] as? String) ?? "journal-article"
+        paper.volume = clean(message["volume"] as? String)
+        paper.pages = clean(message["page"] as? String)
+        paper.publisher = clean(message["publisher"] as? String)
+        if let isbns = message["ISBN"] as? [String] {
+            paper.isbn = clean(isbns.first)
+        } else {
+            paper.isbn = clean(message["ISBN"] as? String)
+        }
+        switch (message["type"] as? String) ?? "" {
+        case "journal-article", "": paper.type = "journal-article"
+        case "proceedings-article": paper.type = "conference-paper"
+        case "book", "monograph", "edited-book": paper.type = "book"
+        case "book-chapter": paper.type = "book-chapter"
+        case "dissertation": paper.type = "thesis"
+        case "report": paper.type = "report"
+        case "posted-content": paper.type = "preprint"
+        default: paper.type = "misc"
+        }
         return paper.title.isEmpty ? nil : paper
     }
 
@@ -238,9 +432,23 @@ enum MetadataFetcher {
         let venue = location?["source"] as? [String: Any]
         paper.venue = clean(venue?["display_name"] as? String)
         paper.doi = IdentifierValidator.normalised(work["doi"] as? String ?? "")
-        let type = work["type"] as? String ?? ""
-        paper.type = type == "article" || type.isEmpty
-            ? "journal-article" : type
+        if let biblio = work["biblio"] as? [String: Any] {
+            paper.volume = clean(biblio["volume"] as? String)
+            let first = clean(biblio["first_page"] as? String)
+            let last = clean(biblio["last_page"] as? String)
+            paper.pages = first.isEmpty ? last
+                : (last.isEmpty || last == first ? first : "\(first)-\(last)")
+        }
+        switch work["type"] as? String ?? "" {
+        case "article", "review", "": paper.type = "journal-article"
+        case "proceedings-article": paper.type = "conference-paper"
+        case "book": paper.type = "book"
+        case "book-chapter": paper.type = "book-chapter"
+        case "dissertation": paper.type = "thesis"
+        case "report": paper.type = "report"
+        case "preprint": paper.type = "preprint"
+        default: paper.type = "misc"
+        }
         if let index = work["abstract_inverted_index"] as? [String: [Int]] {
             var words: [Int: String] = [:]
             for (word, positions) in index {
@@ -292,9 +500,18 @@ enum MetadataFetcher {
             }
         }
         let idUrl = xmlText(entry, "id")
+        // The API answers a malformed id with an <entry> titled
+        // "Error" pointing at arxiv.org/abs/errors — never store
+        // that as a paper.
+        if paper.title.lowercased() == "error"
+            || idUrl.contains("arxiv.org/abs/errors")
+            || paper.abstractText.lowercased().contains("incorrect id") {
+            return nil
+        }
         if let range = idUrl.range(of: "arxiv.org/abs/") {
             let id = IdentifierValidator.canonicalArxivId(
                 String(idUrl[range.upperBound...]))
+            paper.arxivId = id
             paper.doi = "10.48550/arXiv.\(id)"
             paper.url = "https://arxiv.org/abs/\(id)"
         }
@@ -303,21 +520,51 @@ enum MetadataFetcher {
         return paper.title.isEmpty ? nil : paper
     }
 
-    private static func parseOpenLibrary(_ body: String) -> FetchedPaper? {
-        guard let doc = (json(body)["docs"] as? [[String: Any]])?.first
-        else { return nil }
+    private static func parseOpenLibrary(_ body: String,
+                                         expectedISBN: String) -> FetchedPaper? {
+        let docs = json(body)["docs"] as? [[String: Any]] ?? []
+        let wanted = IdentifierValidator.canonicalISBN13(expectedISBN)
+        // Only a hit whose ISBN list contains the requested ISBN
+        // (10 or 13 form) is accepted; a fuzzy first hit is not.
+        let doc = docs.first { candidate in
+            guard let wanted = wanted else { return true }
+            let isbns = candidate["isbn"] as? [String] ?? []
+            return isbns.contains {
+                IdentifierValidator.canonicalISBN13($0) == wanted
+            }
+        }
+        guard let doc = doc else { return nil }
         var paper = FetchedPaper()
         paper.title = clean(doc["title"] as? String)
         paper.authors = (doc["author_name"] as? [String] ?? [])
             .map { familyGiven($0) }
         paper.year = doc["first_publish_year"] as? Int ?? 0
         paper.venue = clean((doc["publisher"] as? [String])?.first)
+        paper.publisher = paper.venue
+        paper.isbn = IdentifierValidator.normalised(expectedISBN)
         paper.type = "book"
         return paper.title.isEmpty ? nil : paper
     }
 
-    private static func parseGoogleBooks(_ body: String) -> FetchedPaper? {
-        guard let item = (json(body)["items"] as? [[String: Any]])?.first,
+    private static func parseGoogleBooks(_ body: String,
+                                         expectedISBN: String) -> FetchedPaper? {
+        let items = json(body)["items"] as? [[String: Any]] ?? []
+        let wanted = IdentifierValidator.canonicalISBN13(expectedISBN)
+        let item = items.first { candidate in
+            guard let wanted = wanted else { return true }
+            let info = candidate["volumeInfo"] as? [String: Any] ?? [:]
+            let identifiers = info["industryIdentifiers"]
+                as? [[String: Any]] ?? []
+            return identifiers.contains { entry in
+                let type = entry["type"] as? String ?? ""
+                guard type == "ISBN_10" || type == "ISBN_13" else {
+                    return false
+                }
+                return IdentifierValidator.canonicalISBN13(
+                    entry["identifier"] as? String ?? "") == wanted
+            }
+        }
+        guard let item = item,
               let info = item["volumeInfo"] as? [String: Any]
         else { return nil }
         var paper = FetchedPaper()
@@ -330,6 +577,8 @@ enum MetadataFetcher {
             .map { familyGiven($0) }
         paper.year = firstYear([info["publishedDate"] as? String])
         paper.venue = clean(info["publisher"] as? String)
+        paper.publisher = paper.venue
+        paper.isbn = IdentifierValidator.normalised(expectedISBN)
         paper.abstractText = clean(info["description"] as? String)
         paper.type = "book"
         return paper.title.isEmpty ? nil : paper
@@ -385,6 +634,8 @@ enum MetadataFetcher {
            let range = Range(match.range(at: 1), in: body) {
             paper.doi = clean(String(body[range]))
         }
+        paper.volume = clean(xmlText(body, "Volume"))
+        paper.pages = clean(xmlText(body, "MedlinePgn"))
         paper.type = "journal-article"
         return paper.title.isEmpty ? nil : paper
     }
@@ -402,6 +653,8 @@ enum MetadataFetcher {
             }
         paper.year = firstYear([record["pubdate"] as? String])
         paper.venue = clean(record["fulljournalname"] as? String)
+        paper.volume = clean(record["volume"] as? String)
+        paper.pages = clean(record["pages"] as? String)
         for entry in record["articleids"] as? [[String: Any]] ?? []
         where (entry["idtype"] as? String) == "doi" {
             paper.doi = clean(entry["value"] as? String)
@@ -429,6 +682,10 @@ enum UpdateChecker {
     private static let autoCheckKey = "scholara.autoCheckUpdates"
     private static let lastCheckKey = "scholara.lastUpdateCheck"
     private static var autoChecked = false
+    /// Set when the toggle is switched on: the next autoCheck
+    /// runs immediately instead of waiting for relaunch / 24 h.
+    private static var checkWhenEnabled = false
+    private static var inFlight: URLSessionDataTask?
 
     static var autoCheckEnabled: Bool {
         get {
@@ -436,7 +693,22 @@ enum UpdateChecker {
                 ? true
                 : UserDefaults.standard.bool(forKey: autoCheckKey)
         }
-        set { UserDefaults.standard.set(newValue, forKey: autoCheckKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: autoCheckKey)
+            if newValue {
+                autoChecked = false
+                checkWhenEnabled = true
+            }
+        }
+    }
+
+    /// Switch the toggle and, when enabling, check right away.
+    static func setAutoCheckEnabled(_ enabled: Bool,
+                                    onUpdate: ((ReleaseInfo) -> Void)? = nil) {
+        autoCheckEnabled = enabled
+        if enabled, let onUpdate = onUpdate {
+            autoCheck(onUpdate: onUpdate)
+        }
     }
 
     /// When the last check completed, nil if never.
@@ -496,15 +768,15 @@ enum UpdateChecker {
         return 0
     }
 
-    /// Newest non-draft release strictly newer than current, or nil.
-    /// The list endpoint (not /latest) because alphas are prereleases.
-    static func newerRelease(from body: String,
-                             current: String) -> ReleaseInfo? {
+    /// Parsed non-draft releases, or nil when the body is not a
+    /// release list at all (a malformed 200 is an error, never
+    /// "up to date").
+    static func parseReleases(from body: String) -> [ReleaseInfo]? {
         guard let list = (try? JSONSerialization.jsonObject(
                 with: Data(body.utf8))) as? [[String: Any]] else {
             return nil
         }
-        let releases: [ReleaseInfo] = list.compactMap { entry in
+        return list.compactMap { entry in
             if (entry["draft"] as? Bool) == true { return nil }
             var info = ReleaseInfo()
             info.tag = entry["tag_name"] as? String ?? ""
@@ -512,17 +784,34 @@ enum UpdateChecker {
             info.htmlUrl = entry["html_url"] as? String ?? ""
             info.notes = entry["body"] as? String ?? ""
             return info.tag.isEmpty ? nil : info
-        }.sorted { compareVersions($0.version, $1.version) > 0 }
+        }
+    }
+
+    /// Newest non-draft release strictly newer than current, or nil.
+    /// The list endpoint (not /latest) because alphas are prereleases.
+    static func newerRelease(from body: String,
+                             current: String) -> ReleaseInfo? {
+        guard let parsed = parseReleases(from: body) else {
+            return nil
+        }
+
+        let releases = parsed.sorted {
+            compareVersions($0.version, $1.version) > 0
+        }
         return releases.first {
             compareVersions($0.version, current) > 0
         }
     }
 
     /// Check GitHub Releases; completion on the main queue with the
-    /// newer release, nil when up to date, or an error.
+    /// newer release, nil when up to date, or an error. A repeated
+    /// call cancels the previous in-flight check.
     static func check(completion: @escaping (Result<ReleaseInfo?, Error>) -> Void) {
         guard let url = URL(string: ScholaraVersion.releasesAPI) else {
-            completion(.success(nil))
+            completion(.failure(NSError(
+                domain: "Scholara.Updates", code: 0,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "Could not check for updates."])))
             return
         }
         var request = URLRequest(url: url)
@@ -530,31 +819,55 @@ enum UpdateChecker {
                          forHTTPHeaderField: "User-Agent")
         request.setValue("application/vnd.github+json",
                          forHTTPHeaderField: "Accept")
-        request.timeoutInterval = 20
-        URLSession.shared.dataTask(with: request) { data, response, error in
+        request.timeoutInterval = 15
+        inFlight?.cancel()
+        let task = URLSession.shared.dataTask(with: request) {
+            data, response, error in
+            if let error = error as NSError?,
+               error.domain == NSURLErrorDomain,
+               error.code == NSURLErrorCancelled {
+                return
+            }
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             DispatchQueue.main.async {
-                if error != nil || !(200..<300).contains(status) {
+                func fail(_ message: String) {
                     completion(.failure(NSError(
                         domain: "Scholara.Updates", code: status,
-                        userInfo: [NSLocalizedDescriptionKey:
-                            "Could not check for updates — check the connection and try again."])))
+                        userInfo: [NSLocalizedDescriptionKey: message])))
+                }
+                if error != nil || !(200..<300).contains(status) {
+                    fail("Could not check for updates — check the connection and try again.")
+                    return
+                }
+                guard let data = data, data.count <= 4 * 1024 * 1024,
+                      let body = String(data: data, encoding: .utf8),
+                      parseReleases(from: body) != nil else {
+                    fail("The update server returned an unreadable response.")
                     return
                 }
                 UserDefaults.standard.set(
                     Date().timeIntervalSince1970, forKey: lastCheckKey)
-                let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
                 completion(.success(newerRelease(
                     from: body, current: ScholaraVersion.current)))
             }
-        }.resume()
+        }
+        inFlight = task
+        task.resume()
     }
 
-    /// Launch-time check, at most once per process, only when the
-    /// Settings toggle is on. Silent unless an update exists.
+    /// Automatic check: at most once per process AND at most once
+    /// per 24 hours (persisted lastCheck), only when the Settings
+    /// toggle is on. Switching the toggle on re-arms it for an
+    /// immediate check. Silent unless an update exists.
     static func autoCheck(onUpdate: @escaping (ReleaseInfo) -> Void) {
-        guard !autoChecked, autoCheckEnabled else { return }
+        guard autoCheckEnabled else { return }
+        if autoChecked, !checkWhenEnabled { return }
+        if !checkWhenEnabled, let last = lastCheck,
+           Date().timeIntervalSince(last) < 24 * 60 * 60 {
+            return
+        }
         autoChecked = true
+        checkWhenEnabled = false
         check { result in
             if case .success(let release) = result, let release = release {
                 onUpdate(release)
