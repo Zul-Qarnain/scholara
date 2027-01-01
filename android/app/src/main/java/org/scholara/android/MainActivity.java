@@ -755,6 +755,8 @@ public class MainActivity extends Activity
         }
         TextView title = Ui.oneLine(
                 Ui.text(this, Ui.str(item, "title"), 16, theme.text, true), 2);
+        title.setMinHeight(Ui.dp(this, 52));
+        title.setPadding(0, 0, 0, Ui.dp(this, 4));
         titleRow.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         boolean favorite = item.optBoolean("is_favorite", false);

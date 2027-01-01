@@ -135,10 +135,6 @@ struct ContentView: View {
                         },
                         onSettings: { screen = .settings }
                     )
-                    // Gesture-bar safe padding.
-                    palette.barBg
-                        .frame(height: geometry.safeAreaInsets.bottom)
-                        .ignoresSafeArea(edges: .bottom)
                 }
 
                 // Edge-swipe affordance (left 24pt strip).
