@@ -2,15 +2,14 @@ import Foundation
 
 // MARK: - Model
 //
-// TODO(rust-core): this Swift model is a stand-in for the Rust core. The real
-// library lives in `scholara-db` (SQLite) behind the same crates the desktop
-// and Android (JNI) builds use. The iOS app should eventually link those
-// crates through a small FFI layer (UniFFI or a hand-written C ABI over
-// scholara-db / scholara-ingest / scholara-sync) and delete this file's
-// persistence. Until that exists, nothing here pretends to be the Rust core:
-// the seed below is clearly-fake example data (same papers as the Android
-// seed in `crates/scholara-android/examples/seed_db.rs`, plus Delta/Epsilon/
-// Zeta), and local edits are kept in UserDefaults on this device only.
+// Mobile v3: the library is this app's own persisted Codable file
+// (library.json in Documents), written only by this app — the iOS
+// edition of the single-writer rule. It is not the desktop
+// `scholara-db` schema and never pretends to be synced; when phone
+// sync lands it will replay from here. First launch is an EMPTY
+// library: example papers load only from the explicitly labelled
+// demo action in Settings. Delete/trash/restore and backup operate
+// on this file and really mutate it.
 
 enum ReadingStatus: String, Codable, CaseIterable {
     case unread
@@ -55,7 +54,7 @@ struct Paper: Identifiable, Codable, Equatable {
     var metaLine: String {
         var parts: [String] = []
         if !authorsLine.isEmpty { parts.append(authorsLine) }
-        parts.append(String(year))
+        if year > 0 { parts.append(String(year)) }
         parts.append(type)
         return parts.joined(separator: " · ")
     }
@@ -173,7 +172,7 @@ enum Scope: Equatable {
         case .duplicates: return "Duplicates"
         case .collection(let name): return name
         case .savedSearch(let name): return name
-        case .feed: return "Example Journal Feed"
+        case .feed: return "Feeds"
         case .tag(let name): return "#\(name)"
         }
     }
@@ -197,59 +196,128 @@ enum SortMode: String, CaseIterable {
 
 // MARK: - Store
 
+/// Everything persisted on this device, in one Codable file.
+/// `library.json` is also the cross-platform backup payload.
+struct LibraryData: Codable {
+    var papers: [Paper] = []
+    var collections: [String] = []
+    var savedSearches: [SavedSearch] = []
+    var customThemes: [CustomTheme] = []
+    /// "midnight" / "parchment" / "ink" / "custom:<name>".
+    var selectedTheme: String = "midnight"
+}
+
 final class LibraryStore: ObservableObject {
-    @Published var papers: [Paper]
-    @Published var collections: [String]
-    @Published var savedSearches: [SavedSearch]
-    @Published var themeId: ThemeId {
-        didSet {
-            UserDefaults.standard.set(themeId.rawValue, forKey: LibraryStore.themeKey)
-        }
+    @Published var papers: [Paper] = []
+    @Published var collections: [String] = []
+    @Published var savedSearches: [SavedSearch] = []
+    @Published var customThemes: [CustomTheme] = []
+    @Published var selectedTheme: String = "midnight" {
+        didSet { if !suppressPersist { persist() } }
+    }
+    /// Screenshot routing pins a theme for one launch without
+    /// overwriting the user's remembered choice.
+    private var suppressPersist = false
+
+    /// Builtin theme when one is selected (custom themes report Midnight
+    /// here; use `palette` / `themeLabel` for display).
+    var themeId: ThemeId {
+        get { ThemeId(rawValue: selectedTheme) ?? .midnight }
+        set { selectedTheme = newValue.rawValue }
     }
 
-    var palette: Palette { themeId.palette }
+    var themeLabel: String {
+        if selectedTheme.hasPrefix("custom:") {
+            return String(selectedTheme.dropFirst("custom:".count))
+        }
+        return themeId.label
+    }
 
-    private static let themeKey = "scholara.theme"
-    private static let papersKey = "scholara.papers.v1"
-    private static let collectionsKey = "scholara.collections.v1"
-    private static let savedSearchesKey = "scholara.savedSearches.v1"
+    var palette: Palette {
+        if selectedTheme.hasPrefix("custom:") {
+            let name = String(selectedTheme.dropFirst("custom:".count))
+            if let custom = customThemes.first(where: { $0.name == name }) {
+                return custom.palette
+            }
+        }
+        return themeId.palette
+    }
+
+    static var libraryFileURL: URL {
+        let documents = FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return documents.appendingPathComponent("library.json")
+    }
 
     init() {
-        let defaults = UserDefaults.standard
-        // Screenshot routing (CI) may pin a theme for one launch; that must
-        // not overwrite the user's remembered choice.
-        if let forced = DebugRouting.theme {
-            themeId = forced
-        } else if let saved = defaults.string(forKey: LibraryStore.themeKey),
-                  let parsed = ThemeId(rawValue: saved) {
-            themeId = parsed
+        if let data = try? Data(contentsOf: LibraryStore.libraryFileURL),
+           let decoded = try? JSONDecoder().decode(LibraryData.self, from: data) {
+            apply(decoded)
         } else {
-            themeId = .midnight
+            migrateFromAlpha8()
         }
-        papers = LibraryStore.load([Paper].self, key: LibraryStore.papersKey) ?? Seed.papers
-        collections = LibraryStore.load([String].self, key: LibraryStore.collectionsKey)
-            ?? Seed.collections
-        savedSearches = LibraryStore.load([SavedSearch].self, key: LibraryStore.savedSearchesKey)
-            ?? Seed.savedSearches
+        // Screenshot routing (CI) may pin a theme / load the labelled
+        // demo library for one launch; normal launches seed nothing.
+        if let forced = DebugRouting.theme {
+            suppressPersist = true
+            selectedTheme = forced.rawValue
+            suppressPersist = false
+        }
+        if DebugRouting.demo {
+            loadExampleLibrary()
+        }
     }
 
-    private static func load<T: Decodable>(_ type: T.Type, key: String) -> T? {
-        guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
-        return try? JSONDecoder().decode(type, from: data)
+    private func apply(_ data: LibraryData) {
+        papers = data.papers
+        collections = data.collections
+        savedSearches = data.savedSearches
+        customThemes = data.customThemes
+        selectedTheme = data.selectedTheme
     }
 
-    private func persist() {
+    var libraryData: LibraryData {
+        LibraryData(papers: papers, collections: collections,
+                    savedSearches: savedSearches, customThemes: customThemes,
+                    selectedTheme: selectedTheme)
+    }
+
+    func persist() {
         let encoder = JSONEncoder()
-        if let data = try? encoder.encode(papers) {
-            UserDefaults.standard.set(data, forKey: LibraryStore.papersKey)
-        }
-        if let data = try? encoder.encode(collections) {
-            UserDefaults.standard.set(data, forKey: LibraryStore.collectionsKey)
-        }
-        if let data = try? encoder.encode(savedSearches) {
-            UserDefaults.standard.set(data, forKey: LibraryStore.savedSearchesKey)
+        encoder.outputFormatting = [.sortedKeys]
+        if let data = try? encoder.encode(libraryData) {
+            try? data.write(to: LibraryStore.libraryFileURL, options: [.atomic])
         }
     }
+
+    /// Alpha.8 kept papers in UserDefaults and seeded examples. Migrate
+    /// only papers the user actually added/kept (non-example ids); the
+    /// example library does not carry over — v3 starts empty.
+    private func migrateFromAlpha8() {
+        let defaults = UserDefaults.standard
+        if let theme = defaults.string(forKey: "scholara.theme"),
+           ThemeId(rawValue: theme) != nil {
+            selectedTheme = theme
+        }
+        if let data = defaults.data(forKey: "scholara.papers.v1"),
+           let old = try? JSONDecoder().decode([Paper].self, from: data) {
+            papers = old.filter { !$0.id.hasPrefix("example-") }
+        }
+        if !papers.isEmpty {
+            if let data = defaults.data(forKey: "scholara.collections.v1"),
+               let old = try? JSONDecoder().decode([String].self, from: data) {
+                collections = old
+            }
+            if let data = defaults.data(forKey: "scholara.savedSearches.v1"),
+               let old = try? JSONDecoder().decode([SavedSearch].self, from: data) {
+                savedSearches = old
+            }
+        }
+        persist()
+    }
+
+    // MARK: Papers
 
     func paper(id: String?) -> Paper? {
         guard let id = id else { return nil }
@@ -264,7 +332,8 @@ final class LibraryStore: ObservableObject {
 
     @discardableResult
     func addPaper(title: String, authors: [String], year: Int, venue: String,
-                  type: String, doi: String) -> Paper {
+                  type: String, doi: String, abstractText: String = "",
+                  tags: [String] = []) -> Paper {
         let nextOrder = (papers.map { $0.addedOrder }.max() ?? 0) + 10
         let paper = Paper(
             id: UUID().uuidString,
@@ -274,8 +343,8 @@ final class LibraryStore: ObservableObject {
             venue: venue,
             type: type,
             doi: doi,
-            abstractText: "",
-            tags: [],
+            abstractText: abstractText,
+            tags: tags,
             collections: [],
             isFavorite: false,
             readingStatus: .unread,
@@ -288,6 +357,46 @@ final class LibraryStore: ObservableObject {
         persist()
         return paper
     }
+
+    /// Local create for a recognised identifier (no metadata invented).
+    @discardableResult
+    func addByIdentifier(kind: IdentifierKind, value: String) -> Paper {
+        addPaper(title: "\(kind.rawValue): \(value)", authors: [], year: 0,
+                 venue: "", type: kind == .isbn ? "book" : "journal-article",
+                 doi: kind == .doi ? value : "")
+    }
+
+    // MARK: Delete / trash
+
+    func moveToTrash(ids: [String]) {
+        for index in papers.indices where ids.contains(papers[index].id) {
+            papers[index].isTrashed = true
+        }
+        persist()
+    }
+
+    func restore(ids: [String]) {
+        for index in papers.indices where ids.contains(papers[index].id) {
+            papers[index].isTrashed = false
+        }
+        persist()
+    }
+
+    /// Permanently delete rows. There is no undo past this call.
+    func deletePermanently(ids: [String]) {
+        papers.removeAll { ids.contains($0.id) }
+        persist()
+    }
+
+    @discardableResult
+    func emptyTrash() -> Int {
+        let removed = papers.filter { $0.isTrashed }.count
+        papers.removeAll { $0.isTrashed }
+        persist()
+        return removed
+    }
+
+    // MARK: Collections / saved searches / themes
 
     func addCollection(named name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
@@ -302,6 +411,209 @@ final class LibraryStore: ObservableObject {
               !savedSearches.contains(where: { $0.name == trimmed }) else { return }
         savedSearches.append(SavedSearch(name: trimmed, query: query, isRecent: false))
         persist()
+    }
+
+    func saveCustomTheme(_ theme: CustomTheme, apply: Bool) {
+        customThemes.removeAll { $0.name == theme.name }
+        customThemes.append(theme)
+        if apply {
+            selectedTheme = "custom:" + theme.name
+        }
+        persist()
+    }
+
+    func deleteCustomTheme(named name: String) {
+        customThemes.removeAll { $0.name == name }
+        if selectedTheme == "custom:" + name {
+            selectedTheme = ThemeId.midnight.rawValue
+        }
+        persist()
+    }
+
+    /// The labelled demo library; returns how many papers were added.
+    @discardableResult
+    func loadExampleLibrary() -> Int {
+        var added = 0
+        for paper in Seed.papers where !papers.contains(where: { $0.id == paper.id }) {
+            papers.append(paper)
+            added += 1
+        }
+        for name in Seed.collections where !collections.contains(name) {
+            collections.append(name)
+        }
+        for search in Seed.savedSearches
+        where !savedSearches.contains(where: { $0.name == search.name }) {
+            savedSearches.append(search)
+        }
+        persist()
+        return added
+    }
+
+    // MARK: Import (BibTeX / RIS)
+
+    /// Parse + insert BibTeX/RIS text; returns papers added.
+    @discardableResult
+    func importText(_ text: String) -> Int {
+        let parsed = ImportParser.parse(text)
+        for entry in parsed {
+            _ = addPaper(
+                title: entry["title"] ?? "",
+                authors: (entry["authors"] ?? "")
+                    .split(separator: ";")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty },
+                year: Int(entry["year"] ?? "") ?? 0,
+                venue: entry["venue"] ?? "",
+                type: entry["type"] ?? "journal-article",
+                doi: entry["doi"] ?? "",
+                abstractText: entry["abstract"] ?? "",
+                tags: (entry["tags"] ?? "")
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+            )
+        }
+        return parsed.count
+    }
+
+    // MARK: Backup
+
+    /// The single-file backup zip (manifest + library.json +
+    /// settings.json). Entries are STORED so Android's zip reader and
+    /// this small reader both handle the container; an Android backup
+    /// restores here from its library.json entry.
+    func backupData() -> Data {
+        let manifest = "{\"format\":\"scholara-backup\",\"version\":1,"
+            + "\"platform\":\"ios\",\"app_version\":\"0.1.0-alpha.9\","
+            + "\"created_at_ms\":\(Int(Date().timeIntervalSince1970 * 1000))}"
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let library = (try? encoder.encode(libraryData)) ?? Data()
+        let settingsObject: [String: String] = ["selected_theme": selectedTheme]
+        let settings = (try? encoder.encode(settingsObject)) ?? Data()
+        return StoredZip.write(entries: [
+            ("manifest.json", Data(manifest.utf8)),
+            ("library.json", library),
+            ("settings.json", settings)
+        ])
+    }
+
+    /// Validate a picked backup without applying it; returns a summary
+    /// for the confirmation, or nil when it is not a Scholara backup.
+    func backupSummary(_ data: Data) -> String? {
+        guard let entries = StoredZip.read(data),
+              let manifest = entries["manifest.json"],
+              let manifestText = String(data: manifest, encoding: .utf8),
+              manifestText.contains("\"scholara-backup\""),
+              entries["library.json"] != nil else {
+            return nil
+        }
+        var count = 0
+        if let library = entries["library.json"],
+           let decoded = try? JSONDecoder().decode(LibraryData.self, from: library) {
+            count = decoded.papers.count
+        }
+        let platform = entries["library.sqlite"] != nil ? "Android" : "iOS"
+        return "Backup from \(platform) · \(count) papers. Restoring replaces "
+            + "the library and settings on this device. A safety copy of "
+            + "the current state is saved first."
+    }
+
+    /// Apply a confirmed restore. A safety copy is written first; its
+    /// file name is returned for the confirmation message.
+    func applyRestore(_ data: Data) -> String? {
+        guard let entries = StoredZip.read(data),
+              let library = entries["library.json"] else {
+            return nil
+        }
+        // Android library.json shape: {"papers":[...],...} with Android
+        // field names; iOS shape is LibraryData directly.
+        let restored: LibraryData?
+        if let decoded = try? JSONDecoder().decode(LibraryData.self, from: library) {
+            restored = decoded
+        } else {
+            restored = LibraryStore.decodeAndroidLibrary(library)
+        }
+        guard let restored = restored else { return nil }
+
+        let stamp = Int(Date().timeIntervalSince1970)
+        let safetyName = "backup-safety-\(stamp).zip"
+        let safetyURL = LibraryStore.libraryFileURL
+            .deletingLastPathComponent().appendingPathComponent(safetyName)
+        try? backupData().write(to: safetyURL, options: [.atomic])
+
+        apply(restored)
+        // Android backups carry settings (theme choice + custom themes)
+        // in settings.json rather than library.json; honour them.
+        if let settings = entries["settings.json"],
+           let object = try? JSONSerialization.jsonObject(with: settings),
+           let root = object as? [String: Any],
+           let prefs = root["scholara"] as? [String: Any] {
+            if let rawThemes = prefs["custom_themes"] as? String,
+               let data = rawThemes.data(using: .utf8),
+               let list = try? JSONSerialization.jsonObject(with: data),
+               let jsonStrings = list as? [String] {
+                customThemes = jsonStrings.compactMap {
+                    CustomTheme.fromJSON(Data($0.utf8))
+                }
+            }
+            if let theme = prefs["theme"] as? String {
+                selectedTheme = theme
+            }
+        }
+        persist()
+        return safetyName
+    }
+
+    /// Android backup payload -> LibraryData (field names differ:
+    /// creators/container_title/abstract_text/item_type/is_favorite/
+    /// reading_status/deleted, collections as names).
+    private static func decodeAndroidLibrary(_ data: Data) -> LibraryData? {
+        guard let object = try? JSONSerialization.jsonObject(with: data),
+              let root = object as? [String: Any],
+              let rawPapers = root["papers"] as? [[String: Any]] else {
+            return nil
+        }
+        var result = LibraryData()
+        var order = 10
+        for raw in rawPapers {
+            let creators = (raw["creators"] as? String) ?? ""
+            let authors = creators.split(separator: ";")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            let type = ((raw["item_type"] as? String) ?? "journal_article")
+                .replacingOccurrences(of: "_", with: "-")
+            result.papers.append(Paper(
+                id: (raw["id"] as? String) ?? UUID().uuidString,
+                title: (raw["title"] as? String) ?? "",
+                authors: authors,
+                year: (raw["year"] as? Int) ?? 0,
+                venue: (raw["container_title"] as? String) ?? "",
+                type: type,
+                doi: (raw["doi"] as? String) ?? "",
+                abstractText: (raw["abstract_text"] as? String) ?? "",
+                tags: (raw["tags"] as? [String]) ?? [],
+                collections: (raw["collections"] as? [String]) ?? [],
+                isFavorite: (raw["is_favorite"] as? Bool) ?? false,
+                readingStatus: ReadingStatus(
+                    rawValue: (raw["reading_status"] as? String) ?? "unread") ?? .unread,
+                priority: (raw["priority"] as? Int) ?? 0,
+                note: "",
+                isTrashed: (raw["deleted"] as? Bool) ?? false,
+                addedOrder: order
+            ))
+            order += 10
+        }
+        result.collections = (root["collections"] as? [String]) ?? []
+        if let searches = root["saved_searches"] as? [[String: Any]] {
+            result.savedSearches = searches.compactMap { entry in
+                guard let name = entry["name"] as? String else { return nil }
+                return SavedSearch(name: name,
+                                   query: (entry["query"] as? String) ?? "",
+                                   isRecent: false)
+            }
+        }
+        return result
     }
 
     // MARK: Scopes
@@ -320,7 +632,8 @@ final class LibraryStore: ObservableObject {
         case .trash:
             return papers.filter { $0.isTrashed }
         case .readingQueue:
-            return live.filter { $0.readingStatus == .reading }
+            return live.filter { $0.readingStatus == .unread
+                || $0.readingStatus == .reading }
         case .duplicates:
             var seen: [String: Int] = [:]
             for paper in live where !paper.doi.isEmpty {
@@ -331,14 +644,12 @@ final class LibraryStore: ObservableObject {
             return live.filter { $0.collections.contains(name) }
         case .savedSearch(let name):
             guard let search = savedSearches.first(where: { $0.name == name }) else { return [] }
-            if search.isRecent {
+            if search.isRecent || search.query.isEmpty {
                 return Array(live.sorted { $0.addedOrder > $1.addedOrder }.prefix(3))
             }
             return live.filter { $0.matches(query: search.query) }
         case .feed:
-            // TODO(rust-core): feeds need the Rust ingest crate; until then
-            // the example feed lists the journal articles already here.
-            return live.filter { $0.type == "journal-article" }
+            return []
         case .tag(let name):
             return live.filter { $0.tags.contains(name) }
         }
@@ -372,6 +683,16 @@ final class LibraryStore: ObservableObject {
         return tags.sorted()
     }
 
+    var collectionNames: [String] {
+        var names = collections
+        for paper in papers where !paper.isTrashed {
+            for name in paper.collections where !names.contains(name) {
+                names.append(name)
+            }
+        }
+        return names.sorted()
+    }
+
     func relatedPapers(to paper: Paper) -> [Paper] {
         papers.filter { other in
             other.id != paper.id && !other.isTrashed
@@ -380,7 +701,7 @@ final class LibraryStore: ObservableObject {
     }
 }
 
-// MARK: - Seed (fake example data only)
+// MARK: - Example library (fake demo data, loaded only on request)
 
 enum Seed {
     static let collections = ["Thesis", "Reading List"]
@@ -389,9 +710,8 @@ enum Seed {
         SavedSearch(name: "Recent PDFs", query: "", isRecent: true)
     ]
 
-    // Same fake papers as the Android seed (Alpha/Beta/Gamma), plus Delta
-    // from the approved mobile design and Epsilon/Zeta so sorting, tags and
-    // scopes have something to show. Every record is invented.
+    // Same fake papers as the Android demo library. Every record is
+    // invented and labelled as an example; never seeded on first launch.
     static let papers: [Paper] = [
         Paper(
             id: "example-alpha",
@@ -591,8 +911,9 @@ enum IdentifierValidator {
 
 // MARK: - Debug / screenshot routing
 
-/// CI screenshot routing: `SCHOLARA_SCREEN` (library, sidebar, details, add,
-/// palette, settings) and optionally `SCHOLARA_THEME`, passed as environment
+/// CI screenshot routing: `SCHOLARA_SCREEN` (empty, drawer, library,
+/// details, delete, backup, theme-editor, add, palette, settings),
+/// optionally `SCHOLARA_THEME` and `SCHOLARA_DEMO=1`, passed as environment
 /// variables (simctl: `SIMCTL_CHILD_SCHOLARA_SCREEN=details`) or as a launch
 /// argument (`SCHOLARA_SCREEN=details`). Harmless in normal use: unset means
 /// the library screen in the remembered theme.
@@ -616,5 +937,325 @@ enum DebugRouting {
     static var theme: ThemeId? {
         guard let raw = value(for: "SCHOLARA_THEME")?.lowercased() else { return nil }
         return ThemeId(rawValue: raw)
+    }
+
+    /// CI screenshot routing: load the labelled example library.
+    static var demo: Bool {
+        value(for: "SCHOLARA_DEMO") == "1"
+    }
+}
+
+// MARK: - Stored-entry zip (backup container)
+//
+// iOS has no zip library in the standard SDK, and the backup format
+// is a zip of stored (uncompressed) entries on both platforms, so
+// this small reader/writer is all that is needed. Android writes the
+// same stored entries (MobileLogic.writeBackup) and its ZipInputStream
+// reads this output; deflated entries are refused with nil rather
+// than guessed at.
+
+enum StoredZip {
+    private static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFFFFFF
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc >> 1) ^ (0xEDB88320 & (0 &- (crc & 1)))
+            }
+        }
+        return crc ^ 0xFFFFFFFF
+    }
+
+    private static func append16(_ value: UInt16, to data: inout Data) {
+        data.append(UInt8(value & 0xFF))
+        data.append(UInt8((value >> 8) & 0xFF))
+    }
+
+    private static func append32(_ value: UInt32, to data: inout Data) {
+        data.append(UInt8(value & 0xFF))
+        data.append(UInt8((value >> 8) & 0xFF))
+        data.append(UInt8((value >> 16) & 0xFF))
+        data.append(UInt8((value >> 24) & 0xFF))
+    }
+
+    static func write(entries: [(String, Data)]) -> Data {
+        var out = Data()
+        var central = Data()
+        for (name, payload) in entries {
+            let nameData = Data(name.utf8)
+            let crc = crc32(payload)
+            let offset = UInt32(out.count)
+            // Local file header.
+            append32(0x04034B50, to: &out)
+            append16(20, to: &out)          // version needed
+            append16(0x0800, to: &out)      // UTF-8 names
+            append16(0, to: &out)           // stored
+            append16(0, to: &out)           // time
+            append16(0x21, to: &out)        // date (1980-01-01)
+            append32(crc, to: &out)
+            append32(UInt32(payload.count), to: &out)
+            append32(UInt32(payload.count), to: &out)
+            append16(UInt16(nameData.count), to: &out)
+            append16(0, to: &out)           // extra length
+            out.append(nameData)
+            out.append(payload)
+            // Central directory entry.
+            append32(0x02014B50, to: &central)
+            append16(20, to: &central)      // version made by
+            append16(20, to: &central)      // version needed
+            append16(0x0800, to: &central)
+            append16(0, to: &central)
+            append16(0, to: &central)
+            append16(0x21, to: &central)
+            append32(crc, to: &central)
+            append32(UInt32(payload.count), to: &central)
+            append32(UInt32(payload.count), to: &central)
+            append16(UInt16(nameData.count), to: &central)
+            append16(0, to: &central)       // extra
+            append16(0, to: &central)       // comment
+            append16(0, to: &central)       // disk
+            append16(0, to: &central)       // internal attrs
+            append32(0, to: &central)       // external attrs
+            append32(offset, to: &central)
+            central.append(nameData)
+        }
+        let centralOffset = UInt32(out.count)
+        out.append(central)
+        append32(0x06054B50, to: &out)
+        append16(0, to: &out)
+        append16(0, to: &out)
+        append16(UInt16(entries.count), to: &out)
+        append16(UInt16(entries.count), to: &out)
+        append32(UInt32(central.count), to: &out)
+        append32(centralOffset, to: &out)
+        append16(0, to: &out)
+        return out
+    }
+
+    /// Read stored entries; nil when the data is not a stored zip or
+    /// exceeds the same 64 MB cap Android enforces.
+    static func read(_ data: Data) -> [String: Data]? {
+        guard data.count <= 64 * 1024 * 1024 else { return nil }
+        let bytes = [UInt8](data)
+        func u16(_ offset: Int) -> Int {
+            Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
+        }
+        func u32(_ offset: Int) -> Int {
+            Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
+                | (Int(bytes[offset + 2]) << 16) | (Int(bytes[offset + 3]) << 24)
+        }
+        var entries: [String: Data] = [:]
+        var offset = 0
+        while offset + 30 <= bytes.count, u32(offset) == 0x04034B50 {
+            let method = u16(offset + 8)
+            let compressedSize = u32(offset + 18)
+            let nameLength = u16(offset + 26)
+            let extraLength = u16(offset + 28)
+            let nameStart = offset + 30
+            let dataStart = nameStart + nameLength + extraLength
+            guard method == 0,
+                  dataStart + compressedSize <= bytes.count,
+                  nameStart + nameLength <= bytes.count else {
+                return nil
+            }
+            let name = String(bytes: bytes[nameStart..<(nameStart + nameLength)],
+                              encoding: .utf8) ?? ""
+            entries[name] = Data(bytes[dataStart..<(dataStart + compressedSize)])
+            offset = dataStart + compressedSize
+        }
+        return entries.isEmpty ? nil : entries
+    }
+}
+
+// MARK: - BibTeX / RIS import
+//
+// The same import convenience as Android's MobileLogic.parseImport:
+// typical Zotero/BibTeX exports, entries without a title skipped.
+
+enum ImportParser {
+    static func parse(_ text: String) -> [[String: String]] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("TY  -") || trimmed.contains("\nTY  -") {
+            return parseRis(text)
+        }
+        return parseBibtex(text)
+    }
+
+    private static func clean(_ value: String?) -> String {
+        guard let value = value else { return "" }
+        return value
+            .replacingOccurrences(of: "{", with: "")
+            .replacingOccurrences(of: "}", with: "")
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+    }
+
+    private static func firstYear(_ values: [String?]) -> String {
+        for value in values {
+            guard let value = value else { continue }
+            let digits = value.filter { $0.isNumber }
+            if digits.count >= 4 {
+                return String(digits.prefix(4))
+            }
+        }
+        return ""
+    }
+
+    private static func bibtexType(_ type: String) -> String {
+        switch type {
+        case "article": return "journal-article"
+        case "inproceedings", "conference": return "conference-paper"
+        case "book", "inbook", "incollection": return "book"
+        case "phdthesis", "mastersthesis", "thesis": return "thesis"
+        case "techreport", "report": return "report"
+        case "online", "misc": return "web-page"
+        default: return "journal-article"
+        }
+    }
+
+    private static func parseBibtex(_ text: String) -> [[String: String]] {
+        var papers: [[String: String]] = []
+        let chars = Array(text)
+        var index = 0
+        while index < chars.count {
+            guard let at = chars[index...].firstIndex(of: "@") else { break }
+            guard let brace = chars[at...].firstIndex(of: "{") else { break }
+            let type = String(chars[(at + 1)..<brace])
+                .trimmingCharacters(in: .whitespaces).lowercased()
+            var depth = 0
+            var end: Int? = nil
+            for position in brace..<chars.count {
+                if chars[position] == "{" { depth += 1 }
+                if chars[position] == "}" {
+                    depth -= 1
+                    if depth == 0 {
+                        end = position
+                        break
+                    }
+                }
+            }
+            guard let entryEnd = end else { break }
+            let body = String(chars[(brace + 1)..<entryEnd])
+            index = entryEnd + 1
+            if ["string", "preamble", "comment"].contains(type) { continue }
+            let fields = bibtexFields(body)
+            let title = clean(fields["title"])
+            if title.isEmpty { continue }
+            let venue = [fields["journaltitle"], fields["journal"],
+                         fields["booktitle"], fields["publisher"], fields["school"]]
+                .compactMap { $0 }.first(where: { !clean($0).isEmpty }) ?? ""
+            let keywords = [fields["keywords"], fields["tags"]]
+                .compactMap { $0 }.first(where: { !clean($0).isEmpty }) ?? ""
+            papers.append([
+                "title": title,
+                "authors": clean(fields["author"])
+                    .replacingOccurrences(of: " and ", with: "; "),
+                "year": firstYear([fields["year"], fields["date"]]),
+                "venue": clean(venue),
+                "doi": clean(fields["doi"]),
+                "abstract": clean(fields["abstract"]),
+                "tags": clean(keywords).replacingOccurrences(of: ";", with: ","),
+                "type": bibtexType(type)
+            ])
+        }
+        return papers
+    }
+
+    private static func bibtexFields(_ body: String) -> [String: String] {
+        var fields: [String: String] = [:]
+        guard let comma = body.firstIndex(of: ",") else { return fields }
+        let rest = Array(body[body.index(after: comma)...])
+        var i = 0
+        while i < rest.count {
+            while i < rest.count, rest[i].isWhitespace || rest[i] == "," {
+                i += 1
+            }
+            guard let equals = rest[i...].firstIndex(of: "=") else { break }
+            let name = String(rest[i..<equals])
+                .trimmingCharacters(in: .whitespaces).lowercased()
+            i = equals + 1
+            while i < rest.count, rest[i].isWhitespace { i += 1 }
+            var value = ""
+            if i < rest.count, rest[i] == "{" {
+                var depth = 0
+                var end: Int? = nil
+                for position in i..<rest.count {
+                    if rest[position] == "{" { depth += 1 }
+                    if rest[position] == "}" {
+                        depth -= 1
+                        if depth == 0 {
+                            end = position
+                            break
+                        }
+                    }
+                }
+                guard let valueEnd = end else { break }
+                value = String(rest[(i + 1)..<valueEnd])
+                i = valueEnd + 1
+            } else if i < rest.count, rest[i] == "\"" {
+                guard let end = rest[(i + 1)...].firstIndex(of: "\"") else { break }
+                value = String(rest[(i + 1)..<end])
+                i = end + 1
+            } else {
+                let end = rest[i...].firstIndex(of: ",") ?? rest.count
+                value = String(rest[i..<end]).trimmingCharacters(in: .whitespaces)
+                i = end
+            }
+            if !name.isEmpty {
+                fields[name] = value
+            }
+        }
+        return fields
+    }
+
+    private static func risType(_ type: String) -> String {
+        switch type.uppercased() {
+        case "JOUR": return "journal-article"
+        case "CONF", "CPAPER": return "conference-paper"
+        case "BOOK", "CHAP": return "book"
+        case "THES": return "thesis"
+        case "RPRT": return "report"
+        default: return "journal-article"
+        }
+    }
+
+    private static func parseRis(_ text: String) -> [[String: String]] {
+        var papers: [[String: String]] = []
+        var paper: [String: String]? = nil
+        var authors: [String] = []
+        var tags: [String] = []
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let raw = String(line)
+            guard raw.count >= 6 else { continue }
+            let chars = Array(raw)
+            guard chars[2] == " ", chars[3] == " ", chars[4] == "-" else { continue }
+            let tag = String(chars[0..<2])
+            let value = String(chars[6...]).trimmingCharacters(in: .whitespaces)
+            if tag == "TY" {
+                paper = ["type": risType(value)]
+                authors = []
+                tags = []
+            } else if tag == "ER" {
+                if var finished = paper, !clean(finished["title"]).isEmpty {
+                    finished["authors"] = authors.joined(separator: "; ")
+                    finished["tags"] = tags.joined(separator: ", ")
+                    papers.append(finished)
+                }
+                paper = nil
+            } else if paper != nil {
+                switch tag {
+                case "TI", "T1": paper?["title"] = value
+                case "AU", "A1": authors.append(value)
+                case "PY", "Y1": paper?["year"] = firstYear([value])
+                case "JO", "JF", "T2", "PB":
+                    if paper?["venue"] == nil { paper?["venue"] = value }
+                case "DO": paper?["doi"] = value
+                case "AB", "N2": paper?["abstract"] = value
+                case "KW": tags.append(value)
+                default: break
+                }
+            }
+        }
+        return papers
     }
 }

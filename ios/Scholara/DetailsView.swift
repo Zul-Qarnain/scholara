@@ -1,16 +1,20 @@
 import SwiftUI
 import UIKit
 
-/// Screen 3: the desktop inspector as a full screen — Details/Edit, star,
-/// abstract, reading status + priority, tags, related, citation with copy
-/// buttons, notes, attachments, delete. Everything stacks in one scroll
-/// view so nothing overlaps on a phone.
+/// Details, mobile v3 — inspector sections in one scroll view:
+/// Details/Edit, star, abstract, reading status + priority, tags,
+/// related, citation with copy buttons, notes, attachments, and
+/// Delete to Trash / Restore / Delete forever. Same labels as Android.
 struct DetailsView: View {
     @ObservedObject var store: LibraryStore
     let paperId: String
     let onBack: () -> Void
     let onSelectPaper: (String) -> Void
     let onAttachPDF: () -> Void
+    /// Moved to Trash; host shows the Undo snackbar.
+    var onTrashed: ([String]) -> Void = { _ in }
+    /// CI screenshot routing: present the delete confirmation at once.
+    var startWithDeleteConfirm: Bool = false
 
     @State private var editing = false
     @State private var draftTitle = ""
@@ -22,6 +26,7 @@ struct DetailsView: View {
     @State private var noteSaved = false
     @State private var copiedLabel: String? = nil
     @State private var confirmDelete = false
+    @State private var confirmPermanent = false
     @State private var addingTag = false
     @State private var newTag = ""
 
@@ -32,12 +37,8 @@ struct DetailsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 10) {
-                    Button(action: onBack) {
-                        Text("‹")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundColor(palette.textMuted)
-                            .padding(.horizontal, 4)
-                    }
+                    IconButton(palette: palette, glyph: "‹",
+                               label: "Back to library", action: onBack)
                     .buttonStyle(.plain)
                     .accessibilityLabel("Back to library")
                     Text("Details")
@@ -63,12 +64,26 @@ struct DetailsView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 14)
         }
-        .onAppear { loadDrafts() }
-        .alert("Delete this paper?", isPresented: $confirmDelete) {
+        .onAppear {
+            loadDrafts()
+            if startWithDeleteConfirm {
+                confirmDelete = true
+            }
+        }
+        .alert("Move this paper to Trash?", isPresented: $confirmDelete) {
             Button("Cancel", role: .cancel) {}
-            Button("Delete", role: .destructive) { deletePaper() }
+            Button("Move to Trash", role: .destructive) { deletePaper() }
         } message: {
-            Text("It moves to Trash on this device and can be restored from there.")
+            Text("It leaves the library but stays in Trash on this device, where it can be restored or deleted forever.")
+        }
+        .alert("Delete this paper forever?", isPresented: $confirmPermanent) {
+            Button("Cancel", role: .cancel) {}
+            Button("Delete forever", role: .destructive) {
+                store.deletePermanently(ids: [paperId])
+                onBack()
+            }
+        } message: {
+            Text("This permanently deletes it from this device's library. This cannot be undone.")
         }
         .alert("Add tag", isPresented: $addingTag) {
             TextField("tag name", text: $newTag)
@@ -138,20 +153,20 @@ struct DetailsView: View {
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundColor(paper.isFavorite ? palette.accent : palette.text)
                 .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                .frame(minHeight: 48)
                 .background(palette.buttonBg)
                 .cornerRadius(8)
         }
         .buttonStyle(.plain)
 
-        if !paper.abstractText.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                SectionLabel(palette: palette, title: "ABSTRACT")
-                Text(paper.abstractText)
-                    .font(.system(size: 14))
-                    .foregroundColor(palette.textMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+        VStack(alignment: .leading, spacing: 6) {
+            SectionLabel(palette: palette, title: "ABSTRACT")
+            Text(paper.abstractText.isEmpty
+                 ? "No abstract recorded." : paper.abstractText)
+                .font(.system(size: 14))
+                .foregroundColor(paper.abstractText.isEmpty
+                                 ? palette.textFaint : palette.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
         }
 
         // Reading status + priority.
@@ -168,7 +183,7 @@ struct DetailsView: View {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(palette.text)
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
+                            .frame(minHeight: 48)
                             .background(paper.readingStatus == status
                                         ? palette.cardActiveBg : palette.buttonBg)
                             .cornerRadius(8)
@@ -188,7 +203,7 @@ struct DetailsView: View {
                         .font(.system(size: 14))
                         .foregroundColor(palette.textMuted)
                         .padding(.horizontal, 6)
-                        .padding(.vertical, 8)
+                        .frame(minHeight: 48)
                 }
             }
         }
@@ -207,8 +222,8 @@ struct DetailsView: View {
                         Text("+ Add tag")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundColor(palette.tagText)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 48)
                             .background(palette.tagBg)
                             .cornerRadius(999)
                     }
@@ -310,27 +325,28 @@ struct DetailsView: View {
                 .foregroundColor(palette.textMuted)
             HStack(spacing: 10) {
                 if paper.isTrashed {
-                    BarButton(palette: palette, title: "Restore") {
-                        var updated = paper
-                        updated.isTrashed = false
-                        store.update(updated)
+                    BarButton(palette: palette, title: "Restore from Trash") {
+                        store.restore(ids: [paper.id])
                         onBack()
+                    }
+                    BarButton(palette: palette, title: "Delete forever") {
+                        confirmPermanent = true
                     }
                 } else {
                     Button {
                         confirmDelete = true
                     } label: {
                         Text("Delete")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(Color(hex: 0xf87171))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 48)
                             .background(palette.buttonBg)
                             .cornerRadius(8)
                     }
                     .buttonStyle(.plain)
                 }
-                Spacer()
+                Spacer(minLength: 0)
                 BarButton(palette: palette, title: "+ Attach PDF",
                           action: onAttachPDF)
             }
@@ -339,7 +355,9 @@ struct DetailsView: View {
     }
 
     private func venueLine(_ paper: Paper) -> String {
-        paper.venue.isEmpty ? String(paper.year) : "\(paper.year) · \(paper.venue)"
+        let parts = [paper.year > 0 ? String(paper.year) : "", paper.venue,
+                     paper.type].filter { !$0.isEmpty }
+        return parts.joined(separator: " · ")
     }
 
     private func copyButton(_ title: String, value: String) -> some View {
@@ -352,8 +370,8 @@ struct DetailsView: View {
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundColor(palette.text)
                 .fixedSize()
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 48)
                 .background(palette.buttonBg)
                 .cornerRadius(8)
         }
@@ -400,9 +418,8 @@ struct DetailsView: View {
     }
 
     private func deletePaper() {
-        guard var updated = paper else { return }
-        updated.isTrashed = true
-        store.update(updated)
+        store.moveToTrash(ids: [paperId])
+        onTrashed([paperId])
         onBack()
     }
 }

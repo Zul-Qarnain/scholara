@@ -241,6 +241,38 @@ public final class Backup {
                 }
             }
             LocalDb.get(context).replaceAll(items);
+            // iOS library.json also carries collections, saved
+            // searches, custom themes and the theme choice.
+            JSONArray collections = Ui.array(root, "collections");
+            for (int i = 0; i < collections.length(); i++) {
+                Store.addCollection(context, collections.optString(i));
+            }
+            JSONArray searches = Ui.array(root, "saved_searches");
+            if (searches.length() == 0) {
+                searches = Ui.array(root, "savedSearches");
+            }
+            for (int i = 0; i < searches.length(); i++) {
+                JSONObject search = searches.optJSONObject(i);
+                if (search != null) {
+                    Store.addSavedSearch(context, search.optString("name"),
+                            search.optString("query"));
+                }
+            }
+            JSONArray themes = Ui.array(root, "customThemes");
+            for (int i = 0; i < themes.length(); i++) {
+                JSONObject theme = themes.optJSONObject(i);
+                if (theme != null) {
+                    MobileLogic.ThemeData parsed =
+                            MobileLogic.themeFromJson(theme.toString());
+                    if (parsed != null) {
+                        Theme.saveCustomTheme(context, parsed);
+                    }
+                }
+            }
+            String selected = root.optString("selectedTheme", "");
+            if (!selected.isEmpty()) {
+                Theme.save(context, selected);
+            }
         } catch (JSONException e) {
             throw new IOException("The backup's library.json is not readable.");
         }

@@ -1,9 +1,13 @@
 import SwiftUI
 
-// Shared pieces of the shell, identical to the desktop/Android design:
-// no bottom tab bar, no floating action button, no Cupertino redesign.
+// Shared pieces of the mobile v3 shell — identical layout, labels and
+// tokens on Android: hamburger + logo + one-line title + icon actions
+// + overflow on top, Library/Search/＋/Queue/Settings bottom
+// navigation, edge-swipe drawer. Touch targets at least 48pt.
 
-/// The Scholara mark on its badge, as in the desktop top bar.
+/// The Scholara mark on its badge. The artwork is tinted with the
+/// theme's logo stroke (cream on Midnight/Ink, ink on Parchment) so
+/// it is visible in every theme, custom ones included.
 struct LogoBadge: View {
     let palette: Palette
     var size: CGFloat = 38
@@ -13,8 +17,10 @@ struct LogoBadge: View {
             RoundedRectangle(cornerRadius: 9)
                 .fill(palette.logoBadgeBg)
             Image("ScholaraLogo")
+                .renderingMode(.template)
                 .resizable()
                 .scaledToFit()
+                .foregroundColor(palette.logoStroke)
                 .padding(5)
         }
         .frame(width: size, height: size)
@@ -25,7 +31,27 @@ struct LogoBadge: View {
     }
 }
 
-/// A neutral top-bar / toolbar button ("⌘K", "+ Add", "Import", ...).
+/// A 48pt icon button (☰, ＋, ⌕, ⋮, ✕…).
+struct IconButton: View {
+    let palette: Palette
+    let glyph: String
+    let label: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(glyph)
+                .font(.system(size: 20))
+                .foregroundColor(palette.text)
+                .frame(width: 48, height: 48)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+}
+
+/// A neutral toolbar button ("Edit", "Restore", ...), 48pt tall.
 struct BarButton: View {
     let palette: Palette
     let title: String
@@ -34,12 +60,11 @@ struct BarButton: View {
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 14, weight: .semibold))
                 .foregroundColor(palette.text)
                 .lineLimit(1)
-                .fixedSize()
-                .padding(.horizontal, 6)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 48)
                 .background(palette.buttonBg)
                 .cornerRadius(8)
         }
@@ -47,7 +72,7 @@ struct BarButton: View {
     }
 }
 
-/// A filled accent button ("Add", "Save note" is neutral; this is accent).
+/// A filled accent button, 48pt tall.
 struct AccentButton: View {
     let palette: Palette
     let title: String
@@ -57,10 +82,11 @@ struct AccentButton: View {
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(enabled ? palette.onAccent : palette.textFaint)
+                .lineLimit(1)
                 .padding(.horizontal, 18)
-                .padding(.vertical, 9)
+                .frame(minHeight: 48)
                 .background(enabled ? palette.accent : palette.buttonBg)
                 .cornerRadius(8)
         }
@@ -82,7 +108,7 @@ struct SectionLabel: View {
     }
 }
 
-/// A #tag pill.
+/// A #tag pill, 48pt touch target.
 struct TagPill: View {
     let palette: Palette
     let title: String
@@ -91,8 +117,9 @@ struct TagPill: View {
         Text(title)
             .font(.system(size: 13, weight: .medium))
             .foregroundColor(palette.tagText)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
+            .lineLimit(1)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 48)
             .background(palette.tagBg)
             .cornerRadius(999)
     }
@@ -125,7 +152,7 @@ struct StyledTextField: View {
                 .textInputAutocapitalization(autoCapitalize ? .sentences : .never)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .frame(minHeight: 48)
         .background(palette.codeBg)
         .cornerRadius(8)
         .overlay(
@@ -135,53 +162,160 @@ struct StyledTextField: View {
     }
 }
 
-/// The top bar: logo badge, name + version line, and the desktop actions.
-/// Tapping the badge opens the sidebar drawer (the mobile equivalent of the
-/// desktop's always-visible sidebar).
+/// The v3 top bar: ☰ (48pt) + logo + "Scholara" (one line,
+/// ellipsised, min width 72, never wraps) + ＋ / ⌕ / ⋮ icon actions.
+/// Below 360pt the search icon collapses into the overflow. Overflow
+/// holds Import / Sync / Backup / Settings and the command palette.
 struct TopBar: View {
     let palette: Palette
-    let themeLabel: String
-    let onLogo: () -> Void
+    let width: CGFloat
+    let onDrawer: () -> Void
     let onPalette: () -> Void
     let onAdd: () -> Void
     let onImport: () -> Void
     let onSync: () -> Void
+    let onBackup: () -> Void
     let onSettings: () -> Void
+    let onSearch: () -> Void
+
+    @State private var showOverflow = false
 
     var body: some View {
-        HStack(alignment: .center, spacing: 6) {
-            Button(action: onLogo) {
-                LogoBadge(palette: palette, size: 34)
+        HStack(alignment: .center, spacing: 2) {
+            IconButton(palette: palette, glyph: "☰",
+                       label: "Open navigation drawer", action: onDrawer)
+            Button(action: onDrawer) {
+                LogoBadge(palette: palette, size: 36)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Open sidebar")
+            .accessibilityLabel("Scholara")
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Scholara")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundColor(palette.text)
-                    .lineLimit(1)
-                Text("v0.1.0-alpha.8")
-                    .font(.system(size: 9))
-                    .foregroundColor(palette.textMuted)
-                    .lineLimit(1)
-                Text("local-first · \(themeLabel)")
-                    .font(.system(size: 9))
-                    .foregroundColor(palette.textMuted)
-                    .lineLimit(1)
-            }
-            .frame(width: 96, alignment: .leading)
+            Text("Scholara")
+                .font(.system(size: 19, weight: .bold))
+                .foregroundColor(palette.text)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(minWidth: 72, alignment: .leading)
+                .padding(.leading, 8)
 
             Spacer(minLength: 0)
 
-            BarButton(palette: palette, title: "⌘K", action: onPalette)
-            BarButton(palette: palette, title: "+ Add", action: onAdd)
-            BarButton(palette: palette, title: "Import", action: onImport)
-            BarButton(palette: palette, title: "Sync", action: onSync)
-            BarButton(palette: palette, title: "⚙", action: onSettings)
+            IconButton(palette: palette, glyph: "＋",
+                       label: "Add paper", action: onAdd)
+            if width >= 360 {
+                IconButton(palette: palette, glyph: "⌕",
+                           label: "Search", action: onSearch)
+            }
+            IconButton(palette: palette, glyph: "⋮", label: "More actions") {
+                showOverflow = true
+            }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 4)
+        .frame(minHeight: 56)
         .background(palette.barBg)
+        .confirmationDialog("Scholara", isPresented: $showOverflow,
+                            titleVisibility: .visible) {
+            Button("Command palette") { onPalette() }
+            Button("Import BibTeX / RIS") { onImport() }
+            Button("Sync") { onSync() }
+            Button("Backup") { onBackup() }
+            Button("Settings") { onSettings() }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+}
+
+/// Bottom navigation: Library / Search / centre ＋ Add (accent
+/// circle) / Queue / Settings. Height 64 plus the home-indicator
+/// safe area, which the shell adds below it.
+struct BottomNav: View {
+    let palette: Palette
+    /// library / search / queue / settings / ""
+    let active: String
+    let onLibrary: () -> Void
+    let onSearch: () -> Void
+    let onAdd: () -> Void
+    let onQueue: () -> Void
+    let onSettings: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 0) {
+            item(glyph: "▤", label: "Library", key: "library", action: onLibrary)
+            item(glyph: "⌕", label: "Search", key: "search", action: onSearch)
+
+            Button(action: onAdd) {
+                Text("＋")
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundColor(palette.onAccent)
+                    .frame(width: 52, height: 52)
+                    .background(palette.accent)
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Add paper")
+            .frame(maxWidth: .infinity)
+
+            item(glyph: "☰", label: "Queue", key: "queue", action: onQueue)
+            item(glyph: "⚙", label: "Settings", key: "settings", action: onSettings)
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 4)
+        .frame(minHeight: 64)
+        .background(palette.barBg)
+    }
+
+    private func item(glyph: String, label: String, key: String,
+                      action: @escaping () -> Void) -> some View {
+        let isActive = active == key
+        return Button(action: action) {
+            VStack(spacing: 2) {
+                Text(glyph)
+                    .font(.system(size: 19, weight: isActive ? .bold : .regular))
+                Text(label)
+                    .font(.system(size: 12, weight: isActive ? .bold : .regular))
+                    .lineLimit(1)
+            }
+            .foregroundColor(isActive ? palette.accent : palette.textMuted)
+            .frame(maxWidth: .infinity, minHeight: 56)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+}
+
+/// Undo snackbar above the bottom navigation.
+struct UndoSnackbar: View {
+    let palette: Palette
+    let message: String
+    let onUndo: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(message)
+                .font(.system(size: 14))
+                .foregroundColor(palette.text)
+                .lineLimit(2)
+            Spacer(minLength: 0)
+            Button(action: onUndo) {
+                Text("Undo")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(palette.accent)
+                    .frame(minWidth: 56, minHeight: 48)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, 8)
+        .padding(.vertical, 4)
+        .background(palette.cardActiveBg)
+        .cornerRadius(10)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(palette.border, lineWidth: 1)
+        )
+        .padding(.horizontal, 14)
     }
 }

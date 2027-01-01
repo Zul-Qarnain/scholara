@@ -1,9 +1,11 @@
 import SwiftUI
 
-// The colour schemes of the Scholara shell, copied value-for-value from
-// `crates/scholara-ui/src/theme.rs` (the desktop palettes). Android and iOS
-// are the same design as desktop, so the roles and hex values must not drift:
-// if a palette changes in theme.rs, change it here too.
+// The colour schemes of the Scholara shell: the three desktop palettes
+// (Midnight / Parchment / Ink, copied value-for-value from
+// `crates/scholara-ui/src/theme.rs`) plus user-made custom themes.
+// Android and iOS share the same roles and the same custom-theme JSON
+// interchange shape, so a theme exported on one phone imports on the other:
+// {"name":...,"is_dark":bool,"colors":{"app_bg":"#0A1018",...}}
 
 extension Color {
     init(hex: UInt32) {
@@ -136,4 +138,204 @@ enum ThemeId: String, CaseIterable {
         onAccent: Color(hex: 0x241a08),
         isDark: true
     )
+}
+
+
+// MARK: - Custom themes
+
+/// Colour roles of a custom theme, in editor/export order. Identical
+/// to Android's MobileLogic.THEME_ROLES.
+enum ThemeRoles {
+    static let all: [String] = [
+        "app_bg", "panel_bg", "bar_bg", "card_bg", "card_active_bg",
+        "border", "text", "text_muted", "text_faint", "accent",
+        "tag_bg", "tag_text", "button_bg", "button_hover_bg", "code_bg",
+        "logo_stroke", "logo_badge_bg", "on_accent"
+    ]
+
+    static let labels: [String: String] = [
+        "app_bg": "App background", "panel_bg": "Panel background",
+        "bar_bg": "Bar background", "card_bg": "Card background",
+        "card_active_bg": "Card active background", "border": "Border",
+        "text": "Text", "text_muted": "Text muted", "text_faint": "Text faint",
+        "accent": "Accent", "tag_bg": "Tag background", "tag_text": "Tag text",
+        "button_bg": "Button background",
+        "button_hover_bg": "Button hover background",
+        "code_bg": "Code background", "logo_stroke": "Logo stroke",
+        "logo_badge_bg": "Logo badge background", "on_accent": "On accent"
+    ]
+}
+
+/// One custom theme — the exact interchange shape both platforms use.
+/// CodingKeys keep the JSON keys snake_case (`is_dark`, role names).
+struct CustomTheme: Codable, Equatable, Identifiable {
+    var name: String
+    var isDark: Bool
+    var colors: [String: String]
+
+    var id: String { name }
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case isDark = "is_dark"
+        case colors
+    }
+
+    /// Valid only with a non-empty name and a hex colour for every role;
+    /// a partial theme is never applied.
+    var isValid: Bool {
+        !name.trimmingCharacters(in: .whitespaces).isEmpty
+            && ThemeRoles.all.allSatisfy { HexColor.normalise(colors[$0] ?? "") != nil }
+    }
+
+    var palette: Palette {
+        Palette(colors: colors, isDark: isDark)
+    }
+
+    /// Export JSON with roles in the shared order.
+    func exportJSON() -> String {
+        var parts: [String] = []
+        for role in ThemeRoles.all {
+            let hex = HexColor.normalise(colors[role] ?? "") ?? "#000000"
+            parts.append("\"\(role)\":\"\(hex)\"")
+        }
+        let escapedName = name
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "{\"name\":\"\(escapedName)\",\"is_dark\":\(isDark),"
+            + "\"colors\":{\(parts.joined(separator: ","))}}"
+    }
+
+    static func fromJSON(_ data: Data) -> CustomTheme? {
+        guard let theme = try? JSONDecoder().decode(CustomTheme.self, from: data),
+              theme.isValid else {
+            return nil
+        }
+        var normalised = theme
+        for role in ThemeRoles.all {
+            normalised.colors[role] = HexColor.normalise(theme.colors[role] ?? "")
+        }
+        normalised.name = theme.name.trimmingCharacters(in: .whitespaces)
+        return normalised
+    }
+}
+
+extension Palette {
+    /// Build a palette from role hex strings (custom themes, previews).
+    init(colors: [String: String], isDark: Bool) {
+        func color(_ role: String) -> Color {
+            Color(hexString: colors[role] ?? "#000000")
+        }
+        self.init(
+            appBg: color("app_bg"), panelBg: color("panel_bg"),
+            barBg: color("bar_bg"), cardBg: color("card_bg"),
+            cardActiveBg: color("card_active_bg"), border: color("border"),
+            text: color("text"), textMuted: color("text_muted"),
+            textFaint: color("text_faint"), accent: color("accent"),
+            tagBg: color("tag_bg"), tagText: color("tag_text"),
+            buttonBg: color("button_bg"),
+            buttonHoverBg: color("button_hover_bg"), codeBg: color("code_bg"),
+            logoStroke: color("logo_stroke"),
+            logoBadgeBg: color("logo_badge_bg"), onAccent: color("on_accent"),
+            isDark: isDark
+        )
+    }
+}
+
+extension ThemeId {
+    /// The builtin as a custom-theme record (editor starting point).
+    var themeData: CustomTheme {
+        switch self {
+        case .midnight:
+            return CustomTheme(name: "Midnight", isDark: true, colors: [
+                "app_bg": "#0A1018", "panel_bg": "#0E1622", "bar_bg": "#0B131E",
+                "card_bg": "#141D2B", "card_active_bg": "#1E2C42",
+                "border": "#1D2A3D", "text": "#E6EDF7", "text_muted": "#8397B0",
+                "text_faint": "#5D708A", "accent": "#38BDF8", "tag_bg": "#153043",
+                "tag_text": "#7DD3FC", "button_bg": "#1A2637",
+                "button_hover_bg": "#24344A", "code_bg": "#0B1220",
+                "logo_stroke": "#F2E4D4", "logo_badge_bg": "#16293B",
+                "on_accent": "#06121C"
+            ])
+        case .parchment:
+            return CustomTheme(name: "Parchment", isDark: false, colors: [
+                "app_bg": "#F7EEE2", "panel_bg": "#F2E4D4", "bar_bg": "#ECDCC6",
+                "card_bg": "#FBF5EC", "card_active_bg": "#E8D3B4",
+                "border": "#DCC6A5", "text": "#2B2118", "text_muted": "#6B5A49",
+                "text_faint": "#947F68", "accent": "#9A6333", "tag_bg": "#EADCC4",
+                "tag_text": "#7A4F28", "button_bg": "#ECDFCA",
+                "button_hover_bg": "#E1CDB0", "code_bg": "#F8F1E6",
+                "logo_stroke": "#1F2937", "logo_badge_bg": "#EADCC4",
+                "on_accent": "#FDF8F2"
+            ])
+        case .ink:
+            return CustomTheme(name: "Ink", isDark: true, colors: [
+                "app_bg": "#14110E", "panel_bg": "#1B1713", "bar_bg": "#181410",
+                "card_bg": "#231E19", "card_active_bg": "#352C23",
+                "border": "#342C23", "text": "#F2E4D4", "text_muted": "#B9A58C",
+                "text_faint": "#8A7862", "accent": "#D9A441", "tag_bg": "#3A2F1C",
+                "tag_text": "#E8C789", "button_bg": "#2A231C",
+                "button_hover_bg": "#3A3026", "code_bg": "#0F0D0B",
+                "logo_stroke": "#F2E4D4", "logo_badge_bg": "#2C241C",
+                "on_accent": "#241A08"
+            ])
+        }
+    }
+}
+
+/// Hex colour validation/normalisation and WCAG contrast, matching
+/// Android's MobileLogic.
+enum HexColor {
+    /// "#RGB" / "#RRGGBB" (any case) -> "#RRGGBB" uppercase, else nil.
+    static func normalise(_ raw: String) -> String? {
+        let value = raw.trimmingCharacters(in: .whitespaces)
+        let hexDigits = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
+        if value.count == 4, value.hasPrefix("#"),
+           value.dropFirst().unicodeScalars.allSatisfy({ hexDigits.contains($0) }) {
+            var out = "#"
+            for character in value.dropFirst() {
+                out.append(character)
+                out.append(character)
+            }
+            return out.uppercased()
+        }
+        if value.count == 7, value.hasPrefix("#"),
+           value.dropFirst().unicodeScalars.allSatisfy({ hexDigits.contains($0) }) {
+            return value.uppercased()
+        }
+        return nil
+    }
+
+    private static func luminance(_ hex: String) -> Double {
+        guard let value = normalise(hex) else { return 0 }
+        let digits = Array(value.dropFirst())
+        var channels: [Double] = []
+        for index in 0..<3 {
+            let pair = String(digits[index * 2]) + String(digits[index * 2 + 1])
+            let component = Double(Int(pair, radix: 16) ?? 0) / 255.0
+            channels.append(component <= 0.03928
+                ? component / 12.92
+                : pow((component + 0.055) / 1.055, 2.4))
+        }
+        return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+    }
+
+    /// WCAG contrast ratio between two hex colours (1.0 ... 21.0).
+    static func contrastRatio(_ a: String, _ b: String) -> Double {
+        let light = max(luminance(a), luminance(b))
+        let dark = min(luminance(a), luminance(b))
+        return (light + 0.05) / (dark + 0.05)
+    }
+}
+
+extension Color {
+    init(hexString: String) {
+        let value = HexColor.normalise(hexString) ?? "#000000"
+        let digits = Array(value.dropFirst())
+        func component(_ index: Int) -> Double {
+            let pair = String(digits[index * 2]) + String(digits[index * 2 + 1])
+            return Double(Int(pair, radix: 16) ?? 0) / 255.0
+        }
+        self.init(red: component(0), green: component(1), blue: component(2))
+    }
 }

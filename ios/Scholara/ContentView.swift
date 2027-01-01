@@ -1,8 +1,12 @@
 import SwiftUI
 
-/// The shell: top bar + search always visible (as on desktop/Android), one
-/// of Library / Details / Settings below, and the sidebar drawer, Add card
-/// and command palette as overlays. No bottom tab bar, no FAB.
+/// The shell, mobile v3 — identical to Android: top bar (☰ + logo +
+/// Scholara + icon actions + overflow), bottom navigation
+/// (Library / Search / centre ＋ / Queue / Settings), edge-swipe
+/// drawer with scrim, empty library on first launch. Tablet widths
+/// get a permanent drawer (≥600) and a details pane (≥840) from the
+/// same components. Safe areas come from the system; the status-bar
+/// region is tinted with the bar colour, never a black shade.
 struct ContentView: View {
     @StateObject private var store = LibraryStore()
 
@@ -12,206 +16,262 @@ struct ContentView: View {
         case settings
     }
 
-    @State private var screen: Screen
+    @State private var screen: Screen = .library
     @State private var scope: Scope = .all
     @State private var sort: SortMode = .newest
     @State private var query: String = ""
-    @State private var selectedId: String? = "example-alpha"
-    @State private var showSidebar: Bool
-    @State private var showAdd: Bool
-    @State private var showPalette: Bool
-    @State private var addPrefill: String
-    @State private var palettePrefill: String
+    @State private var searchActive = false
+    @State private var selectedId: String? = nil
+    @State private var showSidebar = false
+    @State private var showAdd = false
+    @State private var showImport = false
+    @State private var showPalette = false
+    @State private var addManuallyFirst = false
+    @State private var settingsFocusBackup = false
+    @State private var settingsThemeEditor = false
+    @State private var deleteConfirmFirst = false
+    @State private var undoIds: [String] = []
+    @State private var toast: String? = nil
 
-    // Honest "not wired yet" dialogs (Import / Sync / updates / attach / feed).
+    // Honest "not wired yet" dialogs (Sync / updates / attach / feed).
     @State private var infoTitle = ""
     @State private var infoMessage = ""
     @State private var showInfo = false
 
-    // Sidebar "+" prompts.
+    // Drawer "+" prompts.
     @State private var showAddCollection = false
     @State private var newCollectionName = ""
     @State private var showAddSavedSearch = false
     @State private var newSavedSearchName = ""
 
-    init() {
-        // Screenshot routing for CI (SCHOLARA_SCREEN); defaults to library.
-        switch DebugRouting.screen {
-        case "sidebar":
-            _screen = State(initialValue: .library)
-            _showSidebar = State(initialValue: true)
-            _showAdd = State(initialValue: false)
-            _showPalette = State(initialValue: false)
-            _addPrefill = State(initialValue: "")
-            _palettePrefill = State(initialValue: "")
-        case "details":
-            _screen = State(initialValue: .details)
-            _showSidebar = State(initialValue: false)
-            _showAdd = State(initialValue: false)
-            _showPalette = State(initialValue: false)
-            _addPrefill = State(initialValue: "")
-            _palettePrefill = State(initialValue: "")
-        case "add":
-            _screen = State(initialValue: .library)
-            _showSidebar = State(initialValue: false)
-            _showAdd = State(initialValue: true)
-            _showPalette = State(initialValue: false)
-            _addPrefill = State(initialValue: "10.0000/example.alpha")
-            _palettePrefill = State(initialValue: "")
-        case "palette":
-            _screen = State(initialValue: .library)
-            _showSidebar = State(initialValue: false)
-            _showAdd = State(initialValue: false)
-            _showPalette = State(initialValue: true)
-            _addPrefill = State(initialValue: "")
-            _palettePrefill = State(initialValue: "local-first")
-        case "settings":
-            _screen = State(initialValue: .settings)
-            _showSidebar = State(initialValue: false)
-            _showAdd = State(initialValue: false)
-            _showPalette = State(initialValue: false)
-            _addPrefill = State(initialValue: "")
-            _palettePrefill = State(initialValue: "")
-        default:
-            _screen = State(initialValue: .library)
-            _showSidebar = State(initialValue: false)
-            _showAdd = State(initialValue: false)
-            _showPalette = State(initialValue: false)
-            _addPrefill = State(initialValue: "")
-            _palettePrefill = State(initialValue: "")
-        }
-    }
-
     private var palette: Palette { store.palette }
 
     var body: some View {
-        ZStack {
-            palette.appBg.ignoresSafeArea()
+        GeometryReader { geometry in
+            let width = geometry.size.width
+            let permanentDrawer = width >= 600
+            let widePanes = width >= 840
 
-            VStack(spacing: 0) {
-                TopBar(
-                    palette: palette,
-                    themeLabel: store.themeId.label,
-                    onLogo: { withAnimation(.easeInOut(duration: 0.2)) { showSidebar = true } },
-                    onPalette: { palettePrefill = ""; showPalette = true },
-                    onAdd: { addPrefill = ""; showAdd = true },
-                    onImport: { showImportInfo() },
-                    onSync: { showSyncInfo() },
-                    onSettings: { screen = .settings }
-                )
+            ZStack(alignment: .bottom) {
+                palette.appBg.ignoresSafeArea()
 
-                StyledTextField(palette: palette,
-                                placeholder: "Search all papers, authors, tags...",
-                                text: $query, autoCapitalize: false,
-                                onSubmit: { screen = .library })
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 10)
-                    .background(palette.barBg)
+                VStack(spacing: 0) {
+                    // Status-bar region tinted to the bar colour.
+                    palette.barBg
+                        .frame(height: geometry.safeAreaInsets.top)
+                        .ignoresSafeArea(edges: .top)
 
-                Divider().background(palette.border)
-
-                switch screen {
-                case .library:
-                    LibraryView(
-                        store: store,
-                        scope: $scope,
-                        sort: $sort,
-                        query: query,
-                        selectedId: selectedId,
-                        onOpenSidebar: {
-                            withAnimation(.easeInOut(duration: 0.2)) { showSidebar = true }
+                    TopBar(
+                        palette: palette,
+                        width: width,
+                        onDrawer: {
+                            if !permanentDrawer {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    showSidebar = true
+                                }
+                            }
                         },
-                        onSelectPaper: { id in
-                            selectedId = id
-                            screen = .details
-                        }
-                    )
-                case .details:
-                    DetailsView(
-                        store: store,
-                        paperId: selectedId ?? "",
-                        onBack: { screen = .library },
-                        onSelectPaper: { id in selectedId = id },
-                        onAttachPDF: { showAttachInfo() }
-                    )
-                    .id(selectedId ?? "none")
-                case .settings:
-                    SettingsView(
-                        store: store,
-                        onBack: { screen = .library },
-                        onCheckUpdates: { showUpdatesInfo() }
-                    )
-                }
-            }
-
-            if showSidebar {
-                HStack(spacing: 0) {
-                    SidebarView(
-                        store: store,
-                        scope: $scope,
-                        onClose: {
-                            withAnimation(.easeInOut(duration: 0.2)) { showSidebar = false }
+                        onPalette: { showPalette = true },
+                        onAdd: { addManuallyFirst = false; showAdd = true },
+                        onImport: { showImport = true },
+                        onSync: { showSyncInfo() },
+                        onBackup: {
+                            settingsFocusBackup = true
+                            screen = .settings
+                        },
+                        onSettings: { screen = .settings },
+                        onSearch: {
                             screen = .library
-                        },
-                        onSync: {
-                            showSidebar = false
-                            showSyncInfo()
-                        },
-                        onAddFeed: {
-                            showSidebar = false
-                            showFeedInfo()
-                        },
-                        onAddCollection: { showAddCollection = true },
-                        onAddSavedSearch: { showAddSavedSearch = true }
-                    )
-                    .frame(width: 320)
-                    .transition(.move(edge: .leading))
-
-                    Color.black.opacity(0.45)
-                        .onTapGesture {
-                            withAnimation(.easeInOut(duration: 0.2)) { showSidebar = false }
+                            searchActive = true
                         }
-                }
-                .ignoresSafeArea()
-            }
+                    )
 
-            if showAdd {
-                dimmedOverlay(onDismiss: { showAdd = false }) {
-                    AddView(
-                        store: store,
-                        prefill: addPrefill,
-                        onClose: { showAdd = false },
-                        onAdded: { id in
-                            showAdd = false
-                            scope = .all
+                    if searchActive {
+                        StyledTextField(
+                            palette: palette,
+                            placeholder: "Search all papers, authors, tags...",
+                            text: $query, autoCapitalize: false,
+                            onSubmit: { screen = .library }
+                        )
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 10)
+                        .background(palette.barBg)
+                    }
+
+                    Divider().background(palette.border)
+
+                    HStack(spacing: 0) {
+                        if permanentDrawer {
+                            sidebar(showClose: false)
+                                .frame(width: 240)
+                            Divider().background(palette.border)
+                        }
+
+                        mainContent(widePanes: widePanes)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        if widePanes {
+                            Divider().background(palette.border)
+                            detailPane
+                                .frame(width: 320)
+                        }
+                    }
+                    .frame(maxHeight: .infinity)
+
+                    Divider().background(palette.border)
+                    BottomNav(
+                        palette: palette,
+                        active: activeTab,
+                        onLibrary: {
+                            searchActive = false
                             query = ""
-                            selectedId = id
+                            scope = .all
                             screen = .library
-                        }
-                    )
-                }
-            }
-
-            if showPalette {
-                dimmedOverlay(onDismiss: { showPalette = false }) {
-                    PaletteView(
-                        store: store,
-                        prefill: palettePrefill,
-                        onClose: { showPalette = false },
-                        onOpenPaper: { id in
-                            showPalette = false
-                            selectedId = id
-                            screen = .details
                         },
-                        onCommand: { command in
-                            showPalette = false
-                            run(command)
-                        }
+                        onSearch: {
+                            screen = .library
+                            searchActive = true
+                        },
+                        onAdd: { addManuallyFirst = false; showAdd = true },
+                        onQueue: {
+                            searchActive = false
+                            scope = .readingQueue
+                            screen = .library
+                        },
+                        onSettings: { screen = .settings }
                     )
+                    // Gesture-bar safe padding.
+                    palette.barBg
+                        .frame(height: geometry.safeAreaInsets.bottom)
+                        .ignoresSafeArea(edges: .bottom)
+                }
+
+                // Edge-swipe affordance (left 24pt strip).
+                if !permanentDrawer, !showSidebar {
+                    HStack(spacing: 0) {
+                        Color.clear
+                            .frame(width: 24)
+                            .contentShape(Rectangle())
+                            .gesture(
+                                DragGesture(minimumDistance: 24)
+                                    .onEnded { value in
+                                        if value.translation.width > 56,
+                                           abs(value.translation.height)
+                                               < value.translation.width {
+                                            withAnimation(.easeInOut(duration: 0.2)) {
+                                                showSidebar = true
+                                            }
+                                        }
+                                    }
+                            )
+                        Spacer()
+                    }
+                }
+
+                if showSidebar, !permanentDrawer {
+                    HStack(spacing: 0) {
+                        sidebar(showClose: true)
+                            .frame(width: min(width * 0.85, 320))
+                            .transition(.move(edge: .leading))
+                            .gesture(
+                                DragGesture(minimumDistance: 24)
+                                    .onEnded { value in
+                                        if value.translation.width < -56 {
+                                            withAnimation(.easeInOut(duration: 0.2)) {
+                                                showSidebar = false
+                                            }
+                                        }
+                                    }
+                            )
+                        Color.black.opacity(0.55)
+                            .onTapGesture {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    showSidebar = false
+                                }
+                            }
+                    }
+                    .ignoresSafeArea()
+                }
+
+                if showAdd {
+                    dimmedOverlay(onDismiss: { showAdd = false }) {
+                        AddView(
+                            store: store,
+                            prefill: "",
+                            startManually: addManuallyFirst,
+                            onClose: { showAdd = false },
+                            onAdded: { id in
+                                showAdd = false
+                                scope = .all
+                                query = ""
+                                searchActive = false
+                                selectedId = id
+                                screen = .library
+                            }
+                        )
+                    }
+                }
+
+                if showImport {
+                    dimmedOverlay(onDismiss: { showImport = false }) {
+                        ImportView(store: store, onClose: { showImport = false }) { added in
+                            showImport = false
+                            scope = .all
+                            screen = .library
+                            toast = "Imported \(added) \(added == 1 ? "paper" : "papers")."
+                        }
+                    }
+                }
+
+                if showPalette {
+                    dimmedOverlay(onDismiss: { showPalette = false }) {
+                        PaletteView(
+                            store: store,
+                            prefill: "",
+                            onClose: { showPalette = false },
+                            onOpenPaper: { id in
+                                showPalette = false
+                                selectedId = id
+                                screen = .details
+                            },
+                            onCommand: { command in
+                                showPalette = false
+                                run(command)
+                            }
+                        )
+                    }
+                }
+
+                if !undoIds.isEmpty {
+                    UndoSnackbar(palette: palette, message: "Moved to Trash.") {
+                        store.restore(ids: undoIds)
+                        undoIds = []
+                        toast = "Restored."
+                    }
+                    .padding(.bottom, 84)
+                } else if let toast = toast {
+                    Text(toast)
+                        .font(.system(size: 14))
+                        .foregroundColor(palette.text)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 48)
+                        .background(palette.cardActiveBg)
+                        .cornerRadius(10)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(palette.border, lineWidth: 1)
+                        )
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 84)
+                        .onTapGesture { self.toast = nil }
                 }
             }
         }
+        // The shell pads itself with geometry.safeAreaInsets (status
+        // bar tinted barBg, gesture bar below the bottom nav).
+        .ignoresSafeArea()
         .preferredColorScheme(palette.isDark ? .dark : .light)
+        .onAppear { routeScreen() }
         .alert(infoTitle, isPresented: $showInfo) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -238,8 +298,118 @@ struct ContentView: View {
                 newSavedSearchName = ""
             }
         } message: {
-            Text("Saves the current search text so it can be reopened from the sidebar.")
+            Text("Saves the current search text so it can be reopened from the drawer.")
         }
+    }
+
+    private var activeTab: String {
+        if screen == .settings { return "settings" }
+        if searchActive { return "search" }
+        if scope == .readingQueue { return "queue" }
+        if scope == .all { return "library" }
+        return ""
+    }
+
+    @ViewBuilder
+    private func mainContent(widePanes: Bool) -> some View {
+        switch screen {
+        case .library:
+            LibraryView(
+                store: store,
+                scope: $scope,
+                sort: $sort,
+                query: query,
+                selectedId: selectedId,
+                onSelectPaper: { id in
+                    selectedId = id
+                    if !widePanes {
+                        screen = .details
+                    }
+                },
+                onAdd: { addManuallyFirst = false; showAdd = true },
+                onImport: { showImport = true },
+                onSync: { showSyncInfo() },
+                onTrashed: { ids in undoIds = ids }
+            )
+        case .details:
+            DetailsView(
+                store: store,
+                paperId: selectedId ?? "",
+                onBack: { screen = .library },
+                onSelectPaper: { id in selectedId = id },
+                onAttachPDF: { showAttachInfo() },
+                onTrashed: { ids in undoIds = ids },
+                startWithDeleteConfirm: deleteConfirmFirst
+            )
+            .id(selectedId ?? "none")
+        case .settings:
+            SettingsView(
+                store: store,
+                onBack: { screen = .library },
+                onCheckUpdates: { showUpdatesInfo() },
+                startWithThemeEditor: settingsThemeEditor,
+                focusBackup: settingsFocusBackup
+            )
+        }
+    }
+
+    private var detailPane: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionLabel(palette: palette, title: "DETAILS")
+                if let paper = store.paper(id: selectedId) {
+                    Text(paper.title)
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundColor(palette.text)
+                    Text(paper.metaLine)
+                        .font(.system(size: 14))
+                        .foregroundColor(palette.textMuted)
+                    SectionLabel(palette: palette, title: "ABSTRACT")
+                        .padding(.top, 8)
+                    Text(paper.abstractText.isEmpty
+                         ? "No abstract recorded." : paper.abstractText)
+                        .font(.system(size: 14))
+                        .foregroundColor(palette.textMuted)
+                    BarButton(palette: palette, title: "Open details") {
+                        screen = .details
+                    }
+                    .padding(.top, 8)
+                } else {
+                    Text("Select a paper to see its details here.")
+                        .font(.system(size: 14))
+                        .foregroundColor(palette.textMuted)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+        }
+        .background(palette.panelBg)
+    }
+
+    private func sidebar(showClose: Bool) -> some View {
+        SidebarView(
+            store: store,
+            scope: $scope,
+            showClose: showClose,
+            onClose: {
+                withAnimation(.easeInOut(duration: 0.2)) { showSidebar = false }
+                screen = .library
+            },
+            onSync: {
+                showSidebar = false
+                showSyncInfo()
+            },
+            onAddFeed: {
+                showSidebar = false
+                showFeedInfo()
+            },
+            onAddCollection: { showAddCollection = true },
+            onAddSavedSearch: { showAddSavedSearch = true },
+            onSettings: {
+                showSidebar = false
+                screen = .settings
+            }
+        )
     }
 
     private func dimmedOverlay<Content: View>(
@@ -254,26 +424,77 @@ struct ContentView: View {
         }
     }
 
+    /// CI screenshot routing (SCHOLARA_SCREEN); defaults to the empty
+    /// library. Harmless in normal use.
+    private func routeScreen() {
+        switch DebugRouting.screen {
+        case "drawer", "sidebar":
+            showSidebar = true
+        case "details":
+            if let first = store.papers.first(where: { !$0.isTrashed }) {
+                selectedId = first.id
+                screen = .details
+            }
+        case "delete":
+            if let first = store.papers.first(where: { !$0.isTrashed }) {
+                selectedId = first.id
+                deleteConfirmFirst = true
+                screen = .details
+            }
+        case "add":
+            showAdd = true
+        case "import":
+            showImport = true
+        case "palette":
+            showPalette = true
+        case "settings":
+            screen = .settings
+        case "backup":
+            settingsFocusBackup = true
+            screen = .settings
+        case "theme-editor":
+            settingsThemeEditor = true
+            screen = .settings
+        case "search":
+            searchActive = true
+        case "queue":
+            scope = .readingQueue
+        case "trash":
+            scope = .trash
+        default:
+            break
+        }
+    }
+
     private func run(_ command: PaletteCommand) {
         switch command {
         case .addByIdentifier:
-            addPrefill = ""
+            addManuallyFirst = false
+            showAdd = true
+        case .addManually:
+            addManuallyFirst = true
             showAdd = true
         case .importLibrary:
-            showImportInfo()
+            showImport = true
+        case .backup:
+            settingsFocusBackup = true
+            screen = .settings
         case .syncNow:
             showSyncInfo()
         case .settings:
             screen = .settings
-        case .theme(let theme):
-            store.themeId = theme
+        case .newCustomTheme:
+            settingsThemeEditor = true
+            screen = .settings
+        case .theme(let id):
+            store.selectedTheme = id
         }
     }
 
     // MARK: Honest dialogs
     //
-    // Import, sync, feeds, PDF attachments and update checks all need the
-    // Rust core (or a signed distribution channel) that iOS does not have
+    // Sync, feeds, PDF attachments and update checks need the desktop
+    // core (or a signed distribution channel) that iOS does not have
     // yet. These say so plainly instead of pretending to work.
 
     private func presentInfo(_ title: String, _ message: String) {
@@ -282,17 +503,10 @@ struct ContentView: View {
         showInfo = true
     }
 
-    private func showImportInfo() {
-        presentInfo(
-            "Import isn't wired on iOS yet",
-            "Importing BibTeX, RIS or a folder of PDFs runs in Scholara's Rust core, which the iOS app doesn't link yet. Nothing was imported. You can add papers one by one with + Add in the meantime."
-        )
-    }
-
     private func showSyncInfo() {
         presentInfo(
-            "Sync isn't set up",
-            "Group sync runs in Scholara's Rust core, which the iOS app doesn't link yet. Your library stays on this device and no account is needed. Nothing was synced."
+            "Sync",
+            "Desktop Scholara syncs a group library through a shared operation log over file, folder, Git, WebDAV or S3 transports — no account, the group is the shared location.\n\nThis phone build cannot join a group or sync yet: your library lives on this device (use Backup to move it), and nothing here pretends otherwise. Open Sync on desktop to set a group up."
         )
     }
 
@@ -306,7 +520,7 @@ struct ContentView: View {
     private func showFeedInfo() {
         presentInfo(
             "Feeds aren't wired on iOS yet",
-            "Subscribing to a journal feed needs Scholara's Rust ingest core, which the iOS app doesn't link yet. The example feed lists journal articles already in the library."
+            "Subscribing to a feed needs the desktop core and network access, which this phone build does not bundle yet."
         )
     }
 

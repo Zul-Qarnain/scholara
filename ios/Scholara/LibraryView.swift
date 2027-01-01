@@ -1,68 +1,86 @@
 import SwiftUI
 
-/// Screen 1: the library list, identical to desktop/Android — scope chip,
-/// "Library · N papers", sort chips, and desktop cards (selected card gets
-/// the accent border).
+/// The library list, mobile v3 — identical to Android: scope heading
+/// + count, sort chips, paper cards (title max 2 lines, metadata 1
+/// line), long-press multi-select, Trash actions, and the empty
+/// first-launch state with no example papers.
 struct LibraryView: View {
     @ObservedObject var store: LibraryStore
     @Binding var scope: Scope
     @Binding var sort: SortMode
     let query: String
     let selectedId: String?
-    let onOpenSidebar: () -> Void
     let onSelectPaper: (String) -> Void
+    let onAdd: () -> Void
+    let onImport: () -> Void
+    let onSync: () -> Void
+    /// Papers were moved to Trash; host shows the Undo snackbar.
+    let onTrashed: ([String]) -> Void
+
+    @State private var selection: Set<String> = []
+    @State private var confirmTrash = false
+    @State private var confirmPermanent = false
+    @State private var confirmEmptyTrash = false
 
     private var palette: Palette { store.palette }
     private var papers: [Paper] {
         store.visiblePapers(scope: scope, query: query, sort: sort)
     }
+    private var isEmptyLibrary: Bool {
+        store.papers.isEmpty && query.isEmpty && scope == .all
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                // Scope chip; tapping it opens the sidebar drawer.
-                Button(action: onOpenSidebar) {
-                    Text(scope.label)
-                        .font(.system(size: 13, weight: .semibold))
+                if !selection.isEmpty {
+                    selectionBar
+                } else {
+                    Text("\(scope.label) · \(papers.count) \(papers.count == 1 ? "paper" : "papers")")
+                        .font(.system(size: 20, weight: .bold))
                         .foregroundColor(palette.text)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(palette.buttonBg)
-                        .cornerRadius(8)
-                }
-                .buttonStyle(.plain)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
 
-                // Header + sort, horizontally scrollable on narrow phones
-                // exactly as the design clips/scrolls the last chip.
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        Text("\(scope.label) · \(papers.count) \(papers.count == 1 ? "paper" : "papers")")
-                            .font(.system(size: 19, weight: .bold))
-                            .foregroundColor(palette.text)
-                            .fixedSize()
-                        Text("Sort")
-                            .font(.system(size: 13))
-                            .foregroundColor(palette.textFaint)
-                        ForEach(SortMode.allCases, id: \.self) { mode in
-                            Button {
-                                sort = mode
-                            } label: {
-                                Text(mode.label)
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundColor(palette.text)
-                                    .fixedSize()
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 7)
-                                    .background(sort == mode ? palette.cardActiveBg
-                                                              : palette.buttonBg)
-                                    .cornerRadius(8)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            Text("Sort")
+                                .font(.system(size: 13))
+                                .foregroundColor(palette.textFaint)
+                            ForEach(SortMode.allCases, id: \.self) { mode in
+                                Button {
+                                    sort = mode
+                                } label: {
+                                    Text(mode.label)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundColor(palette.text)
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                        .padding(.horizontal, 14)
+                                        .frame(minHeight: 48)
+                                        .background(sort == mode
+                                                    ? palette.cardActiveBg
+                                                    : palette.buttonBg)
+                                        .cornerRadius(8)
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    if scope == .trash, !papers.isEmpty {
+                        HStack {
+                            Spacer()
+                            BarButton(palette: palette, title: "Empty Trash") {
+                                confirmEmptyTrash = true
+                            }
                         }
                     }
                 }
 
-                if papers.isEmpty {
+                if isEmptyLibrary {
+                    emptyLibrary
+                } else if papers.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(emptyTitle)
                             .font(.system(size: 16, weight: .semibold))
@@ -81,18 +99,161 @@ struct LibraryView: View {
                     )
                 } else {
                     ForEach(papers) { paper in
-                        Button {
-                            onSelectPaper(paper.id)
-                        } label: {
-                            PaperCard(palette: palette, paper: paper,
-                                      selected: paper.id == selectedId)
+                        PaperCard(
+                            palette: palette,
+                            paper: paper,
+                            selected: paper.id == selectedId,
+                            inSelection: selection.contains(paper.id),
+                            selecting: !selection.isEmpty,
+                            onTap: {
+                                if selection.isEmpty {
+                                    onSelectPaper(paper.id)
+                                } else {
+                                    toggle(paper.id)
+                                }
+                            },
+                            onLongPress: { toggle(paper.id) },
+                            onStar: {
+                                var updated = paper
+                                updated.isFavorite.toggle()
+                                store.update(updated)
+                            }
+                        )
+                        .contextMenu {
+                            Button("Select") { toggle(paper.id) }
+                            if paper.isTrashed {
+                                Button("Restore from Trash") {
+                                    store.restore(ids: [paper.id])
+                                }
+                                Button("Delete forever", role: .destructive) {
+                                    selection = [paper.id]
+                                    confirmPermanent = true
+                                }
+                            } else {
+                                Button("Move to Trash", role: .destructive) {
+                                    selection = [paper.id]
+                                    confirmTrash = true
+                                }
+                            }
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 16)
             .padding(.vertical, 14)
+        }
+        .alert("Move to Trash?", isPresented: $confirmTrash) {
+            Button("Cancel", role: .cancel) {}
+            Button("Move to Trash", role: .destructive) {
+                let ids = Array(selection)
+                store.moveToTrash(ids: ids)
+                selection = []
+                onTrashed(ids)
+            }
+        } message: {
+            Text("They leave the library but stay in Trash on this device, where they can be restored or deleted forever.")
+        }
+        .alert("Delete forever?", isPresented: $confirmPermanent) {
+            Button("Cancel", role: .cancel) {}
+            Button("Delete forever", role: .destructive) {
+                store.deletePermanently(ids: Array(selection))
+                selection = []
+            }
+        } message: {
+            Text("This permanently deletes them from this device's library. This cannot be undone.")
+        }
+        .alert("Empty Trash?", isPresented: $confirmEmptyTrash) {
+            Button("Cancel", role: .cancel) {}
+            Button("Empty Trash", role: .destructive) {
+                _ = store.emptyTrash()
+                selection = []
+            }
+        } message: {
+            Text("Every paper in Trash will be permanently deleted from this device. This cannot be undone.")
+        }
+    }
+
+    private var selectionBar: some View {
+        HStack(spacing: 8) {
+            IconButton(palette: palette, glyph: "✕", label: "Clear selection") {
+                selection = []
+            }
+            Text("\(selection.count) selected")
+                .font(.system(size: 16, weight: .bold))
+                .foregroundColor(palette.text)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            if scope == .trash {
+                BarButton(palette: palette, title: "Restore") {
+                    store.restore(ids: Array(selection))
+                    selection = []
+                }
+                BarButton(palette: palette, title: "Delete forever") {
+                    confirmPermanent = true
+                }
+            } else {
+                BarButton(palette: palette, title: "Move to Trash") {
+                    confirmTrash = true
+                }
+            }
+        }
+    }
+
+    private var emptyLibrary: some View {
+        VStack(spacing: 14) {
+            LogoBadge(palette: palette, size: 84)
+                .padding(.top, 28)
+            Text("Your library is empty")
+                .font(.system(size: 24, weight: .bold))
+                .foregroundColor(palette.text)
+                .multilineTextAlignment(.center)
+            Text("Scholara is local-first. No account needed — your papers stay on your devices, sync is optional.")
+                .font(.system(size: 15))
+                .foregroundColor(palette.textMuted)
+                .multilineTextAlignment(.center)
+            Button(action: onAdd) {
+                Text("＋  Add by identifier")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(palette.onAccent)
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                    .background(palette.accent)
+                    .cornerRadius(10)
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 10)
+            Button(action: onImport) {
+                Text("Import library (BibTeX / RIS)")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(palette.text)
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                    .background(palette.buttonBg)
+                    .cornerRadius(10)
+            }
+            .buttonStyle(.plain)
+            Button(action: onSync) {
+                Text("Set up sync")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(palette.text)
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                    .background(palette.buttonBg)
+                    .cornerRadius(10)
+            }
+            .buttonStyle(.plain)
+            Text("Tap ☰ any time for Collections, Tags and Reading Queue.")
+                .font(.system(size: 13))
+                .foregroundColor(palette.textFaint)
+                .multilineTextAlignment(.center)
+                .padding(.top, 6)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 8)
+    }
+
+    private func toggle(_ id: String) {
+        if selection.contains(id) {
+            selection.remove(id)
+        } else {
+            selection.insert(id)
         }
     }
 
@@ -103,7 +264,7 @@ struct LibraryView: View {
         switch scope {
         case .favorites: return "No favorites yet"
         case .trash: return "Trash is empty"
-        case .readingQueue: return "Reading queue is empty"
+        case .readingQueue: return "Reading queue is clear"
         case .duplicates: return "No duplicates"
         default: return "Nothing here yet"
         }
@@ -111,72 +272,127 @@ struct LibraryView: View {
 
     private var emptyMessage: String {
         if !query.trimmingCharacters(in: .whitespaces).isEmpty {
-            return "Try a different search — titles, authors and tags are searched."
+            return "No papers match “\(query)” in \(scope.label)."
         }
         switch scope {
         case .favorites:
-            return "Star a paper in its details and it will show up here."
+            return "Tap ☆ on a paper to star it."
         case .trash:
             return "Deleted papers land here and can be restored."
         case .readingQueue:
-            return "Papers marked Reading in their details queue up here."
+            return "Everything is read."
         case .duplicates:
-            return "Papers sharing a DOI would be listed here for merging."
+            return "Records sharing a DOI would appear here."
+        case .collection:
+            return "No papers filed here yet."
+        case .tag(let name):
+            return "No papers carry #\(name) yet."
+        case .savedSearch:
+            return "This saved search matches nothing right now."
         default:
-            return "Add a paper with + Add and it will appear in this list."
+            return "Add a paper with ＋ and it will appear in this list."
         }
     }
 }
 
-/// One desktop library card.
+/// One paper card; long-press starts multi-select.
 struct PaperCard: View {
     let palette: Palette
     let paper: Paper
     let selected: Bool
+    let inSelection: Bool
+    let selecting: Bool
+    let onTap: () -> Void
+    let onLongPress: () -> Void
+    let onStar: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .top, spacing: 6) {
+                if selecting {
+                    Text(inSelection ? "☑" : "☐")
+                        .font(.system(size: 20))
+                        .foregroundColor(inSelection ? palette.accent : palette.textFaint)
+                }
                 Text(paper.title)
                     .font(.system(size: 16, weight: .bold))
                     .foregroundColor(palette.text)
                     .multilineTextAlignment(.leading)
-                if paper.isFavorite {
-                    Text("★")
-                        .font(.system(size: 14))
-                        .foregroundColor(palette.accent)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button(action: onStar) {
+                    Text(paper.isFavorite ? "★" : "☆")
+                        .font(.system(size: 20))
+                        .foregroundColor(paper.isFavorite
+                                         ? palette.accent : palette.textFaint)
+                        .frame(width: 48, height: 48)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(paper.isFavorite ? "Unstar" : "Star")
             }
             Text(paper.metaLine)
                 .font(.system(size: 13))
                 .foregroundColor(palette.textMuted)
-                .multilineTextAlignment(.leading)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            if !paper.venue.isEmpty {
+                Text(paper.venue)
+                    .font(.system(size: 13))
+                    .foregroundColor(palette.textFaint)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            HStack(spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(paper.tags, id: \.self) { tag in
+                            TagPill(palette: palette, title: "#\(tag)")
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
+                Text(paper.priority > 0
+                     ? "\(paper.readingStatus.label) · P\(paper.priority)"
+                     : paper.readingStatus.label)
+                    .font(.system(size: 12))
+                    .foregroundColor(paper.readingStatus == .read
+                                     ? palette.textFaint : palette.tagText)
+                    .lineLimit(1)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .background(selected ? palette.cardActiveBg.opacity(0.45) : palette.cardBg)
+        .background(inSelection || selected ? palette.cardActiveBg : palette.cardBg)
         .cornerRadius(10)
         .overlay(
             RoundedRectangle(cornerRadius: 10)
-                .stroke(selected ? palette.accent : palette.border,
-                        lineWidth: selected ? 1.5 : 1)
+                .stroke(inSelection || selected ? palette.accent : palette.border,
+                        lineWidth: inSelection || selected ? 1.5 : 1)
         )
+        .contentShape(Rectangle())
+        .onTapGesture { onTap() }
+        .onLongPressGesture { onLongPress() }
     }
 }
 
-// MARK: - Sidebar drawer (screen 2)
+// MARK: - Drawer
 
-/// The desktop sidebar as a drawer over the library: LIBRARY scopes with
-/// counts, COLLECTIONS, SAVED SEARCHES, FEEDS, TAGS and GROUP.
+/// The navigation drawer: header (library switcher), LIBRARY scopes
+/// with counts, COLLECTIONS, SAVED SEARCHES, FEEDS, TAGS, GROUP, and
+/// a Settings + version footer. Same order and labels as Android.
 struct SidebarView: View {
     @ObservedObject var store: LibraryStore
     @Binding var scope: Scope
+    let showClose: Bool
     let onClose: () -> Void
     let onSync: () -> Void
     let onAddFeed: () -> Void
     let onAddCollection: () -> Void
     let onAddSavedSearch: () -> Void
+    let onSettings: () -> Void
 
     private var palette: Palette { store.palette }
 
@@ -184,16 +400,22 @@ struct SidebarView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 HStack(spacing: 10) {
-                    LogoBadge(palette: palette, size: 34)
+                    LogoBadge(palette: palette, size: 38)
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Scholara")
-                            .font(.system(size: 16, weight: .bold))
+                            .font(.system(size: 17, weight: .bold))
                             .foregroundColor(palette.text)
-                        Text("v0.1.0-alpha.8 · local-first · \(store.themeId.label)")
-                            .font(.system(size: 10))
+                            .lineLimit(1)
+                        Text("My Library · local-first")
+                            .font(.system(size: 12))
                             .foregroundColor(palette.textMuted)
+                            .lineLimit(1)
                     }
-                    Spacer()
+                    Spacer(minLength: 0)
+                    if showClose {
+                        IconButton(palette: palette, glyph: "✕",
+                                   label: "Close drawer", action: onClose)
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -204,25 +426,33 @@ struct SidebarView: View {
                         count: countText(.favorites))
                     row(icon: "tray", title: "Unfiled", target: .unfiled,
                         count: countText(.unfiled))
+                    row(icon: "list.bullet", title: "Reading Queue",
+                        target: .readingQueue, count: countText(.readingQueue))
                     row(icon: "trash", title: "Trash", target: .trash,
                         count: countText(.trash))
-                    row(icon: "list.bullet", title: "Reading Queue", target: .readingQueue,
-                        count: countText(.readingQueue))
-                    row(icon: "doc.on.doc", title: "Duplicates", target: .duplicates,
+                    row(icon: "doc.on.doc", title: "Duplicates",
+                        target: .duplicates,
                         count: store.scopedPapers(.duplicates).isEmpty
                             ? "—" : countText(.duplicates))
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
                     sectionHeader("COLLECTIONS", action: onAddCollection)
-                    ForEach(store.collections, id: \.self) { name in
-                        row(icon: "chevron.right", title: name, target: .collection(name),
+                    if store.collectionNames.isEmpty {
+                        note("No collections yet.")
+                    }
+                    ForEach(store.collectionNames, id: \.self) { name in
+                        row(icon: "chevron.right", title: name,
+                            target: .collection(name),
                             count: countText(.collection(name)))
                     }
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
                     sectionHeader("SAVED SEARCHES", action: onAddSavedSearch)
+                    if store.savedSearches.isEmpty {
+                        note("No saved searches yet.")
+                    }
                     ForEach(store.savedSearches) { search in
                         row(icon: "magnifyingglass", title: search.name,
                             target: .savedSearch(search.name),
@@ -232,23 +462,25 @@ struct SidebarView: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     sectionHeader("FEEDS", action: onAddFeed)
-                    row(icon: "antenna.radiowaves.left.and.right", title: "Example Journal Feed", target: .feed,
-                        count: nil)
+                    note("No feeds yet.")
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
                     SectionLabel(palette: palette, title: "TAGS")
-                    // Simple wrapping row of tag pills (few tags by design).
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(store.allTags, id: \.self) { tag in
-                                Button {
-                                    scope = .tag(tag)
-                                    onClose()
-                                } label: {
-                                    TagPill(palette: palette, title: "#\(tag)")
+                    if store.allTags.isEmpty {
+                        note("No tags yet.")
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(store.allTags, id: \.self) { tag in
+                                    Button {
+                                        scope = .tag(tag)
+                                        onClose()
+                                    } label: {
+                                        TagPill(palette: palette, title: "#\(tag)")
+                                    }
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -265,7 +497,8 @@ struct SidebarView: View {
                                 .font(.system(size: 13))
                                 .foregroundColor(palette.textMuted)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, minHeight: 48,
+                               alignment: .leading)
                         .padding(12)
                         .background(palette.cardBg)
                         .cornerRadius(10)
@@ -276,29 +509,45 @@ struct SidebarView: View {
                     }
                     .buttonStyle(.plain)
                 }
+
+                Button(action: onSettings) {
+                    HStack(spacing: 8) {
+                        Text("⚙  Settings")
+                            .font(.system(size: 15))
+                            .foregroundColor(palette.text)
+                        Spacer(minLength: 0)
+                        Text("v0.1.0-alpha.9")
+                            .font(.system(size: 12))
+                            .foregroundColor(palette.textFaint)
+                    }
+                    .frame(minHeight: 52)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
             .padding(16)
-            .padding(.top, 44)
         }
         .background(palette.panelBg)
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 14))
+            .foregroundColor(palette.textFaint)
+            .padding(.vertical, 4)
     }
 
     private func countText(_ target: Scope) -> String {
         String(store.scopedPapers(target).count)
     }
 
-    private func sectionHeader(_ title: String, action: @escaping () -> Void) -> some View {
-        HStack {
+    private func sectionHeader(_ title: String,
+                               action: @escaping () -> Void) -> some View {
+        HStack(spacing: 4) {
             SectionLabel(palette: palette, title: title)
-            Spacer()
-            Button(action: action) {
-                Text("+")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(palette.textMuted)
-                    .padding(.horizontal, 6)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Add to \(title.lowercased())")
+            Spacer(minLength: 0)
+            IconButton(palette: palette, glyph: "＋",
+                       label: "Add to \(title.lowercased())", action: action)
         }
     }
 
@@ -311,13 +560,15 @@ struct SidebarView: View {
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: icon)
-                    .font(.system(size: 13))
+                    .font(.system(size: 14))
                     .foregroundColor(palette.textMuted)
-                    .frame(width: 18)
+                    .frame(width: 22)
                 Text(title)
                     .font(.system(size: 15, weight: selected ? .bold : .regular))
                     .foregroundColor(selected ? palette.text : palette.textMuted)
-                Spacer()
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
                 if let count = count {
                     Text(count)
                         .font(.system(size: 13))
@@ -325,9 +576,10 @@ struct SidebarView: View {
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .frame(minHeight: 52)
             .background(selected ? palette.cardActiveBg : Color.clear)
             .cornerRadius(8)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
