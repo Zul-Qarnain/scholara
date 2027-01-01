@@ -87,6 +87,7 @@ jobs:
           # the labelled example library for the populated screens.
           shot() {
             xcrun simctl terminate "$SIM_UDID" org.scholara.ios || true
+            sleep 1
             SIMCTL_CHILD_SCHOLARA_SCREEN="$1" SIMCTL_CHILD_SCHOLARA_DEMO="$2" \
               xcrun simctl launch "$SIM_UDID" org.scholara.ios
             sleep 4

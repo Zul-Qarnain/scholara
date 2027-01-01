@@ -48,6 +48,44 @@ struct ContentView: View {
     @State private var showAddSavedSearch = false
     @State private var newSavedSearchName = ""
 
+    init() {
+        // CI screenshot routing is applied at init, not onAppear:
+        // onAppear routing proved flaky in the simulator (the routed
+        // screen sometimes never replaced the library). Normal
+        // launches have no SCHOLARA_SCREEN and start on the library.
+        switch DebugRouting.screen {
+        case "drawer", "sidebar":
+            _showSidebar = State(initialValue: true)
+        case "settings":
+            _screen = State(initialValue: .settings)
+        case "backup":
+            _settingsFocusBackup = State(initialValue: true)
+            _screen = State(initialValue: .settings)
+        case "settings-updates":
+            _settingsFocusUpdates = State(initialValue: true)
+            _screen = State(initialValue: .settings)
+        case "theme-editor":
+            _settingsThemeEditor = State(initialValue: true)
+            _screen = State(initialValue: .settings)
+        case "add":
+            _showAdd = State(initialValue: true)
+        case "import":
+            _showImport = State(initialValue: true)
+        case "palette":
+            _showPalette = State(initialValue: true)
+        case "search":
+            _searchActive = State(initialValue: true)
+        case "queue":
+            _scope = State(initialValue: .readingQueue)
+        case "trash":
+            _scope = State(initialValue: .trash)
+        case "select-all":
+            _selectAllFirst = State(initialValue: true)
+        default:
+            break
+        }
+    }
+
     private var palette: Palette { store.palette }
 
     /// The window's real safe-area insets. GeometryReader under
