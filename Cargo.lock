@@ -6809,6 +6809,7 @@ name = "scholara-core"
 version = "0.1.0-alpha.9"
 dependencies = [
  "blake3",
+ "flate2",
  "reqwest",
  "scholara-ai",
  "scholara-db",
@@ -6818,6 +6819,7 @@ dependencies = [
  "scholara-sync",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

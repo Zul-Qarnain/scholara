@@ -22,6 +22,9 @@ tracing = { workspace = true }
 # zlib, no zopfli. See docs/BACKUP.md.
 # (flate2's default backend is the pure-Rust miniz_oxide.)
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
+# Update downloads: digest verification + unpacking the CLI tarball.
+sha2 = { workspace = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 scholara-pdf = { path = "../scholara-pdf" }

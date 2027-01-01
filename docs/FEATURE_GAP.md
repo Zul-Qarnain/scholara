@@ -262,7 +262,7 @@ next-step guidance; the contributor list below orders the work.
 | Dark mode / themes | done | Midnight, Parchment, and Ink schemes, remembered per device | — | — |
 | Command palette | done (beyond Zotero) | Cmd/Ctrl-K; papers searched across the whole live library in the database (title/authors/tags, ≤50 rows, debounced), commands filtered on the same query | — | — |
 | Semantic/similarity search | partial (beyond Zotero) | CLI `search --semantic` ranks title+abstract by hashed-embedding cosine with a scan cap; it matches shared words, not meaning, and is not in the UI or MCP. Neural plan (#10): [Roadmap](#neural-embeddings-10) | M | S–M |
-| Auto-update | partial | Desktop updater against GitHub Releases AppImages (Linux); Windows/macOS packages are manual-download until the updater learns their asset names | — | — |
+| Auto-update | done | Shared checker in scholara-core for desktop (AppImage/Windows/macOS) + CLI (`scholara update [--check] [--yes]`): GitHub Releases, alpha channel, once-a-day auto-check (on by default, toggle in Settings), banner Update now/Later/Turn off, verified downloads, replace-in-place with backup for AppImage/CLI, never silent (docs/UPDATES.md) | — | — |
 
 ## What `scholara-ai` really does
 

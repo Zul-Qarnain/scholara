@@ -1667,6 +1667,22 @@ impl ScholaraApp {
         cx.notify();
     }
 
+    /// Tick every paper currently shown in the library list.
+    fn select_all_checked(&mut self, cx: &mut Context<Self>) {
+        for item in &self.items {
+            if !self.checked_ids.contains(&item.id) {
+                self.checked_ids.push(item.id.clone());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Untick every ticked paper.
+    fn deselect_all_checked(&mut self, cx: &mut Context<Self>) {
+        self.checked_ids.clear();
+        cx.notify();
+    }
+
     /// Ask before moving every ticked paper to the trash.
     fn confirm_delete_checked(&mut self, cx: &mut Context<Self>) {
         if self.checked_ids.is_empty() {
@@ -1856,8 +1872,20 @@ impl ScholaraApp {
         self.duplicate_task = Some(task);
     }
 
-    /// Start the background update-check loop: once shortly after
-    /// launch, then daily. No-op when checks are disabled in settings.
+    /// The shared-core view of the update preferences.
+    fn core_update_prefs(&self) -> scholara_core::update::UpdatePrefs {
+        scholara_core::update::UpdatePrefs {
+            check: self.update_prefs.check,
+            auto_install: self.update_prefs.auto_install,
+            dismissed_version: self.update_prefs.dismissed_version.clone(),
+            last_check_unix: self.update_prefs.last_check_unix,
+        }
+    }
+
+    /// Start the background update-check loop: wake shortly after
+    /// launch, then hourly; `run_update_check` itself enforces the
+    /// at-most-once-a-day rule from the persisted last-check time.
+    /// No-op when checks are disabled in settings.
     fn start_update_checks(&mut self, cx: &mut Context<Self>) {
         if self.update_task.is_some() || !self.update_prefs.check {
             return;
@@ -1866,7 +1894,7 @@ impl ScholaraApp {
             let mut delay = std::time::Duration::from_secs(5);
             loop {
                 cx.background_executor().timer(delay).await;
-                delay = std::time::Duration::from_secs(24 * 60 * 60);
+                delay = std::time::Duration::from_secs(60 * 60);
                 if this
                     .update(cx, |this, cx| this.run_update_check(false, cx))
                     .is_err()
@@ -1878,14 +1906,14 @@ impl ScholaraApp {
         self.update_task = Some(task);
     }
 
-    /// One update check against the newest *stable* release.
+    /// One update check against GitHub Releases (shared logic in
+    /// `scholara_core::update`): a prerelease build is offered newer
+    /// prereleases and stable releases; a stable build only stable.
     ///
     /// `manual` (the Settings button) always runs and always reports;
-    /// the background loop honours the toggles: no check when disabled,
-    /// no re-offer of a dismissed version, and a silent install only
-    /// when auto-install is on *and* the app can replace itself (it is
-    /// running as an AppImage). Anything else waits for the user's
-    /// click on the banner.
+    /// the background loop honours the toggle and the once-a-day rule.
+    /// Nothing installs here — a newer release becomes a banner the
+    /// user acts on. Offline is a quiet status line, never a crash.
     fn run_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
         use crate::updater::UpdateState;
         if matches!(
@@ -1903,7 +1931,12 @@ impl ScholaraApp {
             }
             return;
         }
-        if !manual && !self.update_prefs.check {
+        if !manual
+            && !crate::updater::due_for_auto_check(
+                &self.core_update_prefs(),
+                crate::updater::now_unix(),
+            )
+        {
             return;
         }
         // A banner already showing survives a re-check (including a
@@ -1919,9 +1952,17 @@ impl ScholaraApp {
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { crate::updater::fetch_latest_stable_blocking() })
+                .spawn(async move {
+                    crate::updater::fetch_newest_blocking(
+                        env!("CARGO_PKG_VERSION"),
+                        &crate::updater::Platform::current(crate::updater::InstallKind::Desktop),
+                    )
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                // Any completed attempt counts for the once-a-day
+                // rule, so an offline machine is not retried hourly.
+                this.save_update_prefs(|u| u.last_check_unix = crate::updater::now_unix(), cx);
                 let prefs = this.update_prefs.clone();
                 if !manual && !prefs.check {
                     // Toggled off while this check was in flight: the
@@ -1946,7 +1987,7 @@ impl ScholaraApp {
                                 this.update_state = UpdateState::Idle;
                                 if manual {
                                     this.status_message = format!(
-                                        "No stable release yet — you're on v{}",
+                                        "No release found yet — you're on v{}",
                                         env!("CARGO_PKG_VERSION")
                                     );
                                 }
@@ -1966,7 +2007,7 @@ impl ScholaraApp {
                                     this.update_state = UpdateState::Idle;
                                     if manual {
                                         this.status_message = format!(
-                                            "You're on the latest stable release (v{})",
+                                            "You're on the latest release (v{})",
                                             env!("CARGO_PKG_VERSION")
                                         );
                                     }
@@ -1977,15 +2018,6 @@ impl ScholaraApp {
                                 // Dismissed before: stay quiet until a
                                 // different version appears.
                                 this.update_state = UpdateState::Idle;
-                            } else if !manual
-                                && prefs.auto_install
-                                && crate::updater::current_appimage().is_some()
-                                && crate::updater::is_appimage_name(&info.asset_name)
-                            {
-                                // install_update notifies itself; a manual
-                                // or toggle-on check never reaches here.
-                                this.install_update(info, cx);
-                                return;
                             } else {
                                 this.update_state = UpdateState::Available(info);
                             }
@@ -1998,41 +2030,88 @@ impl ScholaraApp {
         task.detach();
     }
 
-    /// Download the new AppImage and replace the running one in place.
-    /// On success the state becomes `Installed`: nothing restarts until
-    /// the user says so.
-    fn install_update(&mut self, info: crate::updater::ReleaseInfo, cx: &mut Context<Self>) {
-        if !crate::updater::is_appimage_name(&info.asset_name) {
-            // Never write a non-AppImage asset over the running binary.
-            self.update_state = crate::updater::UpdateState::Available(info);
-            self.status_message =
-                "That asset can't install itself — use Download instead".to_string();
+    /// The banner's "Update now" — the user's explicit consent.
+    ///
+    /// Running as an AppImage: download beside it, verify, keep a
+    /// timestamped backup of the old AppImage, replace in place; the
+    /// restart still waits for the user. Every other desktop package:
+    /// download (verified) into Downloads/cache, reveal it, and say
+    /// how to finish — a running Windows/macOS app cannot replace
+    /// itself, and nothing installs silently.
+    fn update_now(&mut self, info: crate::updater::ReleaseInfo, cx: &mut Context<Self>) {
+        use crate::updater::UpdateState;
+        let Some(asset) = info.asset() else {
+            // No asset for this platform: the release page is the way.
+            crate::updater::open_url(&info.page_url);
+            self.status_message = format!("Opening the {} release page", info.tag);
             cx.notify();
             return;
-        }
-        self.update_state = crate::updater::UpdateState::Downloading;
+        };
+        self.update_state = UpdateState::Downloading;
+        self.status_message = format!("Downloading Scholara {}…", info.tag);
         cx.notify();
-        let url = info.asset_url.clone();
-        let size = info.asset_size;
-        let digest = info.asset_digest.clone();
         let tag = info.tag.clone();
+        let bg_tag = tag.clone();
         let task = cx.spawn(async move |this, cx| {
-            let result =
-                cx.background_executor()
-                    .spawn(async move {
-                        crate::updater::download_and_install_blocking(&url, size, &digest)
-                    })
-                    .await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let tag = bg_tag;
+                    let platform =
+                        crate::updater::Platform::current(crate::updater::InstallKind::Desktop);
+                    if let Some(appimage) = crate::updater::current_appimage()
+                        && crate::updater::is_appimage_name(&asset.name)
+                    {
+                        // Replace in place, with backup. If the
+                        // AppImage's folder is not writable, fall
+                        // back to a plain download + instructions.
+                        if let Some(parent) = appimage.parent() {
+                            match crate::updater::download_asset_blocking(&asset, parent) {
+                                Ok(downloaded) => {
+                                    match crate::updater::replace_with_backup(
+                                        &downloaded,
+                                        &appimage,
+                                    ) {
+                                        Ok(backup) => {
+                                            return Ok((
+                                                UpdateState::Installed(tag.clone()),
+                                                format!(
+                                                    "Scholara {tag} installed — restart to use it \
+                                                     (old version kept at {})",
+                                                    backup.display()
+                                                ),
+                                            ));
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                }
+                                Err(_) => {
+                                    // Fall through to Downloads below.
+                                }
+                            }
+                        }
+                    }
+                    let dir = crate::updater::downloads_dir();
+                    let downloaded = crate::updater::download_asset_blocking(&asset, &dir)?;
+                    crate::updater::reveal_path(&downloaded);
+                    let instructions = crate::updater::install_instructions(&platform, &downloaded);
+                    Ok((
+                        UpdateState::Downloaded(downloaded.display().to_string()),
+                        instructions,
+                    ))
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(_) => {
-                        this.save_update_prefs(|u| u.dismissed_version = tag.clone(), cx);
-                        this.update_state = crate::updater::UpdateState::Installed(tag.clone());
-                        this.status_message =
-                            format!("Scholara {tag} installed — restart to use it");
+                    Ok((state, message)) => {
+                        if matches!(state, UpdateState::Installed(_)) {
+                            this.save_update_prefs(|u| u.dismissed_version = tag.clone(), cx);
+                        }
+                        this.update_state = state;
+                        this.status_message = message;
                     }
                     Err(e) => {
-                        this.update_state = crate::updater::UpdateState::Available(info.clone());
+                        this.update_state = UpdateState::Available(info.clone());
                         this.status_message = format!("Update failed: {e}");
                     }
                 }
@@ -2077,36 +2156,34 @@ impl ScholaraApp {
         let on = !self.update_prefs.check;
         self.save_update_prefs(|u| u.check = on, cx);
         self.status_message = if on {
-            "Update checks on".to_string()
+            "Automatic update checks on".to_string()
         } else {
-            "Update checks off".to_string()
+            "Automatic update checks off".to_string()
         };
         if on {
             self.start_update_checks(cx);
             self.run_update_check(true, cx);
         } else {
-            // Dropping the task cancels the loop. A download already in
-            // flight cannot be recalled and will finish; no new check
-            // will offer or install anything.
-            self.update_task = None;
-            if matches!(self.update_state, crate::updater::UpdateState::Available(_)) {
-                self.update_state = crate::updater::UpdateState::Idle;
-            }
+            self.turn_off_auto_check(cx);
         }
         cx.notify();
     }
 
-    fn toggle_auto_update(&mut self, cx: &mut Context<Self>) {
-        let on = !self.update_prefs.auto_install;
-        self.save_update_prefs(|u| u.auto_install = on, cx);
-        self.status_message = format!("Auto-install updates {}", if on { "on" } else { "off" });
-        if on
-            && crate::updater::current_appimage().is_some()
-            && let crate::updater::UpdateState::Available(info) = self.update_state.clone()
-            && crate::updater::is_appimage_name(&info.asset_name)
-        {
-            self.install_update(info, cx);
+    /// Stop automatic checks (Settings toggle and the banner's
+    /// "Turn off auto-check" share this). A download already in
+    /// flight cannot be recalled and will finish; manual checks from
+    /// Settings still work.
+    fn turn_off_auto_check(&mut self, cx: &mut Context<Self>) {
+        if self.update_prefs.check {
+            self.save_update_prefs(|u| u.check = false, cx);
         }
+        // Dropping the task cancels the loop.
+        self.update_task = None;
+        if matches!(self.update_state, crate::updater::UpdateState::Available(_)) {
+            self.update_state = crate::updater::UpdateState::Idle;
+        }
+        self.status_message =
+            "Automatic update checks off — manual checks still work in Settings".to_string();
         cx.notify();
     }
 
@@ -2115,51 +2192,61 @@ impl ScholaraApp {
         use crate::updater::UpdateState;
         match &self.update_state {
             UpdateState::Idle => {
-                "Stable releases only — alpha/beta builds are never offered as updates.".to_string()
+                "Automatic checks run at most once a day; updates never install without your click."
+                    .to_string()
             }
             UpdateState::Checking => "Checking for updates…".to_string(),
-            UpdateState::Available(info) => format!("{} is available", info.tag),
+            UpdateState::Available(info) => format!("Update available: {}", info.tag),
             UpdateState::Downloading => "Downloading update…".to_string(),
+            UpdateState::Downloaded(path) => format!("Update downloaded to {path}"),
             UpdateState::Installed(tag) => format!("{tag} installed — restart to use it"),
         }
     }
 
     /// The update banner under the top bar, when there is something to
-    /// act on: a newer stable release, or one already installed.
+    /// act on: "Update available vX — Update now / Later / Turn off
+    /// auto-check", a downloaded package, or one already installed.
     fn update_banner(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> Option<Div> {
         use crate::updater::UpdateState;
-        let (text, primary): (String, gpui::AnyElement) = match &self.update_state {
+        // (text, primary button, tag "Later" dismisses, show turn-off)
+        let (text, primary, dismissed_tag, show_turn_off): (
+            String,
+            gpui::AnyElement,
+            Option<String>,
+            bool,
+        ) = match &self.update_state {
             UpdateState::Available(info) => {
                 let info = info.clone();
                 let tag = info.tag.clone();
-                let is_appimage = crate::updater::current_appimage().is_some();
                 let primary = self.action_button(
                     "btn-update-install",
-                    if is_appimage {
-                        "Update now"
-                    } else {
-                        "Download"
-                    },
+                    "Update now",
                     entity.clone(),
-                    move |this, cx| {
-                        if is_appimage {
-                            this.install_update(info.clone(), cx);
-                        } else {
-                            let target = if info.asset_url.is_empty() {
-                                &info.page_url
-                            } else {
-                                &info.asset_url
-                            };
-                            crate::updater::open_url(target);
-                            this.status_message =
-                                format!("Downloading {} in your browser", info.tag);
-                            cx.notify();
-                        }
+                    move |this, cx| this.update_now(info.clone(), cx),
+                );
+                (
+                    format!("Update available: Scholara {tag}"),
+                    primary.into_any_element(),
+                    Some(tag),
+                    true,
+                )
+            }
+            UpdateState::Downloaded(path) => {
+                let shown_path = path.clone();
+                let path = path.clone();
+                let primary = self.action_button(
+                    "btn-update-show-file",
+                    "Show file",
+                    entity.clone(),
+                    move |_this, _cx| {
+                        crate::updater::reveal_path(std::path::Path::new(&path));
                     },
                 );
                 (
-                    format!("Scholara {tag} is available"),
+                    format!("Update downloaded to {shown_path} — install it to finish"),
                     primary.into_any_element(),
+                    None,
+                    false,
                 )
             }
             UpdateState::Installed(tag) => {
@@ -2172,43 +2259,55 @@ impl ScholaraApp {
                 (
                     format!("Scholara {tag} installed — restart to use it"),
                     primary.into_any_element(),
+                    Some(tag.clone()),
+                    false,
                 )
             }
             _ => return None,
         };
-        let dismissed_tag = match &self.update_state {
-            UpdateState::Available(info) => info.tag.clone(),
-            UpdateState::Installed(tag) => tag.clone(),
-            _ => return None,
-        };
-        let dismiss = self.action_button("btn-update-dismiss", "Later", entity, move |this, cx| {
-            this.save_update_prefs(|u| u.dismissed_version = dismissed_tag.clone(), cx);
-            this.update_state = UpdateState::Idle;
-            cx.notify();
-        });
-        Some(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.))
-                .px(px(16.))
-                .py(px(8.))
-                .bg(palette::card_active_bg())
-                .border_b_1()
-                .border_color(palette::accent())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_size(px(12.))
-                        .child(text),
-                )
-                .child(primary)
-                .child(dismiss),
-        )
+        let dismiss = self.action_button(
+            "btn-update-dismiss",
+            "Later",
+            entity.clone(),
+            move |this, cx| {
+                if let Some(tag) = &dismissed_tag {
+                    let tag = tag.clone();
+                    this.save_update_prefs(|u| u.dismissed_version = tag, cx);
+                }
+                this.update_state = UpdateState::Idle;
+                cx.notify();
+            },
+        );
+        let mut banner = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .px(px(16.))
+            .py(px(8.))
+            .bg(palette::card_active_bg())
+            .border_b_1()
+            .border_color(palette::accent())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(12.))
+                    .child(text),
+            )
+            .child(primary)
+            .child(dismiss);
+        if show_turn_off {
+            banner = banner.child(self.action_button(
+                "btn-update-turn-off",
+                "Turn off auto-check",
+                entity,
+                |this, cx| this.turn_off_auto_check(cx),
+            ));
+        }
+        Some(banner)
     }
 
     /// Zoom the open PDF from the keyboard (Ctrl/Cmd + `+`/`-`/`0`).
@@ -3981,19 +4080,11 @@ impl ScholaraApp {
             .gap(px(6.))
             .child(toggle_row(
                 "toggle-update-check",
-                "Check for updates",
-                "Stable releases only, checked against GitHub once a day.",
+                "Automatically check for updates",
+                "On by default: at most one check a day against GitHub Releases.                  Updates never install without your click.",
                 prefs.check,
                 entity.clone(),
                 ScholaraApp::toggle_update_check,
-            ))
-            .child(toggle_row(
-                "toggle-auto-update",
-                "Auto-install updates",
-                "AppImage installs silently; other downloads still open in your browser.",
-                prefs.auto_install,
-                entity.clone(),
-                ScholaraApp::toggle_auto_update,
             ));
 
         div()
@@ -4132,7 +4223,7 @@ impl ScholaraApp {
                             .gap(px(8.))
                             .child(self.action_button(
                                 "btn-check-updates",
-                                "Check now",
+                                "Check for updates",
                                 entity.clone(),
                                 |this, cx| this.run_update_check(true, cx),
                             )),
@@ -8317,6 +8408,14 @@ impl ScholaraApp {
                     .truncate()
                     .child(format!("{title} · {} papers", self.counts.all)),
             )
+            .when(!self.items.is_empty(), |this| {
+                this.child(self.settings_button(
+                    "btn-select-all".into(),
+                    "Select all",
+                    entity.clone(),
+                    |this, cx| this.select_all_checked(cx),
+                ))
+            })
             .when(!self.checked_ids.is_empty(), |this| {
                 let count = self.checked_ids.len();
                 this.child(self.settings_button(
@@ -8326,13 +8425,10 @@ impl ScholaraApp {
                     |this, cx| this.confirm_delete_checked(cx),
                 ))
                 .child(self.settings_button(
-                    "btn-clear-checked".into(),
-                    "Clear ticks",
+                    "btn-deselect-all".into(),
+                    "Deselect all",
                     entity.clone(),
-                    |this, cx| {
-                        this.checked_ids.clear();
-                        cx.notify();
-                    },
+                    |this, cx| this.deselect_all_checked(cx),
                 ))
             })
             .child(self.sort_control(entity.clone()));
@@ -10637,7 +10733,13 @@ mod window_tests {
 
         app.update(cx, |app, cx| {
             app.toggle_checked(ids[0].clone(), cx);
-            app.toggle_checked(ids[1].clone(), cx);
+            app.deselect_all_checked(cx);
+            assert!(app.checked_ids.is_empty(), "deselect all unticks");
+            app.select_all_checked(cx);
+            assert_eq!(app.checked_ids.len(), ids.len(), "select all ticks shown");
+            for id in &ids {
+                assert!(app.checked_ids.contains(id));
+            }
             app.confirm_delete_checked(cx);
         });
         redraw(cx);
