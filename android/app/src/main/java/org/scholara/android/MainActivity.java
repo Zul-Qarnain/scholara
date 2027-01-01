@@ -2,14 +2,17 @@ package org.scholara.android;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.net.Uri;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -17,95 +20,138 @@ import android.widget.TextView;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.File;
-import java.io.FileOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
 /**
- * The Library screen: the desktop centre pane full-width, with the
- * desktop sidebar as a slide-over drawer (tap the logo badge). Data
- * comes from the Rust core read-only; device-local state (stars,
- * reading state, manual papers, deletions) is merged over it from
- * {@link Store}, which is why filtering/sorting/searching happen
- * here over the loaded page instead of per-keystroke JNI calls.
+ * The Library screen, mobile v3: hamburger + edge-swipe drawer
+ * (Library / Collections / Saved Searches / Feeds / Tags / Group,
+ * Settings in the footer), bottom navigation
+ * (Library / Search / centre ＋ / Queue / Settings), and an empty
+ * library on first launch — no example papers unless the labelled
+ * demo action in Settings loads them.
+ *
+ * <p>Data is the phone's own writable SQLite library ({@link LocalDb});
+ * delete really moves rows to Trash, restore/permanent-delete/empty
+ * trash really mutate it, with confirmation and Undo. Tablet widths
+ * get a permanent drawer (≥600dp) and a details pane (≥840dp) from
+ * the same components.
  */
 public class MainActivity extends Activity
         implements Ui.TopBarHost, Dialogs.Host {
 
-    private final Library library = new Library();
-    private Theme theme;
-    private String dbPath;
-    private String loadError = "";
+    private static final int REQUEST_IMPORT_FILE = 51;
 
-    /** Live papers (library + manual), local overlay applied. */
+    private Theme theme;
+    private Ui.EdgeSwipeLayout root;
     private final List<JSONObject> items = new ArrayList<>();
     private final List<JSONObject> trashItems = new ArrayList<>();
-    private JSONObject sidebar = new JSONObject();
 
     private String scopeKind = "all";
     private String scopeId = "";
     private String scopeTitle = "Library";
     private String sort = "newest";
     private String query = "";
+    private boolean searchActive = false;
+    private boolean drawerOpen = false;
+    private boolean firstResume = true;
+    private final Set<String> selected = new LinkedHashSet<>();
 
     private TextView heading;
     private EditText searchBox;
+    private LinearLayout searchRow;
+    private LinearLayout headerColumn;
     private LinearLayout listColumn;
-    private final Map<String, TextView> sortButtons = new HashMap<>();
+    private LinearLayout detailPane;
+    private LinearLayout bottomNavHost;
     private FrameLayout drawerLayer;
     private LinearLayout drawerColumn;
-    private boolean drawerOpen = false;
-    private boolean firstResume = true;
+    private final Map<String, TextView> sortButtons = new HashMap<>();
+
+    private boolean permanentDrawer() {
+        return Ui.widthDp(this) >= 600;
+    }
+
+    private boolean widePanes() {
+        return Ui.widthDp(this) >= 840;
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         theme = Theme.load(this);
         Ui.applyWindow(this, theme);
-        dbPath = ensureSeedDatabase();
+        Store.migrateManualItems(this);
+        // CI screenshot routing may ask for the labelled demo library;
+        // normal launches never seed anything.
+        if ("1".equals(getIntent().getStringExtra("demo"))) {
+            ExampleLibrary.load(this);
+        }
         buildUi();
         loadData();
-        renderList();
-        String initialQuery = getIntent().getStringExtra("query");
-        if (initialQuery != null && !initialQuery.isEmpty()) {
-            query = initialQuery;
-            renderList();
+        renderAll();
+        routeScreen(getIntent().getStringExtra("screen"));
+    }
+
+    private void routeScreen(String screen) {
+        if (screen == null) {
+            return;
         }
-        // Screenshot/CI routing: `adb shell am start -n
-        // org.scholara.android/.MainActivity --es screen sidebar`
-        // (library|sidebar|details|add|palette|settings).
-        String screen = getIntent().getStringExtra("screen");
-        if (screen != null) {
-            switch (screen) {
-                case "sidebar":
-                    openDrawer();
-                    break;
-                case "details":
-                    if (!items.isEmpty()) {
-                        openItem(items.get(0).optString("id"));
-                    }
-                    break;
-                case "add":
-                    onAdd();
-                    break;
-                case "palette":
-                    onPalette();
-                    break;
-                case "settings":
-                    openSettings();
-                    break;
-                default:
-                    break;
-            }
+        switch (screen) {
+            case "sidebar":
+            case "drawer":
+                openDrawer();
+                break;
+            case "details":
+                if (!items.isEmpty()) {
+                    openItem(items.get(0).optString("id"));
+                }
+                break;
+            case "delete":
+                if (!items.isEmpty()) {
+                    Intent intent = new Intent(this, DetailActivity.class);
+                    intent.putExtra("itemId", items.get(0).optString("id"));
+                    intent.putExtra("confirmDelete", "1");
+                    startActivity(intent);
+                }
+                break;
+            case "add":
+                onAdd();
+                break;
+            case "palette":
+                onPalette();
+                break;
+            case "settings":
+                openSettings();
+                break;
+            case "backup":
+                showBackup();
+                break;
+            case "theme-editor":
+                showThemeEditor(null);
+                break;
+            case "search":
+                onSearch();
+                break;
+            case "queue":
+                onQueue();
+                break;
+            case "trash":
+                setScope("trash", "", "Trash");
+                break;
+            default:
+                break;
         }
     }
 
@@ -116,7 +162,11 @@ public class MainActivity extends Activity
         String newQuery = intent.getStringExtra("query");
         if (newQuery != null) {
             query = newQuery;
-            renderList();
+            searchActive = true;
+            renderAll();
+        }
+        if ("import".equals(intent.getStringExtra("action"))) {
+            onImport();
         }
     }
 
@@ -131,16 +181,28 @@ public class MainActivity extends Activity
             recreate();
             return;
         }
-        // Returning from Details/Settings: stars, notes, manual
-        // papers and deletions made there show up immediately.
         loadData();
-        renderList();
+        renderAll();
+        List<String> undoIds = Store.takePendingUndo(this);
+        if (!undoIds.isEmpty()) {
+            showUndo(undoIds, "Moved to Trash.");
+        }
     }
 
     @Override
     public void onBackPressed() {
-        if (drawerOpen) {
+        if (drawerOpen && !permanentDrawer()) {
             closeDrawer();
+        } else if (!selected.isEmpty()) {
+            selected.clear();
+            renderAll();
+        } else if (searchActive) {
+            searchActive = false;
+            query = "";
+            if (searchBox != null) {
+                searchBox.setText("");
+            }
+            renderAll();
         } else {
             super.onBackPressed();
         }
@@ -149,14 +211,24 @@ public class MainActivity extends Activity
     // ------------------------------------------------------------ layout
 
     private void buildUi() {
-        FrameLayout root = new FrameLayout(this);
+        root = new Ui.EdgeSwipeLayout(this);
         root.setBackgroundColor(theme.appBg);
+        root.setOnEdgeSwipe(() -> {
+            if (!permanentDrawer()) {
+                openDrawer();
+            }
+        });
 
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        shell.addView(Ui.topBar(this, theme, this));
 
-        searchBox = Ui.input(this, theme,
-                "Search all papers, authors, tags...", false);
+        searchRow = new LinearLayout(this);
+        searchRow.setOrientation(LinearLayout.HORIZONTAL);
+        searchRow.setBackgroundColor(theme.barBg);
+        searchRow.setPadding(Ui.dp(this, 14), Ui.dp(this, 2),
+                Ui.dp(this, 14), Ui.dp(this, 10));
+        searchBox = Ui.input(this, theme, "Search all papers, authors, tags...", false);
         searchBox.addTextChangedListener(new TextWatcher() {
             @Override
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {
@@ -172,30 +244,132 @@ public class MainActivity extends Activity
             public void afterTextChanged(Editable s) {
             }
         });
-        content.addView(Ui.topBar(this, theme, this, searchBox));
+        searchRow.addView(searchBox, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        shell.addView(searchRow);
 
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.VERTICAL);
-        header.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 4));
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.HORIZONTAL);
 
-        TextView tab = Ui.text(this, "Library", 13, theme.text, false);
-        tab.setBackground(Ui.rounded(this, theme.cardActiveBg, 0, 6));
-        tab.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
-        tab.setClickable(true);
-        tab.setOnClickListener(v -> setScope("all", "", "Library"));
-        LinearLayout tabRow = new LinearLayout(this);
-        tabRow.setOrientation(LinearLayout.HORIZONTAL);
-        tabRow.addView(tab);
-        header.addView(tabRow);
+        drawerColumn = new LinearLayout(this);
+        drawerColumn.setOrientation(LinearLayout.VERTICAL);
+        drawerColumn.setPadding(Ui.dp(this, 14), Ui.dp(this, 14),
+                Ui.dp(this, 14), Ui.dp(this, 20));
+        ScrollView drawerScroll = new ScrollView(this);
+        drawerScroll.setBackgroundColor(theme.panelBg);
+        drawerScroll.addView(drawerColumn);
+        if (permanentDrawer()) {
+            body.addView(drawerScroll, new LinearLayout.LayoutParams(
+                    Ui.dp(this, 240), ViewGroup.LayoutParams.MATCH_PARENT));
+        }
 
-        LinearLayout titleRow = new LinearLayout(this);
-        titleRow.setOrientation(LinearLayout.HORIZONTAL);
-        titleRow.setGravity(Gravity.CENTER_VERTICAL);
-        heading = Ui.text(this, "Library", 20, theme.text, true);
-        titleRow.addView(heading, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        header.addView(titleRow, Ui.stacked(this, 10));
+        LinearLayout centre = new LinearLayout(this);
+        centre.setOrientation(LinearLayout.VERTICAL);
+        headerColumn = new LinearLayout(this);
+        headerColumn.setOrientation(LinearLayout.VERTICAL);
+        headerColumn.setPadding(Ui.dp(this, 16), Ui.dp(this, 10),
+                Ui.dp(this, 16), Ui.dp(this, 4));
+        centre.addView(headerColumn);
+        ScrollView scroll = new ScrollView(this);
+        listColumn = new LinearLayout(this);
+        listColumn.setOrientation(LinearLayout.VERTICAL);
+        listColumn.setPadding(Ui.dp(this, 16), Ui.dp(this, 8),
+                Ui.dp(this, 16), Ui.dp(this, 24));
+        scroll.addView(listColumn);
+        centre.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        body.addView(centre, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
+        if (widePanes()) {
+            ScrollView detailScroll = new ScrollView(this);
+            detailScroll.setBackgroundColor(theme.panelBg);
+            detailPane = new LinearLayout(this);
+            detailPane.setOrientation(LinearLayout.VERTICAL);
+            detailPane.setPadding(Ui.dp(this, 16), Ui.dp(this, 14),
+                    Ui.dp(this, 16), Ui.dp(this, 24));
+            detailScroll.addView(detailPane);
+            body.addView(detailScroll, new LinearLayout.LayoutParams(
+                    Ui.dp(this, 320), ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        shell.addView(body, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        bottomNavHost = new LinearLayout(this);
+        bottomNavHost.setOrientation(LinearLayout.VERTICAL);
+        shell.addView(bottomNavHost);
+
+        root.addView(shell, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        if (!permanentDrawer()) {
+            drawerLayer = new FrameLayout(this);
+            drawerLayer.setVisibility(View.GONE);
+            View scrim = new View(this);
+            scrim.setBackgroundColor(0x99000000);
+            scrim.setContentDescription("Close navigation drawer");
+            scrim.setOnClickListener(v -> closeDrawer());
+            drawerLayer.addView(scrim, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            int drawerWidth = Math.min(Ui.dp(this, 320),
+                    (int) (getResources().getDisplayMetrics().widthPixels * 0.85f));
+            drawerLayer.addView(drawerScroll, new FrameLayout.LayoutParams(
+                    drawerWidth, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START));
+            root.addView(drawerLayer, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+
+        setContentView(root);
+    }
+
+    private void renderAll() {
+        searchRow.setVisibility(searchActive ? View.VISIBLE : View.GONE);
+        renderHeader();
+        renderList();
+        renderDrawer();
+        renderDetailPane();
+        bottomNavHost.removeAllViews();
+        String active = searchActive ? "search"
+                : "queue".equals(scopeKind) ? "queue"
+                : "all".equals(scopeKind) ? "library" : "";
+        bottomNavHost.addView(Ui.bottomNav(this, theme, this, active));
+    }
+
+    private void renderHeader() {
+        headerColumn.removeAllViews();
+        sortButtons.clear();
+        if (!selected.isEmpty()) {
+            LinearLayout bar = new LinearLayout(this);
+            bar.setOrientation(LinearLayout.HORIZONTAL);
+            bar.setGravity(Gravity.CENTER_VERTICAL);
+            bar.addView(Ui.iconButton(this, theme, "✕", "Clear selection", v -> {
+                selected.clear();
+                renderAll();
+            }));
+            TextView count = Ui.oneLine(Ui.text(this, selected.size() + " selected",
+                    16, theme.text, true), 1);
+            bar.addView(count, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            if ("trash".equals(scopeKind)) {
+                bar.addView(Ui.button(this, theme, "Restore", v -> restoreSelected()));
+                bar.addView(Ui.button(this, theme, "Delete forever",
+                        v -> confirmPermanent(new ArrayList<>(selected))),
+                        Ui.wrap(this, 8, 0));
+            } else {
+                bar.addView(Ui.button(this, theme, "Move to Trash",
+                        v -> confirmTrash(new ArrayList<>(selected))));
+            }
+            headerColumn.addView(bar);
+            return;
+        }
+
+        heading = Ui.oneLine(Ui.text(this, scopeTitle, 20, theme.text, true), 1);
+        headerColumn.addView(heading);
+
+        HorizontalScrollView sortScroll = new HorizontalScrollView(this);
+        sortScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout sortRow = new LinearLayout(this);
         sortRow.setOrientation(LinearLayout.HORIZONTAL);
         sortRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -208,138 +382,64 @@ public class MainActivity extends Activity
             TextView button = Ui.button(this, theme, entry[1],
                     false, key.equals(sort), v -> {
                         sort = key;
-                        refreshSortButtons();
-                        renderList();
+                        renderAll();
                     });
-            button.setTextSize(12.5f);
-            button.setPadding(Ui.dp(this, 6), Ui.dp(this, 7),
-                    Ui.dp(this, 6), Ui.dp(this, 7));
+            button.setTextSize(13);
             sortButtons.put(key, button);
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            params.leftMargin = Ui.dp(this, 6);
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            params.leftMargin = Ui.dp(this, 8);
             sortRow.addView(button, params);
         }
-        header.addView(sortRow, Ui.stacked(this, 8));
-        content.addView(header);
+        sortScroll.addView(sortRow);
+        headerColumn.addView(sortScroll, Ui.stacked(this, 8));
 
-        ScrollView scroll = new ScrollView(this);
-        listColumn = new LinearLayout(this);
-        listColumn.setOrientation(LinearLayout.VERTICAL);
-        listColumn.setPadding(Ui.dp(this, 14), Ui.dp(this, 8),
-                Ui.dp(this, 14), Ui.dp(this, 24));
-        scroll.addView(listColumn);
-        content.addView(scroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        root.addView(content, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        // Drawer layer: dimmed scrim + the desktop sidebar.
-        drawerLayer = new FrameLayout(this);
-        drawerLayer.setVisibility(View.GONE);
-        View scrim = new View(this);
-        scrim.setBackgroundColor(0x99000000);
-        scrim.setOnClickListener(v -> closeDrawer());
-        drawerLayer.addView(scrim, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        ScrollView drawerScroll = new ScrollView(this);
-        drawerScroll.setBackgroundColor(theme.panelBg);
-        drawerColumn = new LinearLayout(this);
-        drawerColumn.setOrientation(LinearLayout.VERTICAL);
-        drawerColumn.setPadding(Ui.dp(this, 14), Ui.dp(this, 14),
-                Ui.dp(this, 14), Ui.dp(this, 24));
-        drawerScroll.addView(drawerColumn);
-        int drawerWidth = Math.min(Ui.dp(this, 330),
-                (int) (getResources().getDisplayMetrics().widthPixels * 0.86f));
-        drawerLayer.addView(drawerScroll, new FrameLayout.LayoutParams(
-                drawerWidth, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START));
-        root.addView(drawerLayer, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        setContentView(root);
-    }
-
-    private void refreshSortButtons() {
-        for (Map.Entry<String, TextView> entry : sortButtons.entrySet()) {
-            boolean selected = entry.getKey().equals(sort);
-            entry.getValue().setBackground(Ui.rounded(this,
-                    selected ? theme.cardActiveBg : theme.buttonBg,
-                    selected ? theme.accent : 0, 7));
+        if ("trash".equals(scopeKind) && !trashItems.isEmpty()) {
+            LinearLayout trashRow = new LinearLayout(this);
+            trashRow.setOrientation(LinearLayout.HORIZONTAL);
+            trashRow.setGravity(Gravity.END);
+            trashRow.addView(Ui.button(this, theme, "Empty Trash", v ->
+                    Dialogs.confirm(this, theme, "Empty Trash?",
+                            "Every paper in Trash will be permanently deleted "
+                                    + "from this device. This cannot be undone.",
+                            "Empty Trash", () -> {
+                                int removed = LocalDb.get(this).emptyTrash();
+                                selected.clear();
+                                loadData();
+                                renderAll();
+                                Ui.toast(this, "Permanently deleted " + removed
+                                        + (removed == 1 ? " paper." : " papers."));
+                            })));
+            headerColumn.addView(trashRow, Ui.stacked(this, 8));
         }
     }
 
     // -------------------------------------------------------------- data
 
-    /**
-     * Copy the bundled seed library into internal storage. The file
-     * is versioned ({@code library-v2.sqlite}) so installs holding
-     * the alpha.7 seed get the enriched one instead of keeping the
-     * old three-paper file forever.
-     */
-    private String ensureSeedDatabase() {
-        File db = new File(getFilesDir(), "library-v2.sqlite");
-        if (!db.exists()) {
-            try (InputStream in = getAssets().open("seed/library.sqlite");
-                 FileOutputStream out = new FileOutputStream(db)) {
-                byte[] buffer = new byte[8192];
-                int read;
-                while ((read = in.read(buffer)) > 0) {
-                    out.write(buffer, 0, read);
-                }
-            } catch (Exception e) {
-                // The JNI query below surfaces the missing file as an error.
-            }
-        }
-        return db.getAbsolutePath();
-    }
-
     private void loadData() {
         items.clear();
         trashItems.clear();
-        loadError = "";
-        Set<String> hidden = Store.hidden(this);
-        try {
-            JSONObject all = new JSONObject(library.nativeQueryItems(dbPath,
-                    "{\"scope\":\"all\",\"sort\":\"oldest\",\"limit\":200}"));
-            if (all.has("error")) {
-                loadError = all.optString("error");
+        for (JSONObject item : LocalDb.get(this).allItems()) {
+            JSONObject merged = Store.applyLocal(this, item);
+            if (merged.optBoolean("deleted", false)) {
+                trashItems.add(merged);
             } else {
-                JSONArray array = Ui.array(all, "items");
-                for (int i = 0; i < array.length(); i++) {
-                    JSONObject item = array.optJSONObject(i);
-                    if (item == null || hidden.contains(item.optString("id"))) {
-                        continue;
-                    }
-                    item.put("_seq", i);
-                    items.add(Store.applyLocal(this, item));
-                }
+                items.add(merged);
             }
-            JSONObject trash = new JSONObject(library.nativeQueryItems(dbPath,
-                    "{\"scope\":\"trash\",\"sort\":\"newest\",\"limit\":200}"));
-            JSONArray trashArray = Ui.array(trash, "items");
-            for (int i = 0; i < trashArray.length(); i++) {
-                JSONObject item = trashArray.optJSONObject(i);
-                if (item == null || hidden.contains(item.optString("id"))) {
-                    continue;
-                }
-                item.put("_seq", i);
-                trashItems.add(Store.applyLocal(this, item));
-            }
-            JSONObject parsedSidebar = new JSONObject(library.nativeSidebar(dbPath));
-            if (!parsedSidebar.has("error")) {
-                sidebar = parsedSidebar;
-            }
-        } catch (Exception e) {
-            loadError = String.valueOf(e);
         }
-        JSONArray manual = Store.manualItems(this);
-        for (int i = 0; i < manual.length(); i++) {
-            JSONObject item = manual.optJSONObject(i);
-            if (item == null || hidden.contains(item.optString("id"))) {
-                continue;
-            }
-            items.add(Store.applyLocal(this, item));
+        selected.retainAll(allIds());
+    }
+
+    private Set<String> allIds() {
+        Set<String> ids = new HashSet<>();
+        for (JSONObject item : items) {
+            ids.add(item.optString("id"));
         }
+        for (JSONObject item : trashItems) {
+            ids.add(item.optString("id"));
+        }
+        return ids;
     }
 
     // ------------------------------------------------------------- scopes
@@ -348,50 +448,32 @@ public class MainActivity extends Activity
         scopeKind = kind;
         scopeId = id;
         scopeTitle = title;
+        selected.clear();
         closeDrawer();
-        renderList();
+        renderAll();
     }
 
-    /** Collection ids that count as "in" {@code rootId} (itself + descendants). */
-    private Set<String> collectionSubtree(String rootId) {
-        Map<String, String> parent = new HashMap<>();
-        JSONArray collections = Ui.array(sidebar, "collections");
-        for (int i = 0; i < collections.length(); i++) {
-            JSONObject col = collections.optJSONObject(i);
-            if (col != null) {
-                parent.put(col.optString("id"), Ui.str(col, "parent_id"));
+    private List<String> collectionNames() {
+        Set<String> names = new LinkedHashSet<>(Store.collections(this));
+        for (JSONObject item : items) {
+            JSONArray collections = Ui.array(item, "collections");
+            for (int i = 0; i < collections.length(); i++) {
+                names.add(collections.optString(i));
             }
         }
-        Set<String> subtree = new HashSet<>();
-        subtree.add(rootId);
-        boolean grew = true;
-        while (grew) {
-            grew = false;
-            for (Map.Entry<String, String> entry : parent.entrySet()) {
-                if (subtree.contains(entry.getValue()) && subtree.add(entry.getKey())) {
-                    grew = true;
-                }
-            }
-        }
-        return subtree;
+        List<String> sorted = new ArrayList<>(names);
+        Collections.sort(sorted, String.CASE_INSENSITIVE_ORDER);
+        return sorted;
     }
 
-    private boolean inCollections(JSONObject item, Set<String> collectionIds) {
+    private boolean inCollection(JSONObject item, String name) {
         JSONArray collections = Ui.array(item, "collections");
         for (int i = 0; i < collections.length(); i++) {
-            if (collectionIds.contains(collections.optString(i))) {
+            if (name.equals(collections.optString(i))) {
                 return true;
             }
         }
         return false;
-    }
-
-    private Set<String> idSet(JSONArray array) {
-        Set<String> ids = new HashSet<>();
-        for (int i = 0; i < array.length(); i++) {
-            ids.add(array.optString(i));
-        }
-        return ids;
     }
 
     private List<JSONObject> scopedItems() {
@@ -423,26 +505,29 @@ public class MainActivity extends Activity
                 }
                 break;
             case "duplicates": {
-                JSONObject duplicates = sidebar.optJSONObject("duplicates");
-                Set<String> ids = duplicates == null
-                        ? new HashSet<>() : idSet(Ui.array(duplicates, "item_ids"));
+                Map<String, Integer> doiCounts = new HashMap<>();
                 for (JSONObject item : items) {
-                    if (ids.contains(item.optString("id"))) {
+                    String doi = Ui.str(item, "doi").toLowerCase(Locale.ROOT);
+                    if (!doi.isEmpty()) {
+                        Integer count = doiCounts.get(doi);
+                        doiCounts.put(doi, count == null ? 1 : count + 1);
+                    }
+                }
+                for (JSONObject item : items) {
+                    String doi = Ui.str(item, "doi").toLowerCase(Locale.ROOT);
+                    if (!doi.isEmpty() && doiCounts.getOrDefault(doi, 0) > 1) {
                         out.add(item);
                     }
                 }
                 break;
             }
             case "collection":
-            case "feed": {
-                Set<String> subtree = collectionSubtree(scopeId);
                 for (JSONObject item : items) {
-                    if (inCollections(item, subtree)) {
+                    if (inCollection(item, scopeId)) {
                         out.add(item);
                     }
                 }
                 break;
-            }
             case "tag":
                 for (JSONObject item : items) {
                     JSONArray tags = Ui.array(item, "tags");
@@ -455,17 +540,26 @@ public class MainActivity extends Activity
                 }
                 break;
             case "saved_search": {
-                Set<String> ids = new HashSet<>();
-                JSONArray searches = Ui.array(sidebar, "saved_searches");
+                String savedQuery = "";
+                JSONArray searches = Store.savedSearches(this);
                 for (int i = 0; i < searches.length(); i++) {
                     JSONObject search = searches.optJSONObject(i);
-                    if (search != null && scopeId.equals(search.optString("id"))) {
-                        ids = idSet(Ui.array(search, "item_ids"));
+                    if (search != null && scopeId.equals(search.optString("name"))) {
+                        savedQuery = search.optString("query");
                     }
                 }
-                for (JSONObject item : items) {
-                    if (ids.contains(item.optString("id"))) {
-                        out.add(item);
+                if (savedQuery.isEmpty()) {
+                    // "Recent PDFs": most recently added first.
+                    List<JSONObject> recent = new ArrayList<>(items);
+                    recent.sort((a, b) -> Integer.compare(
+                            b.optInt("_seq"), a.optInt("_seq")));
+                    out.addAll(recent.subList(0, Math.min(3, recent.size())));
+                } else {
+                    String needle = savedQuery.toLowerCase(Locale.ROOT);
+                    for (JSONObject item : items) {
+                        if (matches(item, needle)) {
+                            out.add(item);
+                        }
                     }
                 }
                 break;
@@ -492,6 +586,7 @@ public class MainActivity extends Activity
         if (Ui.str(item, "title").toLowerCase(Locale.ROOT).contains(needle)
                 || Ui.str(item, "creators").toLowerCase(Locale.ROOT).contains(needle)
                 || Ui.str(item, "container_title").toLowerCase(Locale.ROOT).contains(needle)
+                || Ui.str(item, "abstract_text").toLowerCase(Locale.ROOT).contains(needle)
                 || Ui.typeLabel(Ui.str(item, "item_type")).contains(needle)) {
             return true;
         }
@@ -522,7 +617,7 @@ public class MainActivity extends Activity
                 case "az":
                     return Ui.str(a, "title").toLowerCase(Locale.ROOT)
                             .compareTo(Ui.str(b, "title").toLowerCase(Locale.ROOT));
-                default: // newest
+                default:
                     return Integer.compare(b.optInt("_seq"), a.optInt("_seq"));
             }
         };
@@ -535,23 +630,65 @@ public class MainActivity extends Activity
             return;
         }
         List<JSONObject> visible = scopedItems();
-        heading.setText(scopeTitle + " · " + visible.size()
-                + (visible.size() == 1 ? " paper" : " papers"));
+        if (heading != null) {
+            heading.setText(scopeTitle + " · " + visible.size()
+                    + (visible.size() == 1 ? " paper" : " papers"));
+        }
         listColumn.removeAllViews();
-
-        if (!loadError.isEmpty() && items.isEmpty()) {
-            listColumn.addView(emptyState("Could not read the library.\n" + loadError));
-            return;
-        }
         if (visible.isEmpty()) {
-            listColumn.addView(emptyState(emptyMessage()));
+            listColumn.addView(emptyState());
             return;
         }
-        String selected = Store.selectedId(this);
+        String selectedId = Store.selectedId(this);
         for (JSONObject item : visible) {
-            listColumn.addView(card(item, item.optString("id").equals(selected)),
+            listColumn.addView(card(item, item.optString("id").equals(selectedId)),
                     Ui.stacked(this, 10));
         }
+    }
+
+    private View emptyState() {
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setGravity(Gravity.CENTER_HORIZONTAL);
+        column.setPadding(Ui.dp(this, 12), Ui.dp(this, 36),
+                Ui.dp(this, 12), Ui.dp(this, 12));
+
+        boolean emptyLibrary = items.isEmpty() && trashItems.isEmpty()
+                && query.isEmpty() && "all".equals(scopeKind);
+        if (emptyLibrary) {
+            FrameLayout badge = Ui.logoBadge(this, theme, 84, null);
+            column.addView(badge, new LinearLayout.LayoutParams(
+                    Ui.dp(this, 84), Ui.dp(this, 84)));
+            TextView title = Ui.text(this, "Your library is empty", 24,
+                    theme.text, true);
+            title.setGravity(Gravity.CENTER);
+            column.addView(title, Ui.stacked(this, 20));
+            TextView body = Ui.text(this,
+                    "Scholara is local-first. No account needed — your papers "
+                            + "stay on your devices, sync is optional.",
+                    15, theme.textMuted, false);
+            body.setGravity(Gravity.CENTER);
+            column.addView(body, Ui.stacked(this, 10));
+            column.addView(Ui.button(this, theme, "＋  Add by identifier",
+                    true, false, v -> onAdd()), Ui.stacked(this, 22));
+            column.addView(Ui.button(this, theme,
+                    "Import library (BibTeX / RIS)", v -> onImport()),
+                    Ui.stacked(this, 10));
+            column.addView(Ui.button(this, theme, "Set up sync",
+                    v -> onSync()), Ui.stacked(this, 10));
+            TextView hint = Ui.text(this,
+                    "Tap ☰ any time for Collections, Tags and Reading Queue.",
+                    13, theme.textFaint, false);
+            hint.setGravity(Gravity.CENTER);
+            column.addView(hint, Ui.stacked(this, 18));
+            return column;
+        }
+
+        TextView message = Ui.text(this, emptyMessage(), 15, theme.textMuted, false);
+        message.setGravity(Gravity.CENTER);
+        message.setPadding(Ui.dp(this, 8), Ui.dp(this, 32), Ui.dp(this, 8), 0);
+        column.addView(message);
+        return column;
     }
 
     private String emptyMessage() {
@@ -564,60 +701,79 @@ public class MainActivity extends Activity
             case "unfiled":
                 return "Nothing unfiled — every paper is in a collection.";
             case "trash":
-                return "The trash is empty.";
+                return "Trash is empty. Deleted papers land here and can be restored.";
             case "queue":
                 return "Reading queue is clear — everything is read.";
             case "duplicates":
-                return "No duplicates found. Records sharing a DOI, ISBN or "
-                        + "normalised title would appear here.";
+                return "No duplicates found. Records sharing a DOI would appear here.";
             case "collection":
-            case "feed":
                 return "No papers filed here yet.";
             case "tag":
                 return "No papers carry #" + scopeId + " yet.";
             case "saved_search":
                 return "This saved search matches nothing right now.";
             default:
-                return "No papers yet. Add one with + Add.";
+                return "No papers yet. Add one with ＋.";
         }
     }
 
-    private TextView emptyState(String message) {
-        TextView view = Ui.text(this, message, 15, theme.textMuted, false);
-        view.setGravity(Gravity.CENTER);
-        view.setPadding(Ui.dp(this, 20), Ui.dp(this, 48), Ui.dp(this, 20), Ui.dp(this, 20));
-        return view;
-    }
-
-    /** One desktop paper card. */
-    private View card(JSONObject item, boolean selected) {
+    /** One paper card; long-press starts multi-select. */
+    private View card(JSONObject item, boolean isSelected) {
         String id = item.optString("id");
+        boolean inSelection = selected.contains(id);
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(Ui.rounded(this,
-                selected ? theme.cardActiveBg : theme.cardBg,
-                selected ? theme.accent : theme.border, 9));
-        card.setPadding(Ui.dp(this, 14), Ui.dp(this, 12), Ui.dp(this, 14), Ui.dp(this, 12));
+                inSelection || isSelected ? theme.cardActiveBg : theme.cardBg,
+                inSelection || isSelected ? theme.accent : theme.border, 10));
+        card.setPadding(Ui.dp(this, 14), Ui.dp(this, 12),
+                Ui.dp(this, 14), Ui.dp(this, 12));
         card.setClickable(true);
-        card.setOnClickListener(v -> openItem(id));
+        card.setOnClickListener(v -> {
+            if (!selected.isEmpty()) {
+                toggleSelected(id);
+            } else if (widePanes()) {
+                Store.setSelectedId(this, id);
+                renderAll();
+            } else {
+                openItem(id);
+            }
+        });
+        card.setOnLongClickListener(v -> {
+            toggleSelected(id);
+            return true;
+        });
 
         LinearLayout titleRow = new LinearLayout(this);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
         titleRow.setGravity(Gravity.TOP);
-        TextView title = Ui.text(this, Ui.str(item, "title"), 15.5f, theme.text, true);
+        if (!selected.isEmpty()) {
+            TextView check = Ui.text(this, inSelection ? "☑" : "☐", 20,
+                    inSelection ? theme.accent : theme.textFaint, false);
+            check.setPadding(0, 0, Ui.dp(this, 10), 0);
+            titleRow.addView(check);
+        }
+        TextView title = Ui.oneLine(
+                Ui.text(this, Ui.str(item, "title"), 16, theme.text, true), 2);
         titleRow.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         boolean favorite = item.optBoolean("is_favorite", false);
-        TextView star = Ui.text(this, favorite ? "★" : "☆", 18,
-                favorite ? theme.accent : theme.textFaint, false);
-        star.setPadding(Ui.dp(this, 10), 0, 0, 0);
-        star.setClickable(true);
-        star.setContentDescription(favorite ? "Unstar" : "Star");
-        star.setOnClickListener(v -> {
-            Store.setFavorite(this, id, !favorite);
-            loadData();
-            renderList();
-        });
+        TextView star = Ui.iconButton(this, theme, favorite ? "★" : "☆",
+                favorite ? "Unstar" : "Star", v -> {
+                    JSONObject stored = LocalDb.get(this).item(id);
+                    if (stored != null) {
+                        try {
+                            stored.put("is_favorite", !favorite);
+                        } catch (Exception ignored) {
+                            // A boolean cannot fail to serialise.
+                        }
+                        LocalDb.get(this).update(id, stored);
+                        Store.clearOverlay(this, id);
+                    }
+                    loadData();
+                    renderAll();
+                });
+        star.setTextColor(favorite ? theme.accent : theme.textFaint);
         titleRow.addView(star);
         card.addView(titleRow);
 
@@ -626,42 +782,120 @@ public class MainActivity extends Activity
                 item.isNull("year") ? "" : String.valueOf(item.optInt("year")),
                 Ui.typeLabel(Ui.str(item, "item_type")));
         if (!meta.isEmpty()) {
-            card.addView(Ui.text(this, meta, 13, theme.textMuted, false),
+            card.addView(Ui.oneLine(Ui.text(this, meta, 13, theme.textMuted, false), 1),
                     Ui.stacked(this, 4));
         }
         String venue = Ui.str(item, "container_title");
         if (!venue.isEmpty()) {
-            card.addView(Ui.text(this, venue, 13, theme.textFaint, false),
+            card.addView(Ui.oneLine(Ui.text(this, venue, 13, theme.textFaint, false), 1),
                     Ui.stacked(this, 2));
         }
 
         LinearLayout bottom = new LinearLayout(this);
         bottom.setOrientation(LinearLayout.HORIZONTAL);
         bottom.setGravity(Gravity.CENTER_VERTICAL);
-        Ui.FlowLayout tags = new Ui.FlowLayout(this);
+        HorizontalScrollView tagScroll = new HorizontalScrollView(this);
+        tagScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout tagRow = new LinearLayout(this);
+        tagRow.setOrientation(LinearLayout.HORIZONTAL);
         JSONArray tagArray = Ui.array(item, "tags");
         for (int i = 0; i < tagArray.length(); i++) {
             String tag = tagArray.optString(i);
-            tags.addView(Ui.tagPill(this, theme, tag,
-                    v -> setScope("tag", tag, "#" + tag)));
+            TextView pill = Ui.tagPill(this, theme, tag,
+                    v -> setScope("tag", tag, "#" + tag));
+            LinearLayout.LayoutParams pillParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            pillParams.rightMargin = Ui.dp(this, 6);
+            tagRow.addView(pill, pillParams);
         }
-        bottom.addView(tags, new LinearLayout.LayoutParams(
+        tagScroll.addView(tagRow);
+        bottom.addView(tagScroll, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         String status = Ui.capitalise(item.optString("reading_status", "unread"));
         int priority = item.optInt("priority", 0);
         String reading = priority > 0 ? status + " · P" + priority : status;
-        TextView readingView = Ui.text(this, reading, 12,
-                "read".equalsIgnoreCase(status) ? theme.textFaint : theme.tagText, false);
+        TextView readingView = Ui.oneLine(Ui.text(this, reading, 12,
+                "read".equalsIgnoreCase(status) ? theme.textFaint : theme.tagText,
+                false), 1);
         readingView.setPadding(Ui.dp(this, 8), 0, 0, 0);
         bottom.addView(readingView);
-        card.addView(bottom, Ui.stacked(this, 9));
+        card.addView(bottom, Ui.stacked(this, 8));
         return card;
+    }
+
+    private void toggleSelected(String id) {
+        if (!selected.remove(id)) {
+            selected.add(id);
+        }
+        renderAll();
+    }
+
+    // ------------------------------------------------------ delete flows
+
+    private void confirmTrash(List<String> ids) {
+        if (ids.isEmpty()) {
+            return;
+        }
+        Dialogs.confirm(this, theme,
+                ids.size() == 1 ? "Move this paper to Trash?"
+                        : "Move " + ids.size() + " papers to Trash?",
+                "They leave the library but stay in Trash on this device, "
+                        + "where they can be restored or deleted forever.",
+                "Move to Trash", () -> {
+                    LocalDb.get(this).setDeleted(ids, true);
+                    selected.clear();
+                    loadData();
+                    renderAll();
+                    showUndo(ids, ids.size() == 1 ? "Moved to Trash."
+                            : ids.size() + " papers moved to Trash.");
+                });
+    }
+
+    private void restoreSelected() {
+        List<String> ids = new ArrayList<>(selected);
+        LocalDb.get(this).setDeleted(ids, false);
+        selected.clear();
+        loadData();
+        renderAll();
+        Ui.toast(this, "Restored " + ids.size()
+                + (ids.size() == 1 ? " paper." : " papers."));
+    }
+
+    private void confirmPermanent(List<String> ids) {
+        if (ids.isEmpty()) {
+            return;
+        }
+        Dialogs.confirm(this, theme,
+                ids.size() == 1 ? "Delete this paper forever?"
+                        : "Delete " + ids.size() + " papers forever?",
+                "This permanently deletes them from this device's library. "
+                        + "This cannot be undone.",
+                "Delete forever", () -> {
+                    LocalDb.get(this).deletePermanently(ids);
+                    selected.clear();
+                    loadData();
+                    renderAll();
+                    Ui.toast(this, "Permanently deleted.");
+                });
+    }
+
+    private void showUndo(List<String> ids, String message) {
+        Ui.showUndoSnackbar(this, theme, root, message, () -> {
+            LocalDb.get(this).setDeleted(ids, false);
+            loadData();
+            renderAll();
+            Ui.toast(this, "Restored.");
+        });
     }
 
     // ------------------------------------------------------------ drawer
 
     private void openDrawer() {
-        buildDrawer();
+        if (permanentDrawer()) {
+            return;
+        }
+        renderDrawer();
         drawerLayer.setVisibility(View.VISIBLE);
         drawerOpen = true;
     }
@@ -673,178 +907,153 @@ public class MainActivity extends Activity
         drawerOpen = false;
     }
 
-    private int countFavorites() {
+    private int countWhere(String kind) {
         int count = 0;
         for (JSONObject item : items) {
-            if (item.optBoolean("is_favorite", false)) {
-                count++;
+            switch (kind) {
+                case "favorites":
+                    if (item.optBoolean("is_favorite", false)) {
+                        count++;
+                    }
+                    break;
+                case "unfiled":
+                    if (Ui.array(item, "collections").length() == 0) {
+                        count++;
+                    }
+                    break;
+                case "queue": {
+                    String status = item.optString("reading_status", "unread");
+                    if ("unread".equals(status) || "reading".equals(status)) {
+                        count++;
+                    }
+                    break;
+                }
+                default:
+                    break;
             }
         }
         return count;
     }
 
-    private int countUnfiled() {
-        int count = 0;
-        for (JSONObject item : items) {
-            if (Ui.array(item, "collections").length() == 0) {
-                count++;
-            }
+    private void renderDrawer() {
+        if (drawerColumn == null) {
+            return;
         }
-        return count;
-    }
-
-    private int countQueue() {
-        int count = 0;
-        for (JSONObject item : items) {
-            String status = item.optString("reading_status", "unread");
-            if ("unread".equals(status) || "reading".equals(status)) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    private int countDuplicates() {
-        JSONObject duplicates = sidebar.optJSONObject("duplicates");
-        if (duplicates == null) {
-            return 0;
-        }
-        Set<String> ids = idSet(Ui.array(duplicates, "item_ids"));
-        int count = 0;
-        for (JSONObject item : items) {
-            if (ids.contains(item.optString("id"))) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    private void buildDrawer() {
         drawerColumn.removeAllViews();
 
         LinearLayout brand = new LinearLayout(this);
         brand.setOrientation(LinearLayout.HORIZONTAL);
         brand.setGravity(Gravity.CENTER_VERTICAL);
-        brand.addView(Ui.logoBadge(this, theme, 38, v -> closeDrawer()),
+        brand.addView(Ui.logoBadge(this, theme, 38, null),
                 new LinearLayout.LayoutParams(Ui.dp(this, 38), Ui.dp(this, 38)));
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
-        titles.setPadding(Ui.dp(this, 9), 0, 0, 0);
-        titles.addView(Ui.text(this, "Scholara", 17, theme.text, true));
-        titles.addView(Ui.text(this,
-                "v" + Theme.VERSION + "\nlocal-first · " + theme.label,
-                10, theme.textFaint, false));
-        brand.addView(titles);
+        titles.setPadding(Ui.dp(this, 10), 0, 0, 0);
+        titles.addView(Ui.oneLine(Ui.text(this, "Scholara", 17, theme.text, true), 1));
+        titles.addView(Ui.oneLine(Ui.text(this, "My Library · local-first",
+                12, theme.textMuted, false), 1));
+        brand.addView(titles, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (!permanentDrawer()) {
+            brand.addView(Ui.iconButton(this, theme, "✕", "Close drawer",
+                    v -> closeDrawer()));
+        }
         drawerColumn.addView(brand);
 
         drawerColumn.addView(Ui.sectionLabel(this, theme, "LIBRARY"),
                 Ui.stacked(this, 20));
-        int duplicates = countDuplicates();
-        drawerColumn.addView(drawerRow("≡", "All Papers", String.valueOf(items.size()),
+        drawerColumn.addView(drawerRow("▤", "All Papers", String.valueOf(items.size()),
                 "all".equals(scopeKind), v -> setScope("all", "", "Library")),
                 Ui.stacked(this, 8));
-        drawerColumn.addView(drawerRow("☆", "Favorites", String.valueOf(countFavorites()),
+        drawerColumn.addView(drawerRow("☆", "Favorites",
+                String.valueOf(countWhere("favorites")),
                 "favorites".equals(scopeKind),
                 v -> setScope("favorites", "", "Favorites")), Ui.stacked(this, 2));
-        drawerColumn.addView(drawerRow("▭", "Unfiled", String.valueOf(countUnfiled()),
+        drawerColumn.addView(drawerRow("▭", "Unfiled",
+                String.valueOf(countWhere("unfiled")),
                 "unfiled".equals(scopeKind),
                 v -> setScope("unfiled", "", "Unfiled")), Ui.stacked(this, 2));
-        drawerColumn.addView(drawerRow("✕", "Trash", String.valueOf(trashItems.size()),
-                "trash".equals(scopeKind),
-                v -> setScope("trash", "", "Trash")), Ui.stacked(this, 2));
-        drawerColumn.addView(drawerRow("☰", "Reading Queue", String.valueOf(countQueue()),
+        drawerColumn.addView(drawerRow("☰", "Reading Queue",
+                String.valueOf(countWhere("queue")),
                 "queue".equals(scopeKind),
                 v -> setScope("queue", "", "Reading Queue")), Ui.stacked(this, 2));
+        drawerColumn.addView(drawerRow("🗑", "Trash",
+                String.valueOf(trashItems.size()),
+                "trash".equals(scopeKind),
+                v -> setScope("trash", "", "Trash")), Ui.stacked(this, 2));
+        int duplicates = 0;
+        Map<String, Integer> doiCounts = new HashMap<>();
+        for (JSONObject item : items) {
+            String doi = Ui.str(item, "doi").toLowerCase(Locale.ROOT);
+            if (!doi.isEmpty()) {
+                Integer count = doiCounts.get(doi);
+                doiCounts.put(doi, count == null ? 1 : count + 1);
+            }
+        }
+        for (int count : doiCounts.values()) {
+            if (count > 1) {
+                duplicates += count;
+            }
+        }
         drawerColumn.addView(drawerRow("▦", "Duplicates",
                 duplicates == 0 ? "—" : String.valueOf(duplicates),
                 "duplicates".equals(scopeKind),
                 v -> setScope("duplicates", "", "Duplicates")), Ui.stacked(this, 2));
 
-        drawerColumn.addView(sectionHeader("COLLECTIONS",
-                "Creating collections needs the writable Scholara core, "
-                        + "which this Android alpha does not bundle yet."),
-                Ui.stacked(this, 20));
-        JSONArray collections = Ui.array(sidebar, "collections");
-        if (collections.length() == 0) {
-            drawerColumn.addView(drawerNote("No collections yet."), Ui.stacked(this, 6));
+        drawerColumn.addView(sectionHeader("COLLECTIONS", v ->
+                Dialogs.prompt(this, theme, "New collection", "Collection name",
+                        "Add", name -> {
+                            Store.addCollection(this, name);
+                            renderDrawer();
+                        })), Ui.stacked(this, 20));
+        List<String> collections = collectionNames();
+        if (collections.isEmpty()) {
+            drawerColumn.addView(drawerNote("No collections yet."),
+                    Ui.stacked(this, 6));
         }
-        for (int i = 0; i < collections.length(); i++) {
-            JSONObject col = collections.optJSONObject(i);
-            if (col == null) {
-                continue;
-            }
-            String colId = col.optString("id");
-            String name = col.optString("name");
-            Set<String> subtree = collectionSubtree(colId);
+        for (String name : collections) {
             int count = 0;
             for (JSONObject item : items) {
-                if (inCollections(item, subtree)) {
+                if (inCollection(item, name)) {
                     count++;
                 }
             }
-            boolean nested = !Ui.str(col, "parent_id").isEmpty();
-            drawerColumn.addView(drawerRow("›", (nested ? "    " : "") + name,
-                    String.valueOf(count),
-                    "collection".equals(scopeKind) && colId.equals(scopeId),
-                    v -> setScope("collection", colId, name)), Ui.stacked(this, 2));
+            drawerColumn.addView(drawerRow("›", name, String.valueOf(count),
+                    "collection".equals(scopeKind) && name.equals(scopeId),
+                    v -> setScope("collection", name, name)), Ui.stacked(this, 2));
         }
 
-        drawerColumn.addView(sectionHeader("SAVED SEARCHES",
-                "Creating saved searches needs the writable Scholara core, "
-                        + "which this Android alpha does not bundle yet."),
-                Ui.stacked(this, 20));
-        JSONArray searches = Ui.array(sidebar, "saved_searches");
+        drawerColumn.addView(sectionHeader("SAVED SEARCHES", v ->
+                Dialogs.prompt(this, theme, "Save search", "Search name",
+                        "Save", name -> {
+                            Store.addSavedSearch(this, name,
+                                    query.isEmpty() ? name : query);
+                            renderDrawer();
+                        })), Ui.stacked(this, 20));
+        JSONArray searches = Store.savedSearches(this);
         if (searches.length() == 0) {
-            drawerColumn.addView(drawerNote("No saved searches yet."), Ui.stacked(this, 6));
+            drawerColumn.addView(drawerNote("No saved searches yet."),
+                    Ui.stacked(this, 6));
         }
         for (int i = 0; i < searches.length(); i++) {
             JSONObject search = searches.optJSONObject(i);
             if (search == null) {
                 continue;
             }
-            String searchId = search.optString("id");
             String name = search.optString("name");
-            Set<String> ids = idSet(Ui.array(search, "item_ids"));
-            int count = 0;
-            for (JSONObject item : items) {
-                if (ids.contains(item.optString("id"))) {
-                    count++;
-                }
-            }
-            drawerColumn.addView(drawerRow("◎", name, String.valueOf(count),
-                    "saved_search".equals(scopeKind) && searchId.equals(scopeId),
-                    v -> setScope("saved_search", searchId, name)), Ui.stacked(this, 2));
+            drawerColumn.addView(drawerRow("◎", name, "",
+                    "saved_search".equals(scopeKind) && name.equals(scopeId),
+                    v -> setScope("saved_search", name, name)), Ui.stacked(this, 2));
         }
 
-        drawerColumn.addView(sectionHeader("FEEDS",
-                "Subscribing to a feed needs the writable Scholara core and "
-                        + "network access, which this Android alpha does not "
-                        + "bundle yet."),
+        drawerColumn.addView(sectionHeader("FEEDS", v -> Ui.toast(this,
+                "Subscribing to a feed needs the desktop core and network "
+                        + "access, which this phone build does not bundle yet.")),
                 Ui.stacked(this, 20));
-        JSONArray feeds = Ui.array(sidebar, "feeds");
-        if (feeds.length() == 0) {
-            drawerColumn.addView(drawerNote("No feeds yet."), Ui.stacked(this, 6));
-        }
-        for (int i = 0; i < feeds.length(); i++) {
-            JSONObject feed = feeds.optJSONObject(i);
-            if (feed == null) {
-                continue;
-            }
-            String collectionId = feed.optString("collection_id");
-            String name = feed.optString("name");
-            Set<String> subtree = collectionSubtree(collectionId);
-            int count = 0;
-            for (JSONObject item : items) {
-                if (inCollections(item, subtree)) {
-                    count++;
-                }
-            }
-            drawerColumn.addView(drawerRow("◉", name, String.valueOf(count),
-                    "feed".equals(scopeKind) && collectionId.equals(scopeId),
-                    v -> setScope("feed", collectionId, name)), Ui.stacked(this, 2));
-        }
+        drawerColumn.addView(drawerNote("No feeds yet."), Ui.stacked(this, 6));
 
-        drawerColumn.addView(Ui.sectionLabel(this, theme, "TAGS"), Ui.stacked(this, 20));
+        drawerColumn.addView(Ui.sectionLabel(this, theme, "TAGS"),
+                Ui.stacked(this, 20));
         Map<String, Integer> tagCounts = new HashMap<>();
         for (JSONObject item : items) {
             JSONArray tags = Ui.array(item, "tags");
@@ -867,11 +1076,14 @@ public class MainActivity extends Activity
             drawerColumn.addView(tagFlow, Ui.stacked(this, 8));
         }
 
-        drawerColumn.addView(Ui.sectionLabel(this, theme, "GROUP"), Ui.stacked(this, 20));
+        drawerColumn.addView(Ui.sectionLabel(this, theme, "GROUP"),
+                Ui.stacked(this, 20));
         LinearLayout group = new LinearLayout(this);
         group.setOrientation(LinearLayout.VERTICAL);
-        group.setBackground(Ui.rounded(this, theme.cardBg, theme.border, 9));
-        group.setPadding(Ui.dp(this, 14), Ui.dp(this, 12), Ui.dp(this, 14), Ui.dp(this, 12));
+        group.setBackground(Ui.rounded(this, theme.cardBg, theme.border, 10));
+        group.setPadding(Ui.dp(this, 14), Ui.dp(this, 12),
+                Ui.dp(this, 14), Ui.dp(this, 12));
+        group.setMinimumHeight(Ui.dp(this, 48));
         group.addView(Ui.text(this, "Not set up", 15, theme.text, true));
         group.addView(Ui.text(this, "Open Sync to join a group", 13,
                 theme.textMuted, false), Ui.stacked(this, 3));
@@ -881,20 +1093,34 @@ public class MainActivity extends Activity
             Dialogs.showSync(this, theme);
         });
         drawerColumn.addView(group, Ui.stacked(this, 8));
+
+        // Drawer footer: Settings + version.
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        footer.setMinimumHeight(Ui.dp(this, 52));
+        footer.addView(Ui.text(this, "⚙  Settings", 15, theme.text, false),
+                new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        footer.addView(Ui.text(this, "v" + Theme.VERSION, 12,
+                theme.textFaint, false));
+        footer.setClickable(true);
+        footer.setOnClickListener(v -> {
+            closeDrawer();
+            openSettings();
+        });
+        drawerColumn.addView(footer, Ui.stacked(this, 24));
     }
 
-    private View sectionHeader(String label, String plusMessage) {
+    private View sectionHeader(String label, View.OnClickListener onPlus) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.addView(Ui.sectionLabel(this, theme, label), new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView plus = Ui.text(this, "+", 18, theme.textMuted, false);
-        plus.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 2), 0);
-        plus.setClickable(true);
-        plus.setContentDescription("Add " + label.toLowerCase(Locale.ROOT));
-        plus.setOnClickListener(v -> Ui.toast(this, plusMessage));
-        row.addView(plus);
+        row.addView(Ui.sectionLabel(this, theme, label),
+                new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(Ui.iconButton(this, theme, "＋",
+                "Add to " + label.toLowerCase(Locale.ROOT), onPlus));
         return row;
     }
 
@@ -902,27 +1128,69 @@ public class MainActivity extends Activity
         return Ui.text(this, message, 14, theme.textFaint, false);
     }
 
-    private View drawerRow(String icon, String label, String count, boolean selected,
+    private View drawerRow(String icon, String label, String count, boolean isSelected,
                            View.OnClickListener onClick) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        if (selected) {
-            row.setBackground(Ui.rounded(this, theme.cardActiveBg, 0, 7));
+        row.setMinimumHeight(Ui.dp(this, 52));
+        if (isSelected) {
+            row.setBackground(Ui.rounded(this, theme.cardActiveBg, 0, 8));
         }
-        row.setPadding(Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10));
-        TextView iconView = Ui.text(this, icon, 15,
-                selected ? theme.text : theme.textMuted, false);
+        row.setPadding(Ui.dp(this, 10), Ui.dp(this, 6),
+                Ui.dp(this, 10), Ui.dp(this, 6));
+        TextView iconView = Ui.text(this, icon, 16,
+                isSelected ? theme.text : theme.textMuted, false);
         iconView.setGravity(Gravity.CENTER);
         row.addView(iconView, new LinearLayout.LayoutParams(
-                Ui.dp(this, 26), ViewGroup.LayoutParams.WRAP_CONTENT));
-        row.addView(Ui.text(this, label, 15,
-                selected ? theme.text : theme.textMuted, selected),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        row.addView(Ui.text(this, count, 13, theme.textFaint, false));
+                Ui.dp(this, 28), ViewGroup.LayoutParams.WRAP_CONTENT));
+        row.addView(Ui.oneLine(Ui.text(this, label, 15,
+                        isSelected ? theme.text : theme.textMuted, isSelected), 1),
+                new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (!count.isEmpty()) {
+            row.addView(Ui.text(this, count, 13, theme.textFaint, false));
+        }
         row.setClickable(true);
         row.setOnClickListener(onClick);
         return row;
+    }
+
+    // ------------------------------------------------------- detail pane
+
+    private void renderDetailPane() {
+        if (detailPane == null) {
+            return;
+        }
+        detailPane.removeAllViews();
+        detailPane.addView(Ui.sectionLabel(this, theme, "DETAILS"));
+        String id = Store.selectedId(this);
+        JSONObject item = id == null || id.isEmpty() ? null
+                : LocalDb.get(this).item(id);
+        if (item == null) {
+            detailPane.addView(Ui.text(this,
+                    "Select a paper to see its details here.", 14,
+                    theme.textMuted, false), Ui.stacked(this, 10));
+            return;
+        }
+        JSONObject merged = Store.applyLocal(this, item);
+        detailPane.addView(Ui.text(this, Ui.str(merged, "title"), 18,
+                theme.text, true), Ui.stacked(this, 10));
+        String meta = Ui.join(" · ", Ui.str(merged, "creators"),
+                merged.isNull("year") ? "" : String.valueOf(merged.optInt("year")),
+                Ui.str(merged, "container_title"));
+        if (!meta.isEmpty()) {
+            detailPane.addView(Ui.text(this, meta, 14, theme.textMuted, false),
+                    Ui.stacked(this, 6));
+        }
+        String abstractText = Ui.str(merged, "abstract_text");
+        detailPane.addView(Ui.sectionLabel(this, theme, "ABSTRACT"),
+                Ui.stacked(this, 18));
+        detailPane.addView(Ui.text(this,
+                abstractText.isEmpty() ? "No abstract recorded." : abstractText,
+                14, theme.textMuted, false), Ui.stacked(this, 6));
+        detailPane.addView(Ui.button(this, theme, "Open details",
+                v -> openItem(id)), Ui.stacked(this, 18));
     }
 
     // ------------------------------------------------------- host events
@@ -948,7 +1216,7 @@ public class MainActivity extends Activity
 
     @Override
     public void onImport() {
-        Dialogs.showImport(this, theme);
+        Dialogs.showImport(this, theme, this);
     }
 
     @Override
@@ -962,29 +1230,49 @@ public class MainActivity extends Activity
     }
 
     @Override
-    public void onSearch() {
-        // The library search field is already on this screen.
+    public void onBackup() {
+        showBackup();
     }
 
     @Override
-    public String dbPath() {
-        return dbPath;
+    public void onSearch() {
+        searchActive = true;
+        renderAll();
+        searchBox.requestFocus();
+        InputMethodManager keyboard = (InputMethodManager)
+                getSystemService(INPUT_METHOD_SERVICE);
+        if (keyboard != null) {
+            keyboard.showSoftInput(searchBox, InputMethodManager.SHOW_IMPLICIT);
+        }
+    }
+
+    @Override
+    public void onLibrary() {
+        searchActive = false;
+        query = "";
+        if (searchBox != null) {
+            searchBox.setText("");
+        }
+        setScope("all", "", "Library");
+    }
+
+    @Override
+    public void onQueue() {
+        searchActive = false;
+        setScope("queue", "", "Reading Queue");
     }
 
     @Override
     public void openItem(String id) {
         Store.setSelectedId(this, id);
         Intent intent = new Intent(this, DetailActivity.class);
-        intent.putExtra("dbPath", dbPath);
         intent.putExtra("itemId", id);
         startActivity(intent);
     }
 
     @Override
     public void openSettings() {
-        Intent intent = new Intent(this, SettingsActivity.class);
-        intent.putExtra("dbPath", dbPath);
-        startActivity(intent);
+        startActivity(new Intent(this, SettingsActivity.class));
     }
 
     @Override
@@ -993,16 +1281,83 @@ public class MainActivity extends Activity
         scopeId = "";
         scopeTitle = "Library";
         query = "";
+        searchActive = false;
         if (searchBox != null) {
             searchBox.setText("");
         }
-        Store.setSelectedId(this, id);
+        if (id != null && !id.isEmpty()) {
+            Store.setSelectedId(this, id);
+        }
         loadData();
-        renderList();
+        renderAll();
     }
 
     @Override
     public void themeChanged() {
         recreate();
+    }
+
+    @Override
+    public void importFile() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        try {
+            startActivityForResult(intent, REQUEST_IMPORT_FILE);
+        } catch (Exception e) {
+            Ui.toast(this, "No file picker found on this device.");
+        }
+    }
+
+    @Override
+    public void showBackup() {
+        Intent intent = new Intent(this, SettingsActivity.class);
+        intent.putExtra("focus", "backup");
+        startActivity(intent);
+    }
+
+    @Override
+    public void showThemeEditor(String themeName) {
+        Intent intent = new Intent(this, ThemeEditorActivity.class);
+        if (themeName != null) {
+            intent.putExtra("themeName", themeName);
+        }
+        startActivity(intent);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_IMPORT_FILE || resultCode != RESULT_OK
+                || data == null || data.getData() == null) {
+            return;
+        }
+        Uri uri = data.getData();
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             ByteArrayOutputStream buffer = new ByteArrayOutputStream()) {
+            if (in == null) {
+                throw new java.io.IOException("Could not open the file.");
+            }
+            byte[] chunk = new byte[8192];
+            int read;
+            while ((read = in.read(chunk)) > 0) {
+                buffer.write(chunk, 0, read);
+                if (buffer.size() > 16 * 1024 * 1024) {
+                    throw new java.io.IOException("That file is larger than 16 MB.");
+                }
+            }
+            int added = Dialogs.importText(this,
+                    buffer.toString(StandardCharsets.UTF_8.name()));
+            if (added == 0) {
+                Ui.toast(this, "No BibTeX/RIS entries with a title found — "
+                        + "nothing was imported.");
+            } else {
+                Ui.toast(this, "Imported " + added
+                        + (added == 1 ? " paper." : " papers."));
+                manualAdded("");
+            }
+        } catch (Exception e) {
+            Ui.toast(this, "Import failed: " + e.getMessage());
+        }
     }
 }

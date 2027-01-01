@@ -12,14 +12,12 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * Device-local state. The Rust core is read-only on the phone (the
- * single-writer rule: only {@code scholara-d} writes a library), so
- * everything the user changes here — stars, reading state, notes,
- * tags added, metadata edits, papers added by hand, papers deleted
- * from view, PDF names attached — is kept in SharedPreferences and
- * merged over the library when it is shown. Nothing here pretends to
- * have synced; when phone sync lands, this is the overlay it will
- * replay into the core.
+ * Device-local state that is not library rows: notes, PDF names
+ * attached, collection/saved-search names, and the alpha.8 overlay
+ * (stars/reading/edits/hidden/manual papers) kept for migration.
+ * Since mobile v3 the library itself is the writable SQLite file in
+ * {@link LocalDb}; new edits write there directly and clear any stale
+ * overlay entry for that paper. Nothing here pretends to have synced.
  */
 public final class Store {
 
@@ -274,6 +272,192 @@ public final class Store {
 
     public static void setSelectedId(Context context, String id) {
         prefs(context).edit().putString("selected_id", id).apply();
+    }
+
+
+    // ------------------------------------------------- v3 collections
+
+    /** Collection names (empty collections persist here). */
+    public static java.util.List<String> collections(Context context) {
+        java.util.List<String> names = new java.util.ArrayList<>();
+        String raw = prefs(context).getString("collections", "");
+        try {
+            JSONArray array = raw == null || raw.isEmpty()
+                    ? new JSONArray() : new JSONArray(raw);
+            for (int i = 0; i < array.length(); i++) {
+                names.add(array.optString(i));
+            }
+        } catch (JSONException ignored) {
+            // Corrupt preference reads as no collections.
+        }
+        return names;
+    }
+
+    public static void addCollection(Context context, String name) {
+        java.util.List<String> names = collections(context);
+        if (!name.trim().isEmpty() && !names.contains(name.trim())) {
+            names.add(name.trim());
+            prefs(context).edit()
+                    .putString("collections", new JSONArray(names).toString())
+                    .apply();
+        }
+    }
+
+    /** Saved searches as [{name, query}]. */
+    public static JSONArray savedSearches(Context context) {
+        String raw = prefs(context).getString("saved_searches", "");
+        try {
+            return raw == null || raw.isEmpty() ? new JSONArray() : new JSONArray(raw);
+        } catch (JSONException e) {
+            return new JSONArray();
+        }
+    }
+
+    public static void addSavedSearch(Context context, String name, String query) {
+        JSONArray searches = savedSearches(context);
+        for (int i = 0; i < searches.length(); i++) {
+            JSONObject existing = searches.optJSONObject(i);
+            if (existing != null && name.equals(existing.optString("name"))) {
+                return;
+            }
+        }
+        JSONObject entry = new JSONObject();
+        try {
+            entry.put("name", name);
+            entry.put("query", query);
+        } catch (JSONException ignored) {
+            // Plain strings cannot fail to serialise.
+        }
+        searches.put(entry);
+        prefs(context).edit().putString("saved_searches", searches.toString()).apply();
+    }
+
+    // ------------------------------------------------------- undo etc
+
+    /** Ids trashed from Details, so Library can offer Undo on return. */
+    public static void setPendingUndo(Context context, java.util.List<String> ids) {
+        prefs(context).edit()
+                .putString("pending_undo", new JSONArray(ids).toString()).apply();
+    }
+
+    public static java.util.List<String> takePendingUndo(Context context) {
+        java.util.List<String> ids = new java.util.ArrayList<>();
+        String raw = prefs(context).getString("pending_undo", "");
+        prefs(context).edit().remove("pending_undo").apply();
+        try {
+            JSONArray array = raw == null || raw.isEmpty()
+                    ? new JSONArray() : new JSONArray(raw);
+            for (int i = 0; i < array.length(); i++) {
+                ids.add(array.optString(i));
+            }
+        } catch (JSONException ignored) {
+            // Nothing to undo.
+        }
+        return ids;
+    }
+
+    /**
+     * Drop alpha.8 overlay entries for one paper after its fields were
+     * written to {@link LocalDb}, so the stale overlay cannot win.
+     */
+    public static void clearOverlay(Context context, String id) {
+        String[] maps = {"favorites", "reading", "edits", "added_tags"};
+        for (String key : maps) {
+            JSONObject map = loadMap(context, key);
+            if (map.has(id)) {
+                map.remove(id);
+                saveMap(context, key, map);
+            }
+        }
+    }
+
+    /**
+     * One-time migration from alpha.8: papers added by hand move into
+     * the writable database (with their overlay applied); the bundled
+     * example library does not — v3 starts empty. Returns true when a
+     * migration ran.
+     */
+    public static boolean migrateManualItems(Context context) {
+        if (prefs(context).getBoolean("migrated_v3", false)) {
+            return false;
+        }
+        prefs(context).edit().putBoolean("migrated_v3", true).apply();
+        JSONArray manual = manualItems(context);
+        Set<String> hidden = hidden(context);
+        LocalDb db = LocalDb.get(context);
+        for (int i = 0; i < manual.length(); i++) {
+            JSONObject item = manual.optJSONObject(i);
+            if (item == null || hidden.contains(item.optString("id"))) {
+                continue;
+            }
+            db.insert(applyLocal(context, item));
+        }
+        return manual.length() > 0;
+    }
+
+    // ------------------------------------------- backup settings blob
+
+    /** Everything in both preference files, for settings.json in a backup. */
+    public static JSONObject exportSettings(Context context) {
+        JSONObject out = new JSONObject();
+        try {
+            out.put("scholara", prefsToJson(
+                    context.getSharedPreferences("scholara", Context.MODE_PRIVATE)));
+            out.put("scholara-local", prefsToJson(prefs(context)));
+        } catch (JSONException ignored) {
+            // Preference values are JSON-safe by construction below.
+        }
+        return out;
+    }
+
+    private static JSONObject prefsToJson(SharedPreferences preferences)
+            throws JSONException {
+        JSONObject out = new JSONObject();
+        for (java.util.Map.Entry<String, ?> entry : preferences.getAll().entrySet()) {
+            Object value = entry.getValue();
+            if (value instanceof Set) {
+                out.put(entry.getKey(), new JSONArray((Set<?>) value));
+            } else if (value != null) {
+                out.put(entry.getKey(), value);
+            }
+        }
+        return out;
+    }
+
+    /** Restore both preference files from a backup's settings.json. */
+    public static void importSettings(Context context, JSONObject settings) {
+        importPrefs(context.getSharedPreferences("scholara", Context.MODE_PRIVATE),
+                settings.optJSONObject("scholara"));
+        importPrefs(prefs(context), settings.optJSONObject("scholara-local"));
+    }
+
+    private static void importPrefs(SharedPreferences preferences, JSONObject values) {
+        if (values == null) {
+            return;
+        }
+        SharedPreferences.Editor editor = preferences.edit().clear();
+        JSONArray names = values.names();
+        for (int i = 0; names != null && i < names.length(); i++) {
+            String key = names.optString(i);
+            Object value = values.opt(key);
+            if (value instanceof String) {
+                editor.putString(key, (String) value);
+            } else if (value instanceof Boolean) {
+                editor.putBoolean(key, (Boolean) value);
+            } else if (value instanceof Integer) {
+                editor.putInt(key, (Integer) value);
+            } else if (value instanceof Long) {
+                editor.putLong(key, (Long) value);
+            } else if (value instanceof JSONArray) {
+                Set<String> set = new HashSet<>();
+                JSONArray array = (JSONArray) value;
+                for (int j = 0; j < array.length(); j++) {
+                    set.add(array.optString(j));
+                }
+                editor.putStringSet(key, set);
+            }
+        }
+        editor.apply();
     }
 
     /**

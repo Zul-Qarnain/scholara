@@ -10,8 +10,8 @@ android {
         applicationId = "org.scholara.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.1.0-alpha.8"
+        versionCode = 3
+        versionName = "0.1.0-alpha.9"
 
         // arm64-v8a is the phone build; x86_64 is for the CI emulator
         // screenshot job. Both need a matching cargo-ndk target in
@@ -25,8 +25,9 @@ android {
 
     sourceSets {
         getByName("main") {
-            // Both are generated in CI (cargo-ndk output, seed_db example
-            // output) and gitignored; a local build needs the same steps.
+            // Generated in CI (cargo-ndk output) and gitignored; a local
+            // build needs the same step. No seed library is bundled:
+            // mobile v3 starts with an empty library.
             jniLibs.srcDirs("src/main/jniLibs")
         }
     }
@@ -44,4 +45,10 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+}
+
+dependencies {
+    // JVM unit tests for the pure-Java mobile logic (theme JSON,
+    // BibTeX/RIS import, backup container, contrast, identifiers).
+    testImplementation("junit:junit:4.13.2")
 }

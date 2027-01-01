@@ -3,13 +3,19 @@ package org.scholara.android;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
+import android.graphics.PorterDuff;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -23,18 +29,21 @@ import org.json.JSONObject;
 import java.util.Locale;
 
 /**
- * Programmatic building blocks shared by every screen, so Library,
- * Details and Settings are the desktop interface stacked narrow —
- * same labels, same order, same colours (docs/MOBILE_UI.md). No
- * bottom navigation, no FAB, no platform redesign.
+ * Programmatic building blocks shared by every screen — mobile v3:
+ * hamburger + logo + one-line ellipsised title + icon actions +
+ * overflow on top, Library/Search/＋/Queue/Settings bottom navigation,
+ * edge-swipe drawer. Identical layout, labels and tokens on iOS.
+ * Touch targets are at least 48dp; safe areas come from WindowInsets,
+ * never hardcoded heights.
  */
 public final class Ui {
 
     private Ui() {
     }
 
-    /** What the shared top bar can ask its host screen to do. */
+    /** What the shared bars can ask their host screen to do. */
     public interface TopBarHost {
+        /** Hamburger (or logo) tapped: toggle the drawer / go back. */
         void onLogo();
 
         void onPalette();
@@ -47,15 +56,31 @@ public final class Ui {
 
         void onSettings();
 
-        /** Tapping the (non-editable) search row on Details/Settings. */
+        /** Backup (overflow menu / bottom nav routes through Settings). */
+        void onBackup();
+
+        /** Search action: focus/show the library search field. */
         void onSearch();
+
+        /** Bottom-nav Library tab. */
+        void onLibrary();
+
+        /** Bottom-nav Queue tab. */
+        void onQueue();
     }
 
     public static int dp(Context context, float value) {
         return Math.round(value * context.getResources().getDisplayMetrics().density);
     }
 
-    public static GradientDrawable rounded(Context context, int bg, int stroke, float radiusDp) {
+    /** Current window width in dp (responsive breakpoints). */
+    public static int widthDp(Context context) {
+        return Math.round(context.getResources().getDisplayMetrics().widthPixels
+                / context.getResources().getDisplayMetrics().density);
+    }
+
+    public static GradientDrawable rounded(Context context, int bg, int stroke,
+                                           float radiusDp) {
         GradientDrawable drawable = new GradientDrawable();
         drawable.setShape(GradientDrawable.RECTANGLE);
         drawable.setColor(bg);
@@ -78,6 +103,13 @@ public final class Ui {
         return view;
     }
 
+    /** Single line, ellipsised — titles/meta never wrap or clip mid-word. */
+    public static TextView oneLine(TextView view, int maxLines) {
+        view.setMaxLines(maxLines);
+        view.setEllipsize(TextUtils.TruncateAt.END);
+        return view;
+    }
+
     /** Small caps section label (LIBRARY, ABSTRACT, APPEARANCE…). */
     public static TextView sectionLabel(Context context, Theme theme, String value) {
         TextView view = text(context, value, 11, theme.textFaint, true);
@@ -86,19 +118,22 @@ public final class Ui {
     }
 
     /**
-     * A desktop-style button: neutral surface, or the accent surface
-     * when {@code primary}, or the active-card surface when
-     * {@code selected} (sort buttons, reading state).
+     * A button: neutral surface, accent when {@code primary}, active-card
+     * when {@code selected}. At least 48dp tall (touch target rule).
      */
     public static TextView button(Context context, Theme theme, String label,
                                   boolean primary, boolean selected,
                                   View.OnClickListener onClick) {
-        TextView view = text(context, label, 13,
+        TextView view = text(context, label, 14,
                 primary ? theme.onAccent : theme.text, primary);
-        int bg = primary ? theme.accent : (selected ? theme.cardActiveBg : theme.buttonBg);
-        view.setBackground(rounded(context, bg, selected && !primary ? theme.accent : 0, 7));
+        int bg = primary ? theme.accent
+                : (selected ? theme.cardActiveBg : theme.buttonBg);
+        view.setBackground(rounded(context, bg,
+                selected && !primary ? theme.accent : 0, 8));
         view.setGravity(Gravity.CENTER);
-        view.setPadding(dp(context, 12), dp(context, 8), dp(context, 12), dp(context, 8));
+        view.setMinHeight(dp(context, 48));
+        view.setPadding(dp(context, 14), dp(context, 8),
+                dp(context, 14), dp(context, 8));
         view.setClickable(true);
         view.setFocusable(true);
         if (onClick != null) {
@@ -112,12 +147,32 @@ public final class Ui {
         return button(context, theme, label, false, false, onClick);
     }
 
-    /** A tag pill: {@code #methods}. */
+    /** A 48dp icon button (☰, ＋, ⌕, ⋮, ✕…). */
+    public static TextView iconButton(Context context, Theme theme, String glyph,
+                                      String description,
+                                      View.OnClickListener onClick) {
+        TextView view = text(context, glyph, 20, theme.text, false);
+        view.setGravity(Gravity.CENTER);
+        view.setMinWidth(dp(context, 48));
+        view.setMinHeight(dp(context, 48));
+        view.setContentDescription(description);
+        view.setClickable(true);
+        view.setFocusable(true);
+        if (onClick != null) {
+            view.setOnClickListener(onClick);
+        }
+        return view;
+    }
+
+    /** A tag pill: {@code #methods}, 48dp touch target. */
     public static TextView tagPill(Context context, Theme theme, String tag,
                                    View.OnClickListener onClick) {
-        TextView view = text(context, "#" + tag, 12, theme.tagText, false);
+        TextView view = text(context, "#" + tag, 13, theme.tagText, false);
         view.setBackground(rounded(context, theme.tagBg, 0, 999));
-        view.setPadding(dp(context, 10), dp(context, 4), dp(context, 10), dp(context, 4));
+        view.setGravity(Gravity.CENTER);
+        view.setMinHeight(dp(context, 48));
+        view.setPadding(dp(context, 14), dp(context, 4),
+                dp(context, 14), dp(context, 4));
         if (onClick != null) {
             view.setClickable(true);
             view.setOnClickListener(onClick);
@@ -125,15 +180,18 @@ public final class Ui {
         return view;
     }
 
-    /** A styled single- or multi-line input, like the desktop fields. */
-    public static EditText input(Context context, Theme theme, String hint, boolean multiLine) {
+    /** A styled single- or multi-line input. */
+    public static EditText input(Context context, Theme theme, String hint,
+                                 boolean multiLine) {
         EditText view = new EditText(context);
         view.setHint(hint);
         view.setHintTextColor(theme.textFaint);
         view.setTextColor(theme.text);
-        view.setTextSize(14);
-        view.setBackground(rounded(context, theme.codeBg, theme.border, 7));
-        view.setPadding(dp(context, 12), dp(context, 10), dp(context, 12), dp(context, 10));
+        view.setTextSize(15);
+        view.setBackground(rounded(context, theme.codeBg, theme.border, 8));
+        view.setMinHeight(dp(context, 48));
+        view.setPadding(dp(context, 12), dp(context, 10),
+                dp(context, 12), dp(context, 10));
         if (multiLine) {
             view.setInputType(InputType.TYPE_CLASS_TEXT
                     | InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -148,13 +206,18 @@ public final class Ui {
         return view;
     }
 
-    /** The cream S mark on its badge, as in the desktop top bar. */
+    /**
+     * The S mark on its badge. The artwork is tinted with the theme's
+     * logo stroke (cream on Midnight/Ink, ink on Parchment) so it is
+     * visible in every theme, custom ones included.
+     */
     public static FrameLayout logoBadge(Activity activity, Theme theme, float sizeDp,
                                         View.OnClickListener onClick) {
         FrameLayout badge = new FrameLayout(activity);
-        badge.setBackground(rounded(activity, theme.logoBadgeBg, theme.border, 8));
+        badge.setBackground(rounded(activity, theme.logoBadgeBg, theme.border, 9));
         ImageView logo = new ImageView(activity);
         logo.setImageResource(R.drawable.scholara_logo);
+        logo.setColorFilter(theme.logoStroke, PorterDuff.Mode.SRC_IN);
         logo.setContentDescription("Scholara");
         int pad = dp(activity, sizeDp * 0.14f);
         logo.setPadding(pad, pad, pad, pad);
@@ -169,88 +232,163 @@ public final class Ui {
     }
 
     /**
-     * The shared top bar: logo badge, Scholara + version line, then
-     * ⌘K / + Add / Import / Sync / ⚙, with the search field wrapping
-     * to a second row (the desktop bar stacked narrow).
-     *
-     * @param searchView the screen's own search field, or {@code null}
-     *                   for a tappable look-alike row (Details/Settings)
+     * The v3 top bar: ☰ (48dp) + logo + "Scholara" (one line,
+     * ellipsised, min 72dp, never wraps) + ＋ / ⌕ / ⋮ icon actions.
+     * Below 360dp the search icon collapses into the overflow, keeping
+     * ＋ and ⋮. Overflow holds Import / Sync / Backup / Settings and
+     * the command palette. No version subtitle in the bar.
      */
-    public static LinearLayout topBar(Activity activity, Theme theme, TopBarHost host,
-                                      View searchView) {
+    public static LinearLayout topBar(Activity activity, Theme theme, TopBarHost host) {
         LinearLayout bar = new LinearLayout(activity);
-        bar.setOrientation(LinearLayout.VERTICAL);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setBackgroundColor(theme.barBg);
-        bar.setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10));
+        bar.setPadding(dp(activity, 4), dp(activity, 4),
+                dp(activity, 4), dp(activity, 4));
+        bar.setMinimumHeight(dp(activity, 56));
 
-        LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
+        bar.addView(iconButton(activity, theme, "☰", "Open navigation drawer",
+                v -> host.onLogo()));
+        FrameLayout badge = logoBadge(activity, theme, 36, v -> host.onLogo());
+        LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(
+                dp(activity, 36), dp(activity, 36));
+        badgeParams.leftMargin = dp(activity, 2);
+        bar.addView(badge, badgeParams);
 
-        FrameLayout badge = logoBadge(activity, theme, 38, v -> host.onLogo());
-        row.addView(badge, new LinearLayout.LayoutParams(dp(activity, 38), dp(activity, 38)));
-
-        LinearLayout titles = new LinearLayout(activity);
-        titles.setOrientation(LinearLayout.VERTICAL);
-        titles.setPadding(dp(activity, 9), 0, dp(activity, 6), 0);
-        titles.addView(text(activity, "Scholara", 17, theme.text, true));
-        TextView version = text(activity,
-                "v" + Theme.VERSION + "\nlocal-first · " + theme.label,
-                10, theme.textFaint, false);
-        version.setSingleLine(false);
-        version.setMaxLines(2);
-        titles.addView(version);
-        row.addView(titles, new LinearLayout.LayoutParams(
+        TextView title = oneLine(text(activity, "Scholara", 19, theme.text, true), 1);
+        title.setMinWidth(dp(activity, 72));
+        title.setPadding(dp(activity, 10), 0, dp(activity, 6), 0);
+        bar.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        row.addView(topButton(activity, theme, "⌘K", v -> host.onPalette()));
-        row.addView(topButton(activity, theme, "+ Add", v -> host.onAdd()));
-        row.addView(topButton(activity, theme, "Import", v -> host.onImport()));
-        row.addView(topButton(activity, theme, "Sync", v -> host.onSync()));
-        row.addView(topButton(activity, theme, "⚙", v -> host.onSettings()));
-        bar.addView(row);
-
-        View search = searchView;
-        if (search == null) {
-            TextView fake = text(activity, "Search all papers, authors, tags...",
-                    14, theme.textFaint, false);
-            fake.setBackground(rounded(activity, theme.codeBg, theme.border, 7));
-            fake.setPadding(dp(activity, 12), dp(activity, 10),
-                    dp(activity, 12), dp(activity, 10));
-            fake.setClickable(true);
-            fake.setOnClickListener(v -> host.onSearch());
-            search = fake;
+        bar.addView(iconButton(activity, theme, "＋", "Add paper",
+                v -> host.onAdd()));
+        if (widthDp(activity) >= 360) {
+            bar.addView(iconButton(activity, theme, "⌕", "Search",
+                    v -> host.onSearch()));
         }
-        LinearLayout.LayoutParams searchParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        searchParams.topMargin = dp(activity, 10);
-        bar.addView(search, searchParams);
+        bar.addView(iconButton(activity, theme, "⋮", "More actions",
+                v -> showOverflow(activity, theme, host)));
         return bar;
     }
 
-    private static TextView topButton(Activity activity, Theme theme, String label,
-                                      View.OnClickListener onClick) {
-        TextView view = text(activity, label, 12.5f, theme.text, false);
-        view.setBackground(rounded(activity, theme.buttonBg, 0, 7));
-        view.setGravity(Gravity.CENTER);
-        view.setSingleLine(true);
-        view.setPadding(dp(activity, 8), dp(activity, 7), dp(activity, 8), dp(activity, 7));
-        view.setClickable(true);
-        view.setFocusable(true);
-        view.setOnClickListener(onClick);
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        params.leftMargin = dp(activity, 5);
-        view.setLayoutParams(params);
-        return view;
+    /** Overflow menu: Import / Sync / Backup / Settings / palette. */
+    public static void showOverflow(Activity activity, Theme theme, TopBarHost host) {
+        LinearLayout column = panelColumn(activity);
+        column.addView(text(activity, "Scholara", 17, theme.text, true));
+        String[][] rows = {
+                {"⌘  Command palette", "palette"},
+                {"⇩  Import BibTeX / RIS", "import"},
+                {"⇄  Sync", "sync"},
+                {"⛁  Backup", "backup"},
+                {"⚙  Settings", "settings"},
+        };
+        Dialog dialog = showPanel(activity, theme, column);
+        for (String[] row : rows) {
+            String action = row[1];
+            TextView view = text(activity, row[0], 16, theme.text, false);
+            view.setMinHeight(dp(activity, 52));
+            view.setGravity(Gravity.CENTER_VERTICAL);
+            view.setPadding(dp(activity, 8), 0, dp(activity, 8), 0);
+            view.setClickable(true);
+            view.setOnClickListener(v -> {
+                dialog.dismiss();
+                switch (action) {
+                    case "palette":
+                        host.onPalette();
+                        break;
+                    case "import":
+                        host.onImport();
+                        break;
+                    case "sync":
+                        host.onSync();
+                        break;
+                    case "backup":
+                        host.onBackup();
+                        break;
+                    default:
+                        host.onSettings();
+                        break;
+                }
+            });
+            column.addView(view, stacked(activity, 2));
+        }
     }
 
-    /** Status/navigation bars in the theme colours. */
+    /**
+     * Bottom navigation: Library / Search / centre ＋ Add (48dp accent
+     * circle) / Queue / Settings. Height 64dp plus the gesture-bar
+     * inset, which {@link #applyWindow} adds as window padding.
+     * {@code active} is library/search/queue/settings or "".
+     */
+    public static LinearLayout bottomNav(Activity activity, Theme theme,
+                                         TopBarHost host, String active) {
+        LinearLayout nav = new LinearLayout(activity);
+        nav.setOrientation(LinearLayout.HORIZONTAL);
+        nav.setGravity(Gravity.CENTER_VERTICAL);
+        nav.setBackgroundColor(theme.barBg);
+        nav.setMinimumHeight(dp(activity, 64));
+        nav.setPadding(dp(activity, 4), dp(activity, 4),
+                dp(activity, 4), dp(activity, 4));
+
+        nav.addView(navItem(activity, theme, "▤", "Library",
+                "library".equals(active), v -> host.onLibrary()),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        nav.addView(navItem(activity, theme, "⌕", "Search",
+                "search".equals(active), v -> host.onSearch()),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView add = text(activity, "＋", 24, theme.onAccent, true);
+        add.setGravity(Gravity.CENTER);
+        add.setBackground(rounded(activity, theme.accent, 0, 999));
+        add.setContentDescription("Add paper");
+        add.setClickable(true);
+        add.setFocusable(true);
+        add.setOnClickListener(v -> host.onAdd());
+        LinearLayout addCell = new LinearLayout(activity);
+        addCell.setGravity(Gravity.CENTER);
+        addCell.addView(add, new LinearLayout.LayoutParams(
+                dp(activity, 52), dp(activity, 52)));
+        nav.addView(addCell, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        nav.addView(navItem(activity, theme, "☰", "Queue",
+                "queue".equals(active), v -> host.onQueue()),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        nav.addView(navItem(activity, theme, "⚙", "Settings",
+                "settings".equals(active), v -> host.onSettings()),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return nav;
+    }
+
+    private static LinearLayout navItem(Activity activity, Theme theme, String glyph,
+                                        String label, boolean active,
+                                        View.OnClickListener onClick) {
+        LinearLayout item = new LinearLayout(activity);
+        item.setOrientation(LinearLayout.VERTICAL);
+        item.setGravity(Gravity.CENTER);
+        item.setMinimumHeight(dp(activity, 56));
+        int color = active ? theme.accent : theme.textMuted;
+        item.addView(oneLine(text(activity, glyph, 19, color, active), 1));
+        item.addView(oneLine(text(activity, label, 12, color, active), 1));
+        item.setContentDescription(label);
+        item.setClickable(true);
+        item.setFocusable(true);
+        item.setOnClickListener(onClick);
+        return item;
+    }
+
+    /**
+     * Status/navigation bars tinted to the theme, content inside the
+     * safe area. Edge-to-edge (targetSdk 35) with WindowInsets:
+     * status bar, cutout, gesture/3-button nav and the keyboard (IME)
+     * all pad the decor view — no black shade, no hardcoded heights.
+     */
     @SuppressWarnings("deprecation")
     public static void applyWindow(Activity activity, Theme theme) {
         Window window = activity.getWindow();
         window.setStatusBarColor(theme.barBg);
-        window.setNavigationBarColor(theme.appBg);
+        window.setNavigationBarColor(theme.barBg);
         int flags = window.getDecorView().getSystemUiVisibility();
         if (theme.isDark) {
             flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
@@ -260,28 +398,128 @@ public final class Ui {
             flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
         }
         window.getDecorView().setSystemUiVisibility(flags);
-        // targetSdk 35 draws edge-to-edge: keep the desktop top bar
-        // below the status bar instead of underneath it.
         window.getDecorView().setOnApplyWindowInsetsListener((view, insets) -> {
-            view.setPadding(0, insets.getSystemWindowInsetTop(), 0,
-                    insets.getSystemWindowInsetBottom());
+            int top = insets.getSystemWindowInsetTop();
+            int bottom = insets.getSystemWindowInsetBottom();
+            int left = insets.getSystemWindowInsetLeft();
+            int right = insets.getSystemWindowInsetRight();
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets ime =
+                        insets.getInsets(WindowInsets.Type.ime());
+                bottom = Math.max(bottom, ime.bottom);
+                android.graphics.Insets bars = insets.getInsets(
+                        WindowInsets.Type.systemBars()
+                                | WindowInsets.Type.displayCutout());
+                top = Math.max(top, bars.top);
+                left = Math.max(left, bars.left);
+                right = Math.max(right, bars.right);
+            }
+            view.setPadding(left, top, right, bottom);
             return insets;
         });
     }
 
     /**
-     * Show {@code content} as a centred panel dialog in the theme
-     * colours (add-by-identifier, palette, confirmations…).
+     * A root layout that reports a left-edge swipe (drawer affordance)
+     * without stealing ordinary scrolling: the gesture must start
+     * within 24dp of the left edge and travel mostly horizontally.
      */
+    public static final class EdgeSwipeLayout extends FrameLayout {
+        private Runnable onEdgeSwipe;
+        private float downX;
+        private float downY;
+        private boolean tracking;
+
+        public EdgeSwipeLayout(Context context) {
+            super(context);
+        }
+
+        public void setOnEdgeSwipe(Runnable onEdgeSwipe) {
+            this.onEdgeSwipe = onEdgeSwipe;
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = event.getX();
+                    downY = event.getY();
+                    tracking = downX <= dp(getContext(), 24);
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (tracking) {
+                        float dx = event.getX() - downX;
+                        float dy = Math.abs(event.getY() - downY);
+                        if (dx > dp(getContext(), 56) && dx > dy * 1.5f) {
+                            tracking = false;
+                            if (onEdgeSwipe != null) {
+                                onEdgeSwipe.run();
+                            }
+                            return true;
+                        }
+                    }
+                    break;
+                default:
+                    tracking = false;
+                    break;
+            }
+            return super.onInterceptTouchEvent(event);
+        }
+    }
+
+    /**
+     * Undo snackbar: a bar above the bottom navigation with an Undo
+     * action, auto-dismissing after 5 seconds. Added to {@code root}
+     * (a FrameLayout) by the host.
+     */
+    public static void showUndoSnackbar(Activity activity, Theme theme,
+                                        FrameLayout root, String message,
+                                        Runnable onUndo) {
+        LinearLayout bar = new LinearLayout(activity);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackground(rounded(activity, theme.cardActiveBg, theme.border, 10));
+        bar.setPadding(dp(activity, 16), dp(activity, 6),
+                dp(activity, 8), dp(activity, 6));
+        TextView label = text(activity, message, 14, theme.text, false);
+        bar.addView(label, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView undo = text(activity, "Undo", 15, theme.accent, true);
+        undo.setMinHeight(dp(activity, 48));
+        undo.setGravity(Gravity.CENTER);
+        undo.setPadding(dp(activity, 14), 0, dp(activity, 14), 0);
+        undo.setClickable(true);
+        bar.addView(undo);
+
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM);
+        params.leftMargin = dp(activity, 14);
+        params.rightMargin = dp(activity, 14);
+        params.bottomMargin = dp(activity, 78);
+        root.addView(bar, params);
+
+        Handler handler = new Handler(Looper.getMainLooper());
+        Runnable dismiss = () -> root.removeView(bar);
+        undo.setOnClickListener(v -> {
+            handler.removeCallbacks(dismiss);
+            root.removeView(bar);
+            onUndo.run();
+        });
+        handler.postDelayed(dismiss, 5000);
+    }
+
+    /** Centred panel dialog in the theme colours. */
     public static Dialog showPanel(Activity activity, Theme theme, View content) {
         Dialog dialog = new Dialog(activity);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setContentView(content);
         Window window = dialog.getWindow();
         if (window != null) {
-            window.setBackgroundDrawable(rounded(activity, theme.panelBg, theme.border, 12));
+            window.setBackgroundDrawable(rounded(activity, theme.panelBg, theme.border, 14));
             int width = (int) (activity.getResources().getDisplayMetrics().widthPixels * 0.92f);
-            window.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
+            window.setLayout(Math.min(width, dp(activity, 560)),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
         }
         dialog.show();
         return dialog;
@@ -291,7 +529,8 @@ public final class Ui {
     public static LinearLayout panelColumn(Activity activity) {
         LinearLayout column = new LinearLayout(activity);
         column.setOrientation(LinearLayout.VERTICAL);
-        column.setPadding(dp(activity, 18), dp(activity, 18), dp(activity, 18), dp(activity, 18));
+        column.setPadding(dp(activity, 18), dp(activity, 18),
+                dp(activity, 18), dp(activity, 18));
         return column;
     }
 
@@ -330,7 +569,7 @@ public final class Ui {
         return array == null ? new JSONArray() : array;
     }
 
-    /** {@code journal_article} → {@code journal-article}, as the desktop cards show. */
+    /** {@code journal_article} → {@code journal-article}, as the cards show. */
     public static String typeLabel(String itemType) {
         if (itemType == null || itemType.isEmpty()) {
             return "";
@@ -363,9 +602,8 @@ public final class Ui {
     }
 
     /**
-     * A simple wrapping row for tag pills (the desktop sidebar and
-     * cards wrap tags the same way). Children keep their own size;
-     * rows break when the next child would overflow.
+     * A simple wrapping row for tag pills. Children keep their own
+     * size; rows break when the next child would overflow.
      */
     public static final class FlowLayout extends ViewGroup {
         private final int spacing;
@@ -404,7 +642,8 @@ public final class Ui {
         }
 
         @Override
-        protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        protected void onLayout(boolean changed, int left, int top, int right,
+                                int bottom) {
             int maxWidth = right - left - getPaddingLeft() - getPaddingRight();
             int x = getPaddingLeft();
             int y = getPaddingTop();

@@ -2,6 +2,7 @@ package org.scholara.android;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.net.Uri;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
@@ -11,32 +12,46 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 /**
- * The Settings screen: the desktop appearance picker (Midnight /
- * Parchment / Ink, same subtitles) with a working, persisted theme
- * switch, plus About and Updates.
+ * Settings, mobile v3: Appearance (Midnight / Parchment / Ink plus
+ * custom themes with edit/delete), Backup (export/restore the
+ * single-file backup), Library (labelled demo loader, empty trash),
+ * About and Updates. Same sections and labels on iOS.
  */
 public class SettingsActivity extends Activity
         implements Ui.TopBarHost, Dialogs.Host {
 
     private Theme theme;
-    private String dbPath;
+    private ScrollView scroll;
+    private LinearLayout backupSection;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         theme = Theme.load(this);
         Ui.applyWindow(this, theme);
-        dbPath = getIntent().getStringExtra("dbPath");
         buildUi();
+        if ("backup".equals(getIntent().getStringExtra("focus"))) {
+            scroll.post(() -> scroll.smoothScrollTo(0, backupSection.getTop()));
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // Returning from the theme editor: repaint if the theme changed,
+        // otherwise refresh custom-theme rows.
+        if (!Theme.load(this).name.equals(theme.name)) {
+            recreate();
+        }
     }
 
     private void buildUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(theme.appBg);
-        root.addView(Ui.topBar(this, theme, this, null));
+        root.addView(Ui.topBar(this, theme, this));
 
-        ScrollView scroll = new ScrollView(this);
+        scroll = new ScrollView(this);
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
         column.setPadding(Ui.dp(this, 16), Ui.dp(this, 14),
@@ -44,54 +59,124 @@ public class SettingsActivity extends Activity
         scroll.addView(column);
         root.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        root.addView(Ui.bottomNav(this, theme, this, "settings"));
 
-        column.addView(Ui.text(this, "Settings", 20, theme.text, true));
-        column.addView(Ui.sectionLabel(this, theme, "APPEARANCE"), Ui.stacked(this, 18));
-        for (Theme candidate : Theme.all()) {
+        LinearLayout headingRow = new LinearLayout(this);
+        headingRow.setOrientation(LinearLayout.HORIZONTAL);
+        headingRow.setGravity(Gravity.CENTER_VERTICAL);
+        headingRow.addView(Ui.iconButton(this, theme, "‹", "Back to library",
+                v -> finish()));
+        headingRow.addView(Ui.text(this, "Settings", 20, theme.text, true));
+        column.addView(headingRow);
+
+        // APPEARANCE
+        column.addView(Ui.sectionLabel(this, theme, "APPEARANCE"),
+                Ui.stacked(this, 18));
+        for (Theme candidate : Theme.builtins()) {
             column.addView(themeRow(candidate), Ui.stacked(this, 10));
         }
+        for (MobileLogic.ThemeData custom : Theme.customThemes(this)) {
+            column.addView(themeRow(Theme.fromData(custom)), Ui.stacked(this, 10));
+        }
+        column.addView(Ui.button(this, theme, "＋  New custom theme",
+                v -> showThemeEditor(null)), Ui.stacked(this, 12));
         column.addView(Ui.text(this,
-                "The theme is remembered in settings.json — it is a preference of "
-                        + "this device, not library data.",
-                13.5f, theme.textMuted, false), Ui.stacked(this, 14));
+                "The theme is remembered on this device — it is a preference "
+                        + "of this device, not library data. Custom themes can "
+                        + "be exported and imported as JSON from the editor.",
+                13, theme.textMuted, false), Ui.stacked(this, 12));
 
-        column.addView(Ui.sectionLabel(this, theme, "ABOUT"), Ui.stacked(this, 22));
+        // BACKUP
+        backupSection = new LinearLayout(this);
+        backupSection.setOrientation(LinearLayout.VERTICAL);
+        backupSection.addView(Ui.sectionLabel(this, theme, "BACKUP"));
+        backupSection.addView(Ui.text(this,
+                "One backup file holds your library, settings and custom "
+                        + "themes. Keep it somewhere safe; restoring replaces "
+                        + "what is on this device (a safety copy is saved first).",
+                13, theme.textMuted, false), Ui.stacked(this, 8));
+        LinearLayout backupButtons = new LinearLayout(this);
+        backupButtons.setOrientation(LinearLayout.HORIZONTAL);
+        backupButtons.addView(Ui.button(this, theme, "Export backup",
+                        true, false, v -> Backup.launchExport(this)),
+                new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView restore = Ui.button(this, theme, "Restore backup",
+                v -> Backup.launchRestore(this));
+        LinearLayout.LayoutParams restoreParams = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        restoreParams.leftMargin = Ui.dp(this, 10);
+        backupButtons.addView(restore, restoreParams);
+        backupSection.addView(backupButtons, Ui.stacked(this, 12));
+        column.addView(backupSection, Ui.stacked(this, 24));
+
+        // LIBRARY
+        column.addView(Ui.sectionLabel(this, theme, "LIBRARY"),
+                Ui.stacked(this, 24));
+        column.addView(Ui.button(this, theme,
+                "Load example library (demo)", v -> {
+                    int added = ExampleLibrary.load(this);
+                    Ui.toast(this, added == 0
+                            ? "Example library is already loaded."
+                            : "Loaded " + added + " example papers (demo data).");
+                }), Ui.stacked(this, 10));
+        column.addView(Ui.text(this,
+                "Demo only: adds clearly-labelled example papers so you can "
+                        + "look around. Your real library starts empty.",
+                13, theme.textMuted, false), Ui.stacked(this, 8));
+        column.addView(Ui.button(this, theme, "Empty Trash", v ->
+                Dialogs.confirm(this, theme, "Empty Trash?",
+                        "Every paper in Trash will be permanently deleted "
+                                + "from this device. This cannot be undone.",
+                        "Empty Trash", () -> {
+                            int removed = LocalDb.get(this).emptyTrash();
+                            Ui.toast(this, removed == 0
+                                    ? "Trash is already empty."
+                                    : "Permanently deleted " + removed
+                                    + (removed == 1 ? " paper." : " papers."));
+                        })), Ui.stacked(this, 12));
+
+        // ABOUT
+        column.addView(Ui.sectionLabel(this, theme, "ABOUT"), Ui.stacked(this, 24));
         LinearLayout about = new LinearLayout(this);
         about.setOrientation(LinearLayout.VERTICAL);
-        about.setBackground(Ui.rounded(this, theme.cardBg, theme.border, 9));
-        about.setPadding(Ui.dp(this, 14), Ui.dp(this, 12), Ui.dp(this, 14), Ui.dp(this, 12));
-        about.addView(Ui.text(this, "Scholara v" + Theme.VERSION, 15, theme.text, false));
-        about.addView(Ui.text(this, "Local-first · no account needed", 13.5f,
+        about.setBackground(Ui.rounded(this, theme.cardBg, theme.border, 10));
+        about.setPadding(Ui.dp(this, 14), Ui.dp(this, 12),
+                Ui.dp(this, 14), Ui.dp(this, 12));
+        about.addView(Ui.text(this, "Scholara v" + Theme.VERSION, 15,
+                theme.text, false));
+        about.addView(Ui.text(this, "Local-first · no account needed", 13,
                 theme.textMuted, false), Ui.stacked(this, 3));
         column.addView(about, Ui.stacked(this, 8));
 
-        column.addView(Ui.sectionLabel(this, theme, "UPDATES"), Ui.stacked(this, 22));
-        LinearLayout updatesRow = new LinearLayout(this);
-        updatesRow.setOrientation(LinearLayout.HORIZONTAL);
-        updatesRow.addView(Ui.button(this, theme, "Check for updates", v -> {
+        // UPDATES
+        column.addView(Ui.sectionLabel(this, theme, "UPDATES"),
+                Ui.stacked(this, 24));
+        column.addView(Ui.button(this, theme, "Check for updates", v -> {
             Ui.toast(this, "Opening the Scholara releases page…");
             Dialogs.openUrl(this, "https://github.com/Zul-Qarnain/scholara/releases");
-        }));
-        column.addView(updatesRow, Ui.stacked(this, 8));
+        }), Ui.stacked(this, 8));
 
         setContentView(root);
     }
 
-    /** One appearance row: swatch preview, name, desktop subtitle, ✓. */
+    /** One appearance row: swatch preview, name, subtitle, ✓, edit. */
     private View themeRow(Theme candidate) {
         boolean selected = candidate.name.equals(theme.name);
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(Ui.dp(this, 64));
         row.setBackground(Ui.rounded(this, theme.cardBg,
                 selected ? theme.accent : theme.border, 10));
-        row.setPadding(Ui.dp(this, 14), Ui.dp(this, 12), Ui.dp(this, 14), Ui.dp(this, 12));
+        row.setPadding(Ui.dp(this, 14), Ui.dp(this, 12),
+                Ui.dp(this, 8), Ui.dp(this, 12));
 
-        // Swatch: the candidate's panel with its accent and muted bars.
         LinearLayout swatch = new LinearLayout(this);
         swatch.setOrientation(LinearLayout.VERTICAL);
         swatch.setBackground(Ui.rounded(this, candidate.panelBg, candidate.border, 7));
-        swatch.setPadding(Ui.dp(this, 9), Ui.dp(this, 12), Ui.dp(this, 9), Ui.dp(this, 12));
+        swatch.setPadding(Ui.dp(this, 9), Ui.dp(this, 12),
+                Ui.dp(this, 9), Ui.dp(this, 12));
         View accentBar = new View(this);
         accentBar.setBackground(Ui.rounded(this, candidate.accent, 0, 999));
         swatch.addView(accentBar, new LinearLayout.LayoutParams(
@@ -108,14 +193,20 @@ public class SettingsActivity extends Activity
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
         titles.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 8), 0);
-        titles.addView(Ui.text(this, candidate.label, 16, theme.text, true));
-        titles.addView(Ui.text(this, candidate.subtitle, 13.5f,
+        titles.addView(Ui.oneLine(Ui.text(this, candidate.label, 16,
+                theme.text, true), 1));
+        titles.addView(Ui.text(this, candidate.subtitle, 13,
                 theme.textMuted, false), Ui.stacked(this, 3));
         row.addView(titles, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         if (selected) {
             row.addView(Ui.text(this, "✓", 20, theme.accent, true));
+        }
+        if (candidate.isCustom) {
+            row.addView(Ui.iconButton(this, theme, "✎",
+                    "Edit theme " + candidate.label,
+                    v -> showThemeEditor(candidate.label)));
         }
         row.setClickable(true);
         row.setOnClickListener(v -> {
@@ -125,6 +216,42 @@ public class SettingsActivity extends Activity
             }
         });
         return row;
+    }
+
+    // ------------------------------------------------------ backup flow
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            return;
+        }
+        Uri uri = data.getData();
+        if (requestCode == Backup.REQUEST_EXPORT) {
+            try {
+                Backup.writeToUri(this, uri);
+                Ui.toast(this, "Backup exported.");
+            } catch (Exception e) {
+                Ui.toast(this, "Backup failed: " + e.getMessage());
+            }
+        } else if (requestCode == Backup.REQUEST_RESTORE) {
+            try {
+                Backup.PendingRestore pending = Backup.readPending(this, uri);
+                Dialogs.confirm(this, theme, "Restore this backup?",
+                        pending.summary, "Restore", () -> {
+                            try {
+                                String safety = Backup.applyRestore(this, pending);
+                                Ui.toast(this, "Backup restored. Safety copy: "
+                                        + safety);
+                                recreate();
+                            } catch (Exception e) {
+                                Ui.toast(this, "Restore failed: " + e.getMessage());
+                            }
+                        });
+            } catch (Exception e) {
+                Ui.toast(this, e.getMessage());
+            }
+        }
     }
 
     // ------------------------------------------------------- host events
@@ -146,7 +273,7 @@ public class SettingsActivity extends Activity
 
     @Override
     public void onImport() {
-        Dialogs.showImport(this, theme);
+        Dialogs.showImport(this, theme, this);
     }
 
     @Override
@@ -160,22 +287,40 @@ public class SettingsActivity extends Activity
     }
 
     @Override
+    public void onBackup() {
+        scroll.post(() -> scroll.smoothScrollTo(0, backupSection.getTop()));
+    }
+
+    @Override
     public void onSearch() {
         Intent intent = new Intent(this, MainActivity.class);
-        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        intent.putExtra("query", "");
         startActivity(intent);
     }
 
     @Override
-    public String dbPath() {
-        return dbPath;
+    public void onLibrary() {
+        Intent intent = new Intent(this, MainActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        startActivity(intent);
+    }
+
+    @Override
+    public void onQueue() {
+        Intent intent = new Intent(this, MainActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        intent.putExtra("screen", "queue");
+        startActivity(intent);
     }
 
     @Override
     public void openItem(String id) {
         Store.setSelectedId(this, id);
         Intent intent = new Intent(this, DetailActivity.class);
-        intent.putExtra("dbPath", dbPath);
         intent.putExtra("itemId", id);
         startActivity(intent);
     }
@@ -187,11 +332,36 @@ public class SettingsActivity extends Activity
 
     @Override
     public void manualAdded(String id) {
-        openItem(id);
+        if (id != null && !id.isEmpty()) {
+            openItem(id);
+        }
     }
 
     @Override
     public void themeChanged() {
         recreate();
+    }
+
+    @Override
+    public void importFile() {
+        Intent intent = new Intent(this, MainActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        intent.putExtra("action", "import");
+        startActivity(intent);
+    }
+
+    @Override
+    public void showBackup() {
+        onBackup();
+    }
+
+    @Override
+    public void showThemeEditor(String themeName) {
+        Intent intent = new Intent(this, ThemeEditorActivity.class);
+        if (themeName != null) {
+            intent.putExtra("themeName", themeName);
+        }
+        startActivity(intent);
     }
 }

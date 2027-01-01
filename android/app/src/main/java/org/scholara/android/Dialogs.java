@@ -19,14 +19,16 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.util.List;
 import java.util.Locale;
-import java.util.regex.Pattern;
+import java.util.Map;
 
 /**
  * The dialogs every screen shares: add-by-identifier, manual add,
- * import, sync, the ⌘K command palette and confirmations. Wording
- * matches the desktop; actions the read-only phone core cannot do
- * yet say so instead of faking success.
+ * BibTeX/RIS import, sync, the command palette and confirmations.
+ * Wording matches iOS exactly. Actions that need the desktop core or
+ * the network (metadata fetching, group sync) say so instead of
+ * faking success; everything else really writes to {@link LocalDb}.
  */
 public final class Dialogs {
 
@@ -35,17 +37,24 @@ public final class Dialogs {
 
     /** What a dialog can ask its host screen to do afterwards. */
     public interface Host {
-        String dbPath();
-
         void openItem(String id);
 
         void openSettings();
 
-        /** A paper was added by hand on this device. */
+        /** A paper was added on this device; refresh/show it. */
         void manualAdded(String id);
 
         /** The theme changed; rebuild in the new colours. */
         void themeChanged();
+
+        /** Launch the system file picker for a BibTeX/RIS file. */
+        void importFile();
+
+        /** Show backup export/restore (Settings backup section). */
+        void showBackup();
+
+        /** Open the custom-theme editor (null name = new theme). */
+        void showThemeEditor(String themeName);
     }
 
     public interface EditCallback {
@@ -54,63 +63,16 @@ public final class Dialogs {
 
     // ------------------------------------------------- add by identifier
 
-    private static final Pattern DOI = Pattern.compile("(?i)^10\\.\\d{4,9}/\\S+$");
-    private static final Pattern ARXIV_NEW =
-            Pattern.compile("(?i)^(arxiv:)?\\d{4}\\.\\d{4,5}(v\\d+)?$");
-    private static final Pattern ARXIV_OLD =
-            Pattern.compile("(?i)^(arxiv:)?[a-z-]+(\\.[a-z]{2})?/\\d{7}(v\\d+)?$");
-    private static final Pattern PMID = Pattern.compile("(?i)^(pmid:)?\\d{1,9}$");
-
-    /** The identifier kind, or {@code null} when nothing recognises it. */
-    static String identifierKind(String raw) {
-        String value = raw.trim()
-                .replaceFirst("(?i)^https?://(dx\\.)?doi\\.org/", "")
-                .replaceFirst("(?i)^doi:\\s*", "");
-        if (DOI.matcher(value).matches()) {
-            return "DOI";
-        }
-        if (ARXIV_NEW.matcher(value).matches() || ARXIV_OLD.matcher(value).matches()) {
-            return "arXiv ID";
-        }
-        if (isIsbn(value)) {
-            return "ISBN";
-        }
-        if (PMID.matcher(value).matches()) {
-            return "PMID";
-        }
-        return null;
-    }
-
-    private static boolean isIsbn(String raw) {
-        String digits = raw.replaceAll("(?i)^isbn:?\\s*", "").replaceAll("[-\\s]", "");
-        if (digits.matches("\\d{13}")) {
-            int sum = 0;
-            for (int i = 0; i < 13; i++) {
-                int d = digits.charAt(i) - '0';
-                sum += (i % 2 == 0) ? d : d * 3;
-            }
-            return sum % 10 == 0;
-        }
-        if (digits.matches("\\d{9}[\\dXx]")) {
-            int sum = 0;
-            for (int i = 0; i < 10; i++) {
-                char c = digits.charAt(i);
-                int d = (c == 'X' || c == 'x') ? 10 : c - '0';
-                sum += d * (10 - i);
-            }
-            return sum % 11 == 0;
-        }
-        return false;
-    }
-
     public static void showAdd(Activity activity, Theme theme, Host host) {
         LinearLayout column = Ui.panelColumn(activity);
-        column.addView(Ui.text(activity, "Add by identifier", 18, theme.text, true));
-        TextView body = Ui.text(activity,
-                "Paste a DOI, arXiv ID, ISBN or PMID. Scholara fetches metadata "
-                        + "and a legal open-access PDF when one exists.",
-                14, theme.textMuted, false);
-        column.addView(body, Ui.stacked(activity, 8));
+        column.addView(Ui.text(activity, "Add by identifier", 19, theme.text, true));
+        column.addView(Ui.text(activity,
+                "Paste a DOI, arXiv ID, ISBN or PMID. It is saved to this "
+                        + "device's library straight away; fetching full "
+                        + "metadata needs the desktop core and is not bundled "
+                        + "on the phone yet, so you may want to edit the "
+                        + "title and authors afterwards.",
+                14, theme.textMuted, false), Ui.stacked(activity, 8));
 
         EditText field = Ui.input(activity, theme, "10.0000/example.alpha", false);
         field.setTypeface(android.graphics.Typeface.MONOSPACE);
@@ -130,23 +92,28 @@ public final class Dialogs {
 
         Dialog dialog = Ui.showPanel(activity, theme, column);
         buttons.addView(Ui.button(activity, theme, "Cancel", v -> dialog.dismiss()));
-        TextView add = Ui.button(activity, theme, "Add", true, false, v -> {
-            String value = field.getText().toString().trim();
-            String kind = identifierKind(value);
+        buttons.addView(Ui.button(activity, theme, "Add", true, false, v -> {
+            String value = MobileLogic.normaliseIdentifier(
+                    field.getText().toString());
+            String kind = MobileLogic.identifierKind(value);
             if (kind == null) {
-                error.setText("That does not look like a DOI, arXiv ID, ISBN or PMID. "
-                        + "Check it and try again, or add the paper manually.");
+                error.setText("That does not look like a DOI, arXiv ID, ISBN or "
+                        + "PMID. Check it and try again, or add the paper manually.");
                 error.setVisibility(View.VISIBLE);
                 return;
             }
+            String id = addByIdentifier(activity, kind, value);
             dialog.dismiss();
-            showFetchUnavailable(activity, theme, host, kind, value);
-        });
-        buttons.addView(add, Ui.wrap(activity, 8, 0));
+            Ui.toast(activity, kind + " saved to this device's library. "
+                    + "Edit it to add the title and authors.");
+            host.manualAdded(id);
+        }), Ui.wrap(activity, 8, 0));
 
-        TextView manual = Ui.text(activity, "Add manually instead", 14, theme.accent, false);
+        TextView manual = Ui.text(activity, "Add manually instead", 15,
+                theme.accent, false);
+        manual.setMinHeight(Ui.dp(activity, 48));
+        manual.setGravity(Gravity.CENTER_VERTICAL);
         manual.setClickable(true);
-        manual.setPadding(0, Ui.dp(activity, 16), 0, 0);
         manual.setOnClickListener(v -> {
             dialog.dismiss();
             showManualAdd(activity, theme, host);
@@ -154,32 +121,21 @@ public final class Dialogs {
         column.addView(manual);
     }
 
-    /**
-     * Honest stop: the identifier is recognised, but fetching needs
-     * the network metadata core, which the Android alpha does not
-     * bundle. Nothing is added and nothing pretends otherwise.
-     */
-    private static void showFetchUnavailable(Activity activity, Theme theme, Host host,
-                                             String kind, String value) {
-        LinearLayout column = Ui.panelColumn(activity);
-        column.addView(Ui.text(activity, "Recognised a " + kind, 18, theme.text, true));
-        TextView body = Ui.text(activity,
-                value + "\n\nFetching metadata for it needs the Scholara core and "
-                        + "network access, which this Android alpha does not bundle "
-                        + "yet — so nothing was added. The desktop app can fetch it; "
-                        + "on this phone you can add the paper manually instead.",
-                14, theme.textMuted, false);
-        column.addView(body, Ui.stacked(activity, 8));
-        LinearLayout buttons = new LinearLayout(activity);
-        buttons.setOrientation(LinearLayout.HORIZONTAL);
-        buttons.setGravity(Gravity.END);
-        column.addView(buttons, Ui.stacked(activity, 16));
-        Dialog dialog = Ui.showPanel(activity, theme, column);
-        buttons.addView(Ui.button(activity, theme, "Close", v -> dialog.dismiss()));
-        buttons.addView(Ui.button(activity, theme, "Add manually", true, false, v -> {
-            dialog.dismiss();
-            showManualAdd(activity, theme, host);
-        }), Ui.wrap(activity, 8, 0));
+    /** Local create for a recognised identifier (no metadata invented). */
+    static String addByIdentifier(Activity activity, String kind, String value) {
+        JSONObject item = manualRecord(kind + ": " + value, "", "", "",
+                "DOI".equals(kind) ? value : "", "", "journal-article");
+        try {
+            if ("arXiv ID".equals(kind)) {
+                item.put("url", "https://arxiv.org/abs/"
+                        + value.replaceFirst("(?i)^arxiv:", ""));
+            } else if ("ISBN".equals(kind)) {
+                item.put("item_type", "book");
+            }
+        } catch (JSONException ignored) {
+            // Plain strings cannot fail to serialise.
+        }
+        return LocalDb.get(activity).insert(item);
     }
 
     // ------------------------------------------------------ manual add
@@ -190,11 +146,10 @@ public final class Dialogs {
 
     public static void showManualAdd(Activity activity, Theme theme, Host host) {
         LinearLayout column = Ui.panelColumn(activity);
-        column.addView(Ui.text(activity, "Add manually", 18, theme.text, true));
-        TextView note = Ui.text(activity,
-                "Saved on this device only until phone sync lands.",
-                13, theme.textMuted, false);
-        column.addView(note, Ui.stacked(activity, 6));
+        column.addView(Ui.text(activity, "Add manually", 19, theme.text, true));
+        column.addView(Ui.text(activity,
+                "Saved in this device's library. Sync is optional and not set up yet.",
+                13, theme.textMuted, false), Ui.stacked(activity, 6));
 
         EditText title = Ui.input(activity, theme, "Title *", false);
         EditText authors = Ui.input(activity, theme, "Authors — Family, Given; …", false);
@@ -216,7 +171,7 @@ public final class Dialogs {
                     typeIndex[0] = (typeIndex[0] + 1) % MANUAL_TYPES.length;
                     ((TextView) v).setText("Type: " + MANUAL_TYPES[typeIndex[0]]);
                 });
-        type.setGravity(Gravity.START);
+        type.setGravity(Gravity.CENTER_VERTICAL);
         column.addView(type, Ui.stacked(activity, 10));
 
         TextView error = Ui.text(activity, "", 13, theme.accent, false);
@@ -247,16 +202,17 @@ public final class Dialogs {
                     doi.getText().toString().trim(),
                     tags.getText().toString().trim(),
                     MANUAL_TYPES[typeIndex[0]]);
-            String id = Store.addManualItem(activity, item);
+            String id = LocalDb.get(activity).insert(item);
             dialog.dismiss();
             Ui.toast(activity, "Added to this device's library.");
             host.manualAdded(id);
         }), Ui.wrap(activity, 8, 0));
     }
 
-    /** Build the stored record for a manually added paper. */
+    /** Build the stored record for a manually added/imported paper. */
     static JSONObject manualRecord(String title, String authors, String yearText,
-                                   String venue, String doi, String tagsText, String type) {
+                                   String venue, String doi, String tagsText,
+                                   String type) {
         JSONObject item = new JSONObject();
         try {
             item.put("title", title);
@@ -354,11 +310,7 @@ public final class Dialogs {
     public static void showEdit(Activity activity, Theme theme, JSONObject current,
                                 EditCallback callback) {
         LinearLayout column = Ui.panelColumn(activity);
-        column.addView(Ui.text(activity, "Edit paper", 18, theme.text, true));
-        TextView note = Ui.text(activity,
-                "Edits are kept on this device until phone sync lands.",
-                13, theme.textMuted, false);
-        column.addView(note, Ui.stacked(activity, 6));
+        column.addView(Ui.text(activity, "Edit paper", 19, theme.text, true));
 
         EditText title = Ui.input(activity, theme, "Title *", false);
         title.setText(Ui.str(current, "title"));
@@ -423,17 +375,77 @@ public final class Dialogs {
         }), Ui.wrap(activity, 8, 0));
     }
 
-    // ---------------------------------------------------- import / sync
+    // ---------------------------------------------------------- import
 
-    public static void showImport(Activity activity, Theme theme) {
-        info(activity, theme, "Import",
-                "On desktop, Scholara imports BibLaTeX, BibTeX, RIS, CSL-JSON, "
-                        + "CSV and Zotero libraries.\n\n"
-                        + "This Android alpha is a read-only viewer over its bundled "
-                        + "example library, so importing is not available here yet — "
-                        + "nothing was imported. Import on desktop; phone sync will "
-                        + "bring the library here when it lands.");
+    /**
+     * Import BibTeX/RIS from a picked file or pasted text. Papers land
+     * in the local library immediately; duplicates are not merged yet
+     * (the Duplicates scope shows DOI collisions).
+     */
+    public static void showImport(Activity activity, Theme theme, Host host) {
+        LinearLayout column = Ui.panelColumn(activity);
+        column.addView(Ui.text(activity, "Import library", 19, theme.text, true));
+        column.addView(Ui.text(activity,
+                "Import BibTeX or RIS — pick a .bib/.ris file, or paste the "
+                        + "text below. Papers are added to this device's library.",
+                14, theme.textMuted, false), Ui.stacked(activity, 8));
+
+        EditText paste = Ui.input(activity, theme,
+                "@article{key, title = {…}, …}", true);
+        paste.setTypeface(android.graphics.Typeface.MONOSPACE);
+        column.addView(paste, Ui.stacked(activity, 14));
+
+        LinearLayout buttons = new LinearLayout(activity);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        buttons.setGravity(Gravity.END);
+        column.addView(buttons, Ui.stacked(activity, 16));
+
+        ScrollView scroll = new ScrollView(activity);
+        scroll.addView(column);
+        Dialog dialog = Ui.showPanel(activity, theme, scroll);
+        buttons.addView(Ui.button(activity, theme, "Cancel", v -> dialog.dismiss()));
+        buttons.addView(Ui.button(activity, theme, "Choose file", v -> {
+            dialog.dismiss();
+            host.importFile();
+        }), Ui.wrap(activity, 8, 0));
+        buttons.addView(Ui.button(activity, theme, "Import pasted", true, false, v -> {
+            int added = importText(activity, paste.getText().toString());
+            if (added == 0) {
+                Ui.toast(activity, "No BibTeX/RIS entries with a title found — "
+                        + "nothing was imported.");
+                return;
+            }
+            dialog.dismiss();
+            Ui.toast(activity, "Imported " + added
+                    + (added == 1 ? " paper." : " papers."));
+            host.manualAdded("");
+        }), Ui.wrap(activity, 8, 0));
     }
+
+    /** Parse + insert BibTeX/RIS text; returns how many papers were added. */
+    public static int importText(Activity activity, String text) {
+        List<Map<String, String>> papers = MobileLogic.parseImport(text);
+        LocalDb db = LocalDb.get(activity);
+        for (Map<String, String> paper : papers) {
+            JSONObject item = manualRecord(
+                    paper.getOrDefault("title", ""),
+                    paper.getOrDefault("authors", ""),
+                    paper.getOrDefault("year", ""),
+                    paper.getOrDefault("venue", ""),
+                    paper.getOrDefault("doi", ""),
+                    paper.getOrDefault("tags", ""),
+                    paper.getOrDefault("type", "journal-article"));
+            try {
+                item.put("abstract_text", paper.getOrDefault("abstract", ""));
+            } catch (JSONException ignored) {
+                // A plain string cannot fail to serialise.
+            }
+            db.insert(item);
+        }
+        return papers.size();
+    }
+
+    // ------------------------------------------------------------ sync
 
     public static void showSync(Activity activity, Theme theme) {
         info(activity, theme, "Sync",
@@ -441,15 +453,15 @@ public final class Dialogs {
                         + "operation log over file, folder, Git, WebDAV or S3 "
                         + "transports — no account, the group is the shared "
                         + "location.\n\n"
-                        + "This Android alpha cannot join a group or sync yet: it "
-                        + "shows its bundled example library read-only, and "
-                        + "changes you make here stay on this device. Open Sync "
-                        + "on desktop to set a group up.");
+                        + "This phone build cannot join a group or sync yet: "
+                        + "your library lives on this device (use Backup to "
+                        + "move it), and nothing here pretends otherwise. "
+                        + "Open Sync on desktop to set a group up.");
     }
 
     public static void info(Activity activity, Theme theme, String title, String body) {
         LinearLayout column = Ui.panelColumn(activity);
-        column.addView(Ui.text(activity, title, 18, theme.text, true));
+        column.addView(Ui.text(activity, title, 19, theme.text, true));
         column.addView(Ui.text(activity, body, 14, theme.textMuted, false),
                 Ui.stacked(activity, 8));
         LinearLayout buttons = new LinearLayout(activity);
@@ -463,7 +475,7 @@ public final class Dialogs {
     public static void confirm(Activity activity, Theme theme, String title, String body,
                                String confirmLabel, Runnable onConfirm) {
         LinearLayout column = Ui.panelColumn(activity);
-        column.addView(Ui.text(activity, title, 18, theme.text, true));
+        column.addView(Ui.text(activity, title, 19, theme.text, true));
         column.addView(Ui.text(activity, body, 14, theme.textMuted, false),
                 Ui.stacked(activity, 8));
         LinearLayout buttons = new LinearLayout(activity);
@@ -478,15 +490,45 @@ public final class Dialogs {
         }), Ui.wrap(activity, 8, 0));
     }
 
+    /** One-field prompt (new collection / saved search / tag). */
+    public interface PromptCallback {
+        void onValue(String value);
+    }
+
+    public static void prompt(Activity activity, Theme theme, String title,
+                              String hint, String confirmLabel,
+                              PromptCallback callback) {
+        LinearLayout column = Ui.panelColumn(activity);
+        column.addView(Ui.text(activity, title, 19, theme.text, true));
+        EditText field = Ui.input(activity, theme, hint, false);
+        column.addView(field, Ui.stacked(activity, 12));
+        LinearLayout buttons = new LinearLayout(activity);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        buttons.setGravity(Gravity.END);
+        column.addView(buttons, Ui.stacked(activity, 16));
+        Dialog dialog = Ui.showPanel(activity, theme, column);
+        buttons.addView(Ui.button(activity, theme, "Cancel", v -> dialog.dismiss()));
+        buttons.addView(Ui.button(activity, theme, confirmLabel, true, false, v -> {
+            String value = field.getText().toString().trim();
+            if (value.isEmpty()) {
+                Ui.toast(activity, "Type a name first.");
+                return;
+            }
+            dialog.dismiss();
+            callback.onValue(value);
+        }), Ui.wrap(activity, 8, 0));
+    }
+
     // --------------------------------------------------- command palette
 
     /**
-     * The ⌘K palette: passages the query hits inside papers (their
-     * abstracts on the phone — labelled as such), then the commands.
+     * The command palette: papers/passages the query hits in the local
+     * library (titles and abstracts — labelled as such), then commands.
      */
     public static void showPalette(Activity activity, Theme theme, Host host) {
         LinearLayout column = Ui.panelColumn(activity);
-        EditText field = Ui.input(activity, theme, "Search papers or type a command…", false);
+        EditText field = Ui.input(activity, theme,
+                "Search papers or type a command…", false);
         column.addView(field);
 
         LinearLayout results = new LinearLayout(activity);
@@ -494,15 +536,13 @@ public final class Dialogs {
         ScrollView scroll = new ScrollView(activity);
         scroll.addView(results);
         LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                Ui.dp(activity, 380));
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(activity, 380));
         scrollParams.topMargin = Ui.dp(activity, 12);
         column.addView(scroll, scrollParams);
 
         Dialog dialog = Ui.showPanel(activity, theme, column);
         Handler handler = new Handler(Looper.getMainLooper());
         Runnable[] pending = new Runnable[1];
-
         Runnable render = () -> renderPalette(activity, theme, host, dialog, results,
                 field.getText().toString().trim());
         render.run();
@@ -527,42 +567,43 @@ public final class Dialogs {
         field.requestFocus();
     }
 
-    private static void renderPalette(Activity activity, Theme theme, Host host, Dialog dialog,
-                                      LinearLayout results, String query) {
+    private static void renderPalette(Activity activity, Theme theme, Host host,
+                                      Dialog dialog, LinearLayout results,
+                                      String query) {
         results.removeAllViews();
         String lower = query.toLowerCase(Locale.ROOT);
 
         if (!query.isEmpty()) {
-            JSONArray passages = new JSONArray();
-            try {
-                String json = new Library().nativePaletteSearch(host.dbPath(), query);
-                JSONObject parsed = new JSONObject(json);
-                if (!parsed.has("error")) {
-                    passages = Ui.array(parsed, "passages");
+            List<JSONObject> matches = new java.util.ArrayList<>();
+            for (JSONObject item : LocalDb.get(activity).allItems()) {
+                if (item.optBoolean("deleted", false)) {
+                    continue;
                 }
-            } catch (Exception ignored) {
-                // No passages is an honest empty section.
+                String haystack = (Ui.str(item, "title") + " "
+                        + Ui.str(item, "abstract_text") + " "
+                        + Ui.str(item, "creators")).toLowerCase(Locale.ROOT);
+                if (haystack.contains(lower)) {
+                    matches.add(item);
+                }
             }
-            if (passages.length() > 0) {
-                results.addView(Ui.sectionLabel(activity, theme, "IN PDFs"));
-                for (int i = 0; i < passages.length(); i++) {
-                    JSONObject passage = passages.optJSONObject(i);
-                    if (passage == null) {
-                        continue;
-                    }
-                    String id = passage.optString("id");
+            if (!matches.isEmpty()) {
+                results.addView(Ui.sectionLabel(activity, theme, "PAPERS"));
+                for (JSONObject item : matches) {
+                    String id = item.optString("id");
                     LinearLayout card = new LinearLayout(activity);
                     card.setOrientation(LinearLayout.VERTICAL);
                     card.setBackground(Ui.rounded(activity, theme.cardBg, theme.border, 8));
                     card.setPadding(Ui.dp(activity, 12), Ui.dp(activity, 10),
                             Ui.dp(activity, 12), Ui.dp(activity, 10));
-                    card.addView(Ui.text(activity,
-                            passage.optString("title") + " · "
-                                    + passage.optString("source", "Abstract"),
-                            14, theme.text, true));
-                    TextView snippet = Ui.text(activity, passage.optString("snippet"),
-                            13, theme.textMuted, false);
-                    card.addView(snippet, Ui.stacked(activity, 3));
+                    card.setMinimumHeight(Ui.dp(activity, 48));
+                    card.addView(Ui.oneLine(Ui.text(activity,
+                            Ui.str(item, "title"), 15, theme.text, true), 2));
+                    String snippet = Ui.str(item, "abstract_text");
+                    if (!snippet.isEmpty()) {
+                        card.addView(Ui.oneLine(Ui.text(activity, snippet, 13,
+                                theme.textMuted, false), 2),
+                                Ui.stacked(activity, 3));
+                    }
                     card.setClickable(true);
                     card.setOnClickListener(v -> {
                         dialog.dismiss();
@@ -573,28 +614,35 @@ public final class Dialogs {
             }
         }
 
-        TextView commandsLabel = Ui.sectionLabel(activity, theme, "COMMANDS");
-        results.addView(commandsLabel, Ui.stacked(activity, query.isEmpty() ? 0 : 16));
-        String[][] commands = {
-                {"Add by identifier…", "add"},
-                {"Add manually…", "manual"},
-                {"Import…", "import"},
-                {"Sync now", "sync"},
-                {"Settings", "settings"},
-                {"Theme: Midnight", "midnight"},
-                {"Theme: Parchment", "parchment"},
-                {"Theme: Ink", "ink"},
-        };
+        results.addView(Ui.sectionLabel(activity, theme, "COMMANDS"),
+                Ui.stacked(activity, query.isEmpty() ? 0 : 16));
+        List<String[]> commands = new java.util.ArrayList<>();
+        commands.add(new String[]{"Add by identifier…", "add"});
+        commands.add(new String[]{"Add manually…", "manual"});
+        commands.add(new String[]{"Import BibTeX / RIS…", "import"});
+        commands.add(new String[]{"Backup…", "backup"});
+        commands.add(new String[]{"Sync now", "sync"});
+        commands.add(new String[]{"Settings", "settings"});
+        commands.add(new String[]{"New custom theme…", "theme-editor"});
+        for (Theme builtin : Theme.builtins()) {
+            commands.add(new String[]{"Theme: " + builtin.label, "theme:" + builtin.name});
+        }
+        for (MobileLogic.ThemeData custom : Theme.customThemes(activity)) {
+            commands.add(new String[]{"Theme: " + custom.name,
+                    "theme:" + Theme.CUSTOM_PREFIX + custom.name});
+        }
         boolean anyCommand = false;
         for (String[] command : commands) {
-            if (!lower.isEmpty() && !command[0].toLowerCase(Locale.ROOT).contains(lower)) {
+            if (!lower.isEmpty()
+                    && !command[0].toLowerCase(Locale.ROOT).contains(lower)) {
                 continue;
             }
             anyCommand = true;
             String action = command[1];
-            TextView row = Ui.text(activity, command[0], 15, theme.textMuted, false);
-            row.setPadding(Ui.dp(activity, 12), Ui.dp(activity, 11),
-                    Ui.dp(activity, 12), Ui.dp(activity, 11));
+            TextView row = Ui.text(activity, command[0], 16, theme.textMuted, false);
+            row.setMinHeight(Ui.dp(activity, 48));
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(Ui.dp(activity, 12), 0, Ui.dp(activity, 12), 0);
             row.setClickable(true);
             row.setOnClickListener(v -> {
                 dialog.dismiss();
@@ -606,7 +654,10 @@ public final class Dialogs {
                         showManualAdd(activity, theme, host);
                         break;
                     case "import":
-                        showImport(activity, theme);
+                        showImport(activity, theme, host);
+                        break;
+                    case "backup":
+                        host.showBackup();
                         break;
                     case "sync":
                         showSync(activity, theme);
@@ -614,8 +665,11 @@ public final class Dialogs {
                     case "settings":
                         host.openSettings();
                         break;
+                    case "theme-editor":
+                        host.showThemeEditor(null);
+                        break;
                     default:
-                        Theme.save(activity, action);
+                        Theme.save(activity, action.substring("theme:".length()));
                         host.themeChanged();
                         break;
                 }

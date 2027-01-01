@@ -2,11 +2,14 @@ package org.scholara.android;
 
 /**
  * Thin Java wrapper over {@code libscholara_android.so} (the
- * {@code scholara-android} Rust crate). Every function is a read-only
- * query over a SQLite library file and answers with a JSON string;
- * {@code {"error": "..."}} on failure. The phone never writes the
- * library database — device-local state lives in SharedPreferences
- * (see {@link Store}).
+ * {@code scholara-android} Rust crate): read-only queries over a
+ * desktop-schema SQLite library, answering JSON strings.
+ *
+ * <p>Mobile v3 does not call this yet — the phone library is the
+ * writable {@link LocalDb} file, because the desktop core's writer
+ * is not bundled on the phone. The bridge stays built and bundled so
+ * sync can read a desktop library through it when it lands; nothing
+ * in the v3 UI depends on the native library loading.
  */
 public class Library {
     static {

@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Scholara Android: the desktop interface stacked narrow
-     (docs/MOBILE_UI.md), read-only over the Rust core.
-     No permissions: it only reads its own bundled seed database and
-     keeps device-local state in SharedPreferences. In particular
-     there is no INTERNET permission — identifier fetching is not
-     bundled yet, and the UI says so instead of faking it. -->
+<!-- Scholara Android, mobile v3 (docs/MOBILE_UI.md): the library is
+     the app's own writable SQLite file in app storage and starts
+     empty. No permissions: backup/import/theme files go through the
+     system file picker, and there is no INTERNET permission —
+     metadata fetching and sync are not bundled yet, and the UI says
+     so instead of faking it. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <application
@@ -29,6 +29,11 @@
 
         <activity
             android:name=".SettingsActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".ThemeEditorActivity"
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
 
