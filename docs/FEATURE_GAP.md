@@ -255,7 +255,7 @@ next-step guidance; the contributor list below orders the work.
 | API (web API / local HTTP API) | partial | Local connector HTTP API (save with embedded-metadata capture + PDF attach, collections/tags picker reads, search/get/delete/export/events) with bearer auth; no notes endpoints and no hosted API | M | M |
 | MCP server | done (beyond Zotero) | 12 tools over stdio on `rmcp` 2.1 (MCP `2025-11-25`), including real chunks + `search_full_text`, rich-metadata `add_paper`, `get_item`/`get_paper` with related/attachments/annotations summary, and `get_citation_graph`/`citation_graph` over related-item + duplicate-group edges (no extracted reference lists are stored, so no bibliographic citation edges); caveat: no Streamable HTTP transport | — | — |
 | Plugins/extensions | missing | No plugin API or loader (the QuickJS translator shell is internal, not a plugin system). Plan: [Roadmap](#plugins--extensions) | M | L |
-| Mobile apps (iOS/Android) | partial | Android: Termux CLI/daemon (`aarch64-linux-android`) + read-only APK library viewer (JNI over scholara-db, bundled example library). No editing, sync or import on Android yet; no iOS. Plan: [Roadmap](#mobile-apps-iosandroid) | H | L |
+| Mobile apps (iOS/Android) | partial | Native Android (Java) and iOS (SwiftUI, unsigned simulator build) apps sharing the mobile v3 UI (`docs/MOBILE_UI.md`): empty-first-launch local library, add-by-identifier metadata fetch, BibTeX/RIS import, trash/undo, backup zip, custom themes, update checks. Not yet: group sync, feeds, PDF attachment storage, Rust core on iOS, signed iPhone build. Plan: [Roadmap](#mobile-apps-iosandroid) | H | L |
 | Web library | partial | The connector serves a small local web shell (list/search/tags/add); it is not a hosted library and has no PDF, notes, or collections UI | M | M |
 | Accessibility (screen reader, keyboard) | partial | Command palette and keyboard zoom; no screen-reader wiring verified in the UI code and no documented keyboard map beyond palette/zoom | M | M |
 | Localisation (UI languages, citation locales) | missing | All strings are hard-coded English; no i18n files. Plan: [Roadmap](#localisation-i18n) | M | M |
@@ -411,8 +411,9 @@ others.
 
 ### Mobile apps (iOS/Android)
 
-Today: desktop Linux AppImage; CLI/daemon/MCP on Windows/macOS; no
-mobile code. The library core (`scholara-models/-db/-sync/-core`)
+Today: desktop Linux AppImage; CLI/daemon/MCP on Windows/macOS; and
+native Android/iOS apps with the mobile v3 UI (`docs/MOBILE_UI.md`)
+over phone-local stores. The library core (`scholara-models/-db/-sync/-core`)
 is plain Rust over SQLite, and group sync already moves the op log
 plus hash-verified blobs over folder/Git/WebDAV/S3 — that transport
 is the mobile story, not a hosted account.

@@ -105,6 +105,34 @@ jobs:
           shot palette 1 palette
           shot select-all 1 select-all
           shot settings-updates 1 settings-updates
+          shot queue 1 queue
+          shot trash 1 trash
+          shot search 1 search
+          shot import 1 import
+          # Large Dynamic Type (~font scale 1.3+) must actually apply
+          # and visibly change the layout. Verify the simulator took
+          # the setting before trusting the screenshot (2027-01-01
+          # live test: large-type shot was identical to medium), and
+          # capture it before the DOI fetch so it compares against the
+          # medium `library` shot above with the same 6-paper demo
+          # library. The assertion step fails if the two are identical.
+          xcrun simctl ui "$SIM_UDID" content_size extra-extra-extra-large
+          ACTUAL_SIZE="$(xcrun simctl ui "$SIM_UDID" content_size || true)"
+          echo "content_size after set: $ACTUAL_SIZE"
+          case "$ACTUAL_SIZE" in
+            *extra-extra-extra-large*) echo "PASS content_size applied" ;;
+            *) echo "::error::FAIL content_size not applied (got: $ACTUAL_SIZE)"
+               touch screenshots/.content-size-failed ;;
+          esac
+          shot library 1 library-large-type
+          xcrun simctl ui "$SIM_UDID" content_size medium
+          ACTUAL_SIZE="$(xcrun simctl ui "$SIM_UDID" content_size || true)"
+          echo "content_size after restore: $ACTUAL_SIZE"
+          case "$ACTUAL_SIZE" in
+            *medium*) echo "PASS content_size restored to medium" ;;
+            *) echo "::error::FAIL content_size not restored (got: $ACTUAL_SIZE)"
+               touch screenshots/.content-size-failed ;;
+          esac
           # Real DOI fetch (Attention Is All You Need) — network
           # round-trip, so this one waits longer before the shot.
           xcrun simctl terminate "$SIM_UDID" org.scholara.ios || true
@@ -123,13 +151,69 @@ jobs:
             sleep 4
             xcrun simctl io "$SIM_UDID" screenshot "screenshots/ios-library-$theme.png"
           done
-          # Large Dynamic Type (~font scale 1.3+) must not wrap/clip.
-          xcrun simctl ui "$SIM_UDID" content_size extra-extra-extra-large || true
-          shot library 1 library-large-type
-          xcrun simctl ui "$SIM_UDID" content_size medium || true
+          # No landscape or keyboard-open shots: simctl cannot rotate
+          # the simulator or inject taps/keystrokes, and DebugRouting
+          # has no landscape/keyboard route, so those stay manual
+          # checks instead of invented harness steps.
           ls -lh screenshots/
 
+      # Duplicate/blank gate: 2027-01-01 live test found details and
+      # delete byte-identical to library while the job stayed green.
+      # Every routed screen must differ from the library shot (and
+      # details from delete, large-type from medium library,
+      # parchment from ink), every PNG must clear a 10 KB floor, and
+      # the content_size verification above must have passed. Demo
+      # counts (6 papers, select-all 6, 7 after DOI) cannot be read
+      # back from a simulator screenshot without XCUITest, so the
+      # distinctness checks are the iOS-side gate for those screens;
+      # Android asserts the counts as on-screen text.
+      - name: Assert screenshots are distinct and non-blank
+        if: always()
+        run: |
+          set -uo pipefail
+          PASS=0; FAILS=0
+          differ() {
+            a="screenshots/ios-$1.png"; b="screenshots/ios-$2.png"
+            if [ ! -f "$a" ] || [ ! -f "$b" ]; then
+              echo "::error::FAIL missing screenshot: $a or $b"; FAILS=$((FAILS+1)); return
+            fi
+            if [ "$(md5 -q "$a")" = "$(md5 -q "$b")" ]; then
+              echo "::error::FAIL ios-$1.png is byte-identical to ios-$2.png (routing did nothing)"
+              FAILS=$((FAILS+1))
+            else
+              echo "PASS ios-$1.png differs from ios-$2.png"; PASS=$((PASS+1))
+            fi
+          }
+          for s in empty drawer details delete backup theme-editor settings \
+                   add palette select-all settings-updates queue trash \
+                   search import doi library-parchment library-ink \
+                   library-large-type; do
+            differ "$s" library
+          done
+          differ details delete
+          differ library-parchment library-ink
+          differ settings-updates settings
+          for f in screenshots/ios-*.png; do
+            sz=$(stat -f%z "$f")
+            if [ "$sz" -lt 10000 ]; then
+              echo "::error::FAIL $f only ${sz} bytes (<10000 floor, blank capture?)"
+              FAILS=$((FAILS+1))
+            else
+              PASS=$((PASS+1))
+            fi
+          done
+          if [ -f screenshots/.content-size-failed ]; then
+            echo "::error::FAIL Dynamic Type content_size verification failed (see log above)"
+            FAILS=$((FAILS+1))
+          else
+            echo "PASS Dynamic Type content_size verified applied and restored"
+            PASS=$((PASS+1))
+          fi
+          echo "Screenshot assertions: $PASS passed, $FAILS failed"
+          [ "$FAILS" -eq 0 ]
+
       - name: Zip the simulator app
+        if: always()
         run: |
           set -euo pipefail
           APP="build/Build/Products/Debug-iphonesimulator/Scholara.app"
@@ -139,7 +223,10 @@ jobs:
           ditto -c -k --keepParent "$APP" "dist/Scholara-ios-simulator-$VERSION.zip"
           ls -lh dist/
 
+      # Upload even when assertions failed: the failing screenshots
+      # are exactly what needs inspecting.
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: scholara-ios-simulator
           path: dist/Scholara-ios-simulator-*.zip
@@ -147,6 +234,7 @@ jobs:
           retention-days: 30
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: scholara-ios-screenshots
           path: screenshots/*.png

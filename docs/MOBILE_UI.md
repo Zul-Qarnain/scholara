@@ -35,24 +35,37 @@ seeded example library shipped as if it were the user's.
   COLLECTIONS, SAVED SEARCHES, FEEDS, TAGS, GROUP; footer is
   Settings + version.
 - **Library:** scope heading + count, Sort `Newest` / `Oldest` /
-  `Year ↓` / `A–Z` chips (all exactly 40dp/pt tall, same padding),
+  `Year ↓` / `A–Z` chips (minimum height 48dp/pt — the ≥48 touch
+  target rule wins over the old 40 chip height — same padding, row
+  scrolls horizontally when large text pushes chips off-screen),
   paper cards (title max 2 lines ellipsised, metadata 1 line, tags
   scroll horizontally, star/status never overlap text). Long-press
-  starts multi-select, with Select all / Deselect all.
+  starts multi-select, with Select all / Deselect all. Papers can be
+  assigned to collections, and drawer collection counts reflect that
+  membership.
 - **Details:** full-screen inspector — Details/Edit, Star, ABSTRACT,
   READING, TAGS, RELATED, CITATION, NOTES, ATTACHMENTS, Delete.
 - **Empty first launch:** logo, "Your library is empty", Add by
-  identifier / Import library (BibTeX/RIS) / Set up sync. No example
+  identifier / Import library (BibTeX/RIS) / Set up sync. Until
+  mobile sync is wired, every sync entry point (this button, the
+  overflow/palette "Sync now") is labelled not available yet /
+  coming soon — never presented as a working action. No example
   papers ship; the demo library loads only from the explicitly
-  labelled "Load example library (demo)" action in Settings.
+  labelled "Load example library (demo)" action in Settings. The
+  demo library is identical on both platforms: the same 6 papers
+  (Alpha…Zeta), Beta starred, and `Newest` order starts with Alpha,
+  so drawer counts, select-all (6) and screenshots match.
 - **Tablet:** ≥600dp/pt a permanent 240 drawer; ≥840dp/pt a details
   pane beside the list. Same components, no separate design language.
 
 ## Responsive rules
 
 - Verify widths 320 / 360 / 390 / 412 / 430dp phones and 600 / 768 /
-  840dp tablet/foldable; font scale 100% / 115% / 130% with no
-  wrapping or clipping of titles, labels or buttons.
+  840dp tablet/foldable; Android font scale 100% / 115% / 130% and
+  iOS Dynamic Type up to the largest accessibility sizes, with text
+  actually scaling (line height grows with it) and no wrapping or
+  clipping of titles, labels or buttons. Fixed-height text
+  containers that clip at 130% / large Dynamic Type are bugs.
 - Safe areas via platform insets only (WindowInsets on Android,
   safeAreaInsets on iOS): the status-bar and navigation-bar strips
   are painted the theme's bar colour in every theme (Midnight and
@@ -80,15 +93,23 @@ seeded example library shipped as if it were the user's.
   the arXiv API for arXiv ids and 10.48550/arXiv.* DOIs (DataCite,
   so Crossref 404s them), Open Library then Google Books for ISBNs,
   PubMed for PMIDs; pasted doi.org/arxiv.org/PubMed URLs normalise,
-  duplicates are blocked by normalised identifier key (arXiv DOI ≡
-  bare arXiv id), and a failed fetch offers an explicit
-  save-identifier-only fallback. Group sync, feeds and PDF
-  attachment storage still need the desktop core and say so.
+  and a failed fetch offers an explicit save-identifier-only
+  fallback. Duplicates are blocked on **every** normalised identifier
+  key a record carries (DOI, ISBN with ISBN-10 ≡ ISBN-13, PMID,
+  arXiv id with arXiv DOI ≡ bare arXiv id), checked against all
+  papers **including trashed ones**, and re-checked after a fetch
+  resolves and on edit — cancelling a fetch adds nothing. Priority
+  defaults to 0 and the `P<n>` label shows only when priority > 0,
+  identically on both platforms. Group sync, feeds and PDF
+  attachment storage still need the desktop core, are labelled not
+  available yet, and say so.
 - **Updates:** both apps check GitHub Releases
   (Zul-Qarnain/scholara, list endpoint so alpha prereleases count)
-  at launch when the Settings "Automatically check for updates"
-  toggle is on (persisted, default on), plus a manual Check for
-  updates. A newer version asks first — never a silent install.
+  automatically at most once per 24 hours when the Settings
+  "Automatically check for updates" toggle is on (persisted, default
+  on), plus a manual Check for updates that works any time and
+  updates the "Last checked" time. A newer version asks first —
+  never a silent install.
   Android downloads the APK asset, verifies size and SHA-256 digest
   when provided, walks the unknown-sources permission, and hands
   off to the system installer; iOS notifies and opens the release
@@ -100,8 +121,13 @@ seeded example library shipped as if it were the user's.
   platforms, and `settings.json` (theme choice, custom themes,
   notes, collections, saved searches). Entries are stored
   uncompressed so both platforms' readers handle the container.
-  Restore validates the manifest, confirms, and writes a safety copy
-  of the current state before replacing anything.
+  Restore validates before touching the current library: manifest
+  format/version, a parseable payload, unique paper ids and sane
+  field values; a failed validation leaves the library exactly as it
+  was and says why. A valid restore confirms, writes a reachable
+  safety copy of the current state (restorable, not buried), then
+  swaps atomically — a corrupt or truncated backup can never destroy
+  or silently empty the existing library.
 - **Custom themes:** Midnight/Parchment/Ink remain, plus user themes
   edited in-app (name, dark/light, hex + swatches for all 18 roles,
   live preview, hex validation, contrast warning). Import/export is
@@ -111,6 +137,12 @@ seeded example library shipped as if it were the user's.
   border, text, text_muted, text_faint, accent, tag_bg, tag_text,
   button_bg, button_hover_bg, code_bg, logo_stroke, logo_badge_bg,
   on_accent` — the same shape on both platforms.
+
+- **Screenshot routing is debug-only:** the CI screen/demo/theme
+  routing (`SCHOLARA_SCREEN`/`SCHOLARA_DEMO` on iOS, the `screen`/
+  `demo` intent extras on Android) exists for emulator/simulator
+  screenshots in debug builds. Release builds ignore it, and it must
+  never mutate a real user library.
 
 ## Design tokens
 
