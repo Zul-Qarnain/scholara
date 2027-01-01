@@ -478,8 +478,18 @@ fn stage_restore_into(
                 format!("stage create {}: {e}", dest.display()),
             ))
         })?;
-        std::io::copy(&mut entry, &mut out)?;
-        out.sync_all()?;
+        std::io::copy(&mut entry, &mut out).map_err(|e| {
+            BackupError::Io(std::io::Error::new(
+                e.kind(),
+                format!("stage copy {name} -> {}: {e}", dest.display()),
+            ))
+        })?;
+        out.sync_all().map_err(|e| {
+            BackupError::Io(std::io::Error::new(
+                e.kind(),
+                format!("stage sync {}: {e}", dest.display()),
+            ))
+        })?;
     }
 
     let Some(db_file) = db_file else {
