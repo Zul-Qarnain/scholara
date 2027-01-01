@@ -552,16 +552,31 @@ fn safety_path(original: &Path, stamp: &str) -> PathBuf {
 /// Rename over an existing file on every platform: Windows refuses to
 /// rename onto an existing destination, so remove it and retry there.
 fn rename_over(tmp: &Path, dest: &Path) -> std::io::Result<()> {
-    match std::fs::rename(tmp, dest) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            if dest.exists() {
-                std::fs::remove_file(dest)?;
-                std::fs::rename(tmp, dest)
-            } else {
-                Err(first)
+    // Windows: rename onto an existing file is refused, and a just-closed
+    // SQLite handle (mmap/WAL) can hold the destination briefly, so retry
+    // the remove+rename, then fall back to copying over the destination.
+    let mut last = None;
+    for attempt in 0..20 {
+        match std::fs::rename(tmp, dest) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+        if dest.exists() {
+            match std::fs::remove_file(dest) {
+                Ok(()) => continue,
+                Err(e) => last = Some(e),
             }
         }
+        if attempt < 19 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    match std::fs::copy(tmp, dest) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(tmp);
+            Ok(())
+        }
+        Err(_) => Err(last.expect("rename attempted")),
     }
 }
 
