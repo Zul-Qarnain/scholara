@@ -472,7 +472,12 @@ fn stage_restore_into(
                 dest
             }
         };
-        let mut out = std::fs::File::create(&dest)?;
+        let mut out = std::fs::File::create(&dest).map_err(|e| {
+            BackupError::Io(std::io::Error::new(
+                e.kind(),
+                format!("stage create {}: {e}", dest.display()),
+            ))
+        })?;
         std::io::copy(&mut entry, &mut out)?;
         out.sync_all()?;
     }
@@ -640,7 +645,16 @@ pub fn install_staged_restore(
             Ok(db) => drop(db),
             Err(_) => {
                 let _ = std::fs::remove_file(&dest);
-                std::fs::copy(db_path, &dest)?;
+                std::fs::copy(db_path, &dest).map_err(|e| {
+                    BackupError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "safety copy db {} -> {}: {e}",
+                            db_path.display(),
+                            dest.display()
+                        ),
+                    ))
+                })?;
             }
         }
         safety_db = Some(dest.display().to_string());
@@ -650,7 +664,16 @@ pub fn install_staged_restore(
         && settings.is_file()
     {
         let dest = safety_path(settings, stamp);
-        std::fs::copy(settings, &dest)?;
+        std::fs::copy(settings, &dest).map_err(|e| {
+            BackupError::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "safety copy settings {} -> {}: {e}",
+                    settings.display(),
+                    dest.display()
+                ),
+            ))
+        })?;
         safety_settings = Some(dest.display().to_string());
     }
 
