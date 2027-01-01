@@ -659,12 +659,15 @@ fn install_file(src: &Path, dest: &Path) -> Result<(), BackupError> {
         ))
     })?;
     {
-        let file = std::fs::File::open(&tmp).map_err(|e| {
-            BackupError::Io(std::io::Error::new(
-                e.kind(),
-                format!("backup io line 612: {e}"),
-            ))
-        })?;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)
+            .map_err(|e| {
+                BackupError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("backup io line 612: {e}"),
+                ))
+            })?;
         file.sync_all().map_err(|e| {
             BackupError::Io(std::io::Error::new(
                 e.kind(),
