@@ -76,7 +76,12 @@ fn main() -> anyhow::Result<()> {
         // window opens, so the app never flashes the wrong colours; the
         // default is the dark-slate scheme of docs/app-ui-mockup.png.
         let saved = scholara_ui::settings::load();
-        scholara_ui::theme::set_active_theme(saved.theme);
+        match saved.active_custom() {
+            Some(custom) => {
+                scholara_ui::theme::set_active_custom_theme(custom);
+            }
+            None => scholara_ui::theme::set_active_theme(saved.theme),
+        }
         gpui_comp::theme::Theme::change(scholara_ui::theme::component_theme_mode(), None, cx);
         let fonts = resolve_fonts(cx);
 

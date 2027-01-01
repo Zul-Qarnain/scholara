@@ -151,6 +151,15 @@ shot() {
   fi
 }
 
+# A custom theme, imported and applied through the CLI into the same
+# settings.json the desktop reads, so the Settings capture shows the
+# custom-theme section with a real stored theme.
+cat >"$WORK/example-theme.json" <<'JSON'
+{"name":"Smoke Violet","is_dark":true,"colors":{"app_bg":"#120A1C","panel_bg":"#1B1030","bar_bg":"#160C26","card_bg":"#21143C","card_active_bg":"#2C1B4F","border":"#3D2A66","text":"#F1E9FF","text_muted":"#C4B2E8","text_faint":"#8F7BB8","accent":"#B388FF","tag_bg":"#2C1B4F","tag_text":"#D9C6FF","button_bg":"#2C1B4F","button_hover_bg":"#3D2A66","code_bg":"#0D0618","logo_stroke":"#B388FF","logo_badge_bg":"#2C1B4F","on_accent":"#160C26"}}
+JSON
+"$ROOT/target/release/scholara" --standalone theme import "$WORK/example-theme.json" >/dev/null
+"$ROOT/target/release/scholara" --standalone theme apply "Smoke Violet" >/dev/null
+
 say "Starting the app"
 "$ROOT/target/release/scholara-desktop" --db "$LIB" >"$WORK/app.log" 2>&1 &
 APP_PID=$!
@@ -274,6 +283,13 @@ echo "    the Parchment row is at ${PARCHMENT_X},${PARCHMENT_Y}"
 xdotool mousemove "$PARCHMENT_X" "$PARCHMENT_Y" click 1 2>/dev/null || true
 sleep 2
 shot 06-parchment
+
+# Scroll the settings panel down to the custom-theme editor entry and
+# the backup section, and capture them.
+xdotool mousemove "$PARCHMENT_X" $((PANEL_TOP + 370)) 2>/dev/null || true
+for _ in 1 2 3 4 5 6; do xdotool click 5 2>/dev/null || true; sleep 0.3; done
+sleep 1
+shot 12-settings-custom-theme-backup
 
 # The settings dialog is closed again, so the command palette can open.
 # "Close" is the rightmost button in the panel's fixed footer: its centre

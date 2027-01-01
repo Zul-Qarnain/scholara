@@ -38,6 +38,18 @@ impl LibraryStore {
         &self.path
     }
 
+    /// Reopen the library file in place.
+    ///
+    /// After a backup restore replaces `library.sqlite`, the existing
+    /// connection still points at the replaced file; reopening swaps
+    /// in a handle on the restored one so reads see restored data.
+    pub fn reopen(&self) -> Result<(), DbError> {
+        let db = LibraryDb::open_ro(&self.path)?;
+        let mut guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = db;
+        Ok(())
+    }
+
     fn with<T>(&self, f: impl FnOnce(&LibraryDb) -> T) -> T {
         // A poisoned mutex means a previous reader panicked; the database
         // handle is still valid (SQLite connections are not poisoned by a
@@ -191,10 +203,5 @@ impl LibraryStore {
 
 /// The blob-store root for a library file: `<library dir>/blobs`.
 fn storage_root_for(db_path: &Path) -> PathBuf {
-    let parent = db_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    parent.join("blobs")
+    LibraryDb::storage_root_for(db_path)
 }

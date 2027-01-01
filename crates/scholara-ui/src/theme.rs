@@ -20,6 +20,7 @@
 use std::sync::{OnceLock, RwLock};
 
 use gpui::Rgba;
+use scholara_models::{CustomTheme, parse_hex_color};
 use serde::{Deserialize, Serialize};
 
 /// A complete colour scheme for the shell.
@@ -67,6 +68,52 @@ pub struct Palette {
     pub on_accent: Rgba,
     /// Whether this is a dark scheme.
     pub is_dark: bool,
+}
+
+impl Palette {
+    /// The palette a shared-format theme describes, or `None` when a
+    /// colour is not `#RRGGBB` (validation reports that properly; the
+    /// painter just refuses to guess).
+    pub fn from_custom(theme: &CustomTheme) -> Option<Palette> {
+        let color = |role: &str| {
+            let (r, g, b) = parse_hex_color(theme.colors.get(role)?)?;
+            Some(gpui::rgb(
+                (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b),
+            ))
+        };
+        Some(Palette {
+            app_bg: color("app_bg")?,
+            panel_bg: color("panel_bg")?,
+            bar_bg: color("bar_bg")?,
+            card_bg: color("card_bg")?,
+            card_active_bg: color("card_active_bg")?,
+            border: color("border")?,
+            text: color("text")?,
+            text_muted: color("text_muted")?,
+            text_faint: color("text_faint")?,
+            accent: color("accent")?,
+            tag_bg: color("tag_bg")?,
+            tag_text: color("tag_text")?,
+            button_bg: color("button_bg")?,
+            button_hover_bg: color("button_hover_bg")?,
+            code_bg: color("code_bg")?,
+            logo_stroke: color("logo_stroke")?,
+            logo_badge_bg: color("logo_badge_bg")?,
+            on_accent: color("on_accent")?,
+            is_dark: theme.is_dark,
+        })
+    }
+}
+
+/// A palette colour back in `#RRGGBB` form.
+pub fn rgba_hex(color: Rgba) -> String {
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!(
+        "#{:02X}{:02X}{:02X}",
+        channel(color.r),
+        channel(color.g),
+        channel(color.b)
+    )
 }
 
 /// The schemes the user can choose between.
@@ -128,6 +175,12 @@ impl ThemeId {
             ThemeId::Parchment => "parchment",
             ThemeId::Ink => "ink",
         }
+    }
+
+    /// This scheme in the shared theme format (docs/THEMES.md) — the
+    /// same values the headless model ships, so export is a copy.
+    pub fn custom_theme(self) -> CustomTheme {
+        scholara_models::builtin_theme(self.label()).expect("builtin scheme is in the model")
     }
 
     /// Read a name back, falling back to the default scheme.
@@ -222,10 +275,12 @@ fn ink() -> Palette {
     }
 }
 
-/// The scheme and its colours, as they are right now.
-#[derive(Clone, Copy, Debug)]
+/// The scheme and its colours, as they are right now: a built-in, or a
+/// custom theme by name.
+#[derive(Clone, Debug)]
 struct Active {
-    id: ThemeId,
+    name: String,
+    builtin: Option<ThemeId>,
     palette: Palette,
 }
 
@@ -238,17 +293,28 @@ fn slot() -> &'static RwLock<Active> {
     static SLOT: OnceLock<RwLock<Active>> = OnceLock::new();
     SLOT.get_or_init(|| {
         RwLock::new(Active {
-            id: ThemeId::default(),
+            name: ThemeId::default().label().to_owned(),
+            builtin: Some(ThemeId::default()),
             palette: ThemeId::default().palette(),
         })
     })
 }
 
-/// The scheme that is active right now.
-pub fn active_theme() -> ThemeId {
+/// The built-in scheme that is active right now, when one is. `None`
+/// while a custom theme is active.
+pub fn active_theme() -> Option<ThemeId> {
     // A poisoned lock only means a previous thread panicked while changing
     // the theme; the colours are still perfectly usable.
-    slot().read().unwrap_or_else(|e| e.into_inner()).id
+    slot().read().unwrap_or_else(|e| e.into_inner()).builtin
+}
+
+/// The name of the scheme that is active right now, built-in or custom.
+pub fn active_theme_name() -> String {
+    slot()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .name
+        .clone()
 }
 
 /// The colours that are active right now.
@@ -262,8 +328,23 @@ pub fn active_palette() -> Palette {
 /// is responsible for persisting the choice (see [`crate::settings`]).
 pub fn set_active_theme(id: ThemeId) {
     let mut guard = slot().write().unwrap_or_else(|e| e.into_inner());
-    guard.id = id;
+    guard.name = id.label().to_owned();
+    guard.builtin = Some(id);
     guard.palette = id.palette();
+}
+
+/// Switch to a custom scheme. The caller persists the choice; this only
+/// repaints. Returns `false` (and changes nothing) when a colour is not
+/// valid hex.
+pub fn set_active_custom_theme(theme: &CustomTheme) -> bool {
+    let Some(palette) = Palette::from_custom(theme) else {
+        return false;
+    };
+    let mut guard = slot().write().unwrap_or_else(|e| e.into_inner());
+    guard.name = theme.name.clone();
+    guard.builtin = None;
+    guard.palette = palette;
+    true
 }
 
 /// The scheme a component library should use for the active one.
@@ -271,7 +352,7 @@ pub fn set_active_theme(id: ThemeId) {
 /// The component library draws its own widgets (inputs, buttons) from its
 /// own theme, so it has to follow the shell's light/dark choice.
 pub fn component_theme_mode() -> gpui_component::theme::ThemeMode {
-    if active_theme().is_dark() {
+    if active_palette().is_dark {
         gpui_component::theme::ThemeMode::Dark
     } else {
         gpui_component::theme::ThemeMode::Light
@@ -313,6 +394,45 @@ mod tests {
             ThemeId::Parchment.palette().logo_stroke,
             gpui::rgb(0x1f2937)
         );
+    }
+
+    #[test]
+    fn gpui_palettes_match_the_shared_theme_model() {
+        // The headless model is what the CLI exports and mobile shells
+        // read; the GPUI palettes are what the desktop paints. They
+        // must never drift apart.
+        for id in ThemeId::ALL {
+            let shared = id.custom_theme();
+            assert_eq!(shared.name, id.label());
+            assert_eq!(shared.is_dark, id.is_dark());
+            let palette = id.palette();
+            for (role, hex) in shared.colors.iter() {
+                let painted = match role {
+                    "app_bg" => palette.app_bg,
+                    "panel_bg" => palette.panel_bg,
+                    "bar_bg" => palette.bar_bg,
+                    "card_bg" => palette.card_bg,
+                    "card_active_bg" => palette.card_active_bg,
+                    "border" => palette.border,
+                    "text" => palette.text,
+                    "text_muted" => palette.text_muted,
+                    "text_faint" => palette.text_faint,
+                    "accent" => palette.accent,
+                    "tag_bg" => palette.tag_bg,
+                    "tag_text" => palette.tag_text,
+                    "button_bg" => palette.button_bg,
+                    "button_hover_bg" => palette.button_hover_bg,
+                    "code_bg" => palette.code_bg,
+                    "logo_stroke" => palette.logo_stroke,
+                    "logo_badge_bg" => palette.logo_badge_bg,
+                    "on_accent" => palette.on_accent,
+                    other => panic!("unknown role {other}"),
+                };
+                assert_eq!(rgba_hex(painted), hex, "{} {role}", id.label());
+            }
+            // And back: the shared format paints the same palette.
+            assert_eq!(Palette::from_custom(&shared), Some(palette));
+        }
     }
 
     #[test]

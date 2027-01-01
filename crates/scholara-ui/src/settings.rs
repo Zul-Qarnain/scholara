@@ -10,13 +10,27 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use scholara_models::CustomTheme;
+
 use crate::theme::ThemeId;
 
 /// The settings the app keeps for the user.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
-    /// The active colour scheme.
+    /// The last chosen built-in scheme: the active one, unless
+    /// `active_custom_theme` names a custom theme. Kept as the fallback
+    /// so older builds still find a valid built-in in this file.
+    /// Defaulted: a settings file first created by `scholara theme
+    /// import` has custom themes and no built-in choice yet, and that
+    /// must not make the whole file unreadable.
+    #[serde(default)]
     pub theme: ThemeId,
+    /// The user's own colour schemes (docs/THEMES.md).
+    #[serde(default, deserialize_with = "de_custom_themes")]
+    pub custom_themes: Vec<CustomTheme>,
+    /// The custom theme in use, when one is. Absent = built-in active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_custom_theme: Option<String>,
     /// The group this library belongs to. Remembered on the device, never in
     /// the library: a preference is not library data.
     #[serde(default)]
@@ -24,6 +38,41 @@ pub struct Settings {
     /// Update-check preferences: also device-local, never synced.
     #[serde(default)]
     pub updates: UpdateSettings,
+}
+
+/// Custom themes, tolerantly: an entry that does not parse (hand-edited
+/// file, a theme from a newer build) is skipped instead of taking the
+/// whole settings file down with it.
+fn de_custom_themes<'de, D>(deserializer: D) -> Result<Vec<CustomTheme>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(entry).ok())
+        .collect())
+}
+
+impl Settings {
+    /// The custom theme in use, when one is selected and still exists
+    /// and valid.
+    pub fn active_custom(&self) -> Option<&CustomTheme> {
+        let active = self.active_custom_theme.as_deref()?;
+        self.custom_themes
+            .iter()
+            .find(|theme| theme.name.eq_ignore_ascii_case(active.trim()))
+            .filter(|theme| theme.validate_custom().is_ok())
+    }
+
+    /// The scheme to paint with: the active custom theme, else the
+    /// built-in, in the shared theme format either way.
+    pub fn resolved_theme(&self) -> CustomTheme {
+        match self.active_custom() {
+            Some(theme) => theme.clone(),
+            None => self.theme.custom_theme(),
+        }
+    }
 }
 
 /// Whether (and how) the app checks for a newer stable release.
@@ -152,39 +201,14 @@ impl SyncTransport {
 
 /// The file the settings live in.
 ///
-/// `$XDG_CONFIG_HOME/scholara/settings.json` when that variable is set
-/// (honoured on every platform so tests can isolate the settings); otherwise
-/// `%APPDATA%\scholara\settings.json` on Windows,
-/// `~/Library/Application Support/scholara/settings.json` on macOS, and
-/// `~/.config/scholara/settings.json` on Linux and the BSDs.
+/// The path rule lives in `scholara-core::settings_file`, shared with
+/// the CLI: `$XDG_CONFIG_HOME/scholara/settings.json` when that
+/// variable is set (honoured on every platform so tests can isolate
+/// the settings); otherwise `%APPDATA%\scholara\settings.json` on
+/// Windows, `~/Library/Application Support/scholara/settings.json` on
+/// macOS, and `~/.config/scholara/settings.json` on Linux and the BSDs.
 pub fn config_path() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        return xdg.join("scholara").join("settings.json");
-    }
-    #[cfg(windows)]
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(|home| PathBuf::from(home).join("AppData").join("Roaming"))
-        })
-        .unwrap_or_else(|| PathBuf::from("."));
-    #[cfg(target_os = "macos")]
-    let base = std::env::var_os("HOME")
-        .map(|home| {
-            PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-        })
-        .unwrap_or_else(|| PathBuf::from("."));
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let base = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".config"))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("scholara").join("settings.json")
+    scholara_core::settings_file::settings_path()
 }
 
 /// Where pre-alpha.6 builds put the settings on every platform:
@@ -234,15 +258,24 @@ pub fn load() -> Settings {
 }
 
 /// Write the settings back to disk.
+///
+/// The typed fields are merged into the existing JSON document, so keys
+/// this build does not know (written by the CLI or a newer shell) are
+/// preserved exactly instead of being dropped on the next save.
 pub fn save(settings: &Settings) -> Result<(), String> {
     let path = config_path();
-    if let Some(parent) = path.parent()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        return Err(format!("could not create {}: {e}", parent.display()));
+    let mut document = scholara_core::settings_file::load_settings_value(&path)
+        .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+    let typed = serde_json::to_value(settings).map_err(|e| e.to_string())?;
+    if let (Some(document), Some(typed)) = (document.as_object_mut(), typed.as_object()) {
+        for (key, value) in typed {
+            document.insert(key.clone(), value.clone());
+        }
+        if settings.active_custom_theme.is_none() {
+            document.remove("active_custom_theme");
+        }
     }
-    let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("could not write {}: {e}", path.display()))
+    scholara_core::settings_file::save_settings_value(&path, &document).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -270,6 +303,7 @@ mod tests {
                 auto_install: true,
                 dismissed_version: "v0.1.0".into(),
             },
+            ..Default::default()
         };
         let text = serde_json::to_string(&settings).expect("settings serialise");
         let back: Settings = serde_json::from_str(&text).expect("settings parse");
@@ -306,6 +340,61 @@ mod tests {
         assert_eq!(settings.updates, UpdateSettings::default());
         assert!(settings.updates.check);
         assert!(!settings.updates.auto_install);
+    }
+
+    #[test]
+    fn custom_themes_round_trip_and_resolve() {
+        let mut custom = ThemeId::Ink.custom_theme();
+        custom.name = "Example".into();
+        let settings = Settings {
+            theme: ThemeId::Midnight,
+            custom_themes: vec![custom.clone()],
+            active_custom_theme: Some("Example".into()),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&settings).expect("serialise");
+        assert!(text.contains(r#""custom_themes""#), "got: {text}");
+        assert!(
+            text.contains(r#""active_custom_theme":"Example""#),
+            "got: {text}"
+        );
+        let back: Settings = serde_json::from_str(&text).expect("parse");
+        assert_eq!(settings, back);
+        assert_eq!(back.resolved_theme().name, "Example");
+        // A dangling active name falls back to the built-in.
+        let dangling = Settings {
+            active_custom_theme: Some("Gone".into()),
+            ..back.clone()
+        };
+        assert_eq!(dangling.resolved_theme().name, "Midnight");
+        // One broken entry does not take the file down.
+        let tolerant: Settings =
+            serde_json::from_str(r#"{"theme":"ink","custom_themes":[{"bogus":true}]}"#)
+                .expect("tolerant parse");
+        assert_eq!(tolerant.theme, ThemeId::Ink);
+        assert!(tolerant.custom_themes.is_empty());
+    }
+
+    #[test]
+    fn a_cli_created_settings_file_without_a_builtin_still_loads() {
+        // `scholara theme import` + `apply` on a fresh machine writes
+        // custom_themes + active_custom_theme and no `theme` key. The
+        // desktop must read that, not fall back to defaults (which the
+        // startup save would then write over the custom themes).
+        let custom = scholara_models::builtin_theme("Midnight").expect("builtin");
+        let mut custom = custom;
+        custom.name = "Smoke Violet".into();
+        let text = serde_json::json!({
+            "custom_themes": [custom],
+            "active_custom_theme": "Smoke Violet",
+        })
+        .to_string();
+        let settings: Settings = serde_json::from_str(&text).expect("cli file parses");
+        assert_eq!(settings.theme, ThemeId::default());
+        assert_eq!(
+            settings.active_custom().map(|theme| theme.name.as_str()),
+            Some("Smoke Violet")
+        );
     }
 
     #[test]

@@ -247,6 +247,16 @@ pub fn list_themes(path: &Path) -> Result<Vec<ThemeListEntry>, SettingsError> {
     Ok(entries)
 }
 
+/// Make sure the document names a built-in fallback scheme. A settings
+/// file first created by a theme command otherwise has custom themes
+/// and no `theme` key, which older builds (and any reader that
+/// requires the key) cannot use as the fallback.
+fn ensure_theme_fallback(object: &mut serde_json::Map<String, Value>) {
+    object
+        .entry("theme".to_owned())
+        .or_insert_with(|| Value::String(BUILTIN_THEME_IDS[0].to_owned()));
+}
+
 /// Pick a theme by name (built-in display name or id, or a custom name;
 /// any case) and persist the choice. Returns the applied display name.
 pub fn apply_theme(path: &Path, name: &str) -> Result<String, SettingsError> {
@@ -269,6 +279,7 @@ pub fn apply_theme(path: &Path, name: &str) -> Result<String, SettingsError> {
         .find(|theme| theme.name.eq_ignore_ascii_case(name.trim()))
         .ok_or_else(|| SettingsError::UnknownTheme(name.trim().to_owned()))?;
     custom.validate_custom()?;
+    ensure_theme_fallback(object_mut(&mut value));
     object_mut(&mut value).insert(
         "active_custom_theme".into(),
         Value::String(custom.name.clone()),
@@ -288,6 +299,7 @@ pub fn upsert_custom_theme(
     let theme = theme.normalized();
     let mut value = load_settings_value(path)?;
     let object = object_mut(&mut value);
+    ensure_theme_fallback(object);
     let entries = object
         .entry("custom_themes")
         .or_insert_with(|| Value::Array(Vec::new()));
@@ -391,6 +403,19 @@ mod tests {
         theme.name = name.into();
         theme.colors.accent = "#ff8800".into();
         theme
+    }
+
+    #[test]
+    fn importing_into_a_missing_file_writes_a_builtin_fallback() {
+        // A fresh machine: the first settings file comes from
+        // `scholara theme import`. It must still name a built-in
+        // fallback scheme for readers that require the `theme` key.
+        let (_dir, path) = temp_settings();
+        import_custom_theme(&path, &example("Sunset")).expect("import");
+        apply_theme(&path, "Sunset").expect("apply");
+        let value = load_settings_value(&path).expect("read back");
+        assert_eq!(value["theme"], "midnight");
+        assert_eq!(value["active_custom_theme"], "Sunset");
     }
 
     #[test]

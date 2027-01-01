@@ -22,22 +22,23 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{
     Context, Div, Entity, Focusable, FontWeight, ImageSource, KeyBinding, Render, RenderImage,
-    SharedString, Subscription, Task, Window, div, img, px,
+    SharedString, Stateful, Subscription, Task, Window, div, img, px,
 };
-use gpui_component::Icon;
 use gpui_component::IndexPath;
 use gpui_component::clipboard::Clipboard;
+use gpui_component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::tooltip::Tooltip;
+use gpui_component::{Icon, Sizable};
 
 use scholara_models::{
-    AddIdentifierOutcome, AddPdfOutcome, Annotation, Attachment, Collection, Creator,
+    AddIdentifierOutcome, AddPdfOutcome, Annotation, Attachment, Collection, Creator, CustomTheme,
     DuplicateGroup, Feed, FullTextHit, ImportReport, Item, ItemFilter, ItemMetadataPatch, ItemSort,
     ItemSummary, ItemType, Note, PdfStatus, SavedSearch, SavedSearchSummary, SearchCondition,
-    SearchField, SearchMatchMode, SearchOperator, SidebarCounts, TagOutcome,
+    SearchField, SearchMatchMode, SearchOperator, SidebarCounts, THEME_ROLES, TagOutcome,
 };
 
 use crate::library::LibraryStore;
@@ -190,6 +191,8 @@ enum PaletteAction {
     Settings,
     /// Switch to one of the schemes.
     Theme(ThemeId),
+    /// Switch to a custom scheme by name.
+    CustomTheme(String),
 }
 
 /// The orderings the library list can be shown in.
@@ -401,8 +404,47 @@ pub struct ScholaraApp {
     inspector_tags_expanded: bool,
     /// Sidebar tags past the cap are shown (issue #16).
     sidebar_tags_expanded: bool,
-    /// The colour scheme the user picked.
+    /// The last chosen built-in scheme (the fallback under a custom one).
     theme: ThemeId,
+    /// The user's custom schemes, as last loaded/saved.
+    custom_themes: Vec<CustomTheme>,
+    /// The custom scheme in use, when one is.
+    active_custom_theme: Option<String>,
+    /// The custom theme being edited in Settings, previewed live.
+    /// `None` = the editor is closed.
+    theme_draft: Option<CustomTheme>,
+    /// The stored name the draft came from (`None` = a new theme).
+    theme_draft_original: Option<String>,
+    /// The editor's name field.
+    theme_name_input: Entity<InputState>,
+    /// The editor's hex fields, one per role in `THEME_ROLES` order.
+    theme_hex_inputs: Vec<Entity<InputState>>,
+    /// The editor's colour pickers, one per role in `THEME_ROLES` order.
+    theme_pickers: Vec<Entity<ColorPickerState>>,
+    /// Editor input subscriptions, kept alive for the app's lifetime.
+    _theme_subscriptions: Vec<Subscription>,
+    /// A draft whose values still have to be pushed into the editor
+    /// inputs (`set_value` needs the window only `render` has).
+    pending_theme_inputs: Option<CustomTheme>,
+    /// The last editor/import/export failure, shown in Settings.
+    theme_error: Option<String>,
+    /// Theme import/export path field (path input, like the other
+    /// file dialogs in this app).
+    theme_io_path: Entity<InputState>,
+    /// Backup/restore archive path field.
+    backup_path: Entity<InputState>,
+    /// The last backup/restore outcome, shown in Settings.
+    backup_status: Option<String>,
+    /// Restore was clicked once and waits for its confirmation click.
+    backup_restore_armed: bool,
+    /// The in-flight backup/restore.
+    backup_task: Option<Task<()>>,
+    /// Papers ticked in the library list for multi-delete.
+    checked_ids: Vec<String>,
+    /// Papers just moved to the trash, offered Undo in the status line.
+    undo_trash_ids: Vec<String>,
+    /// The papers a multi-delete confirmation is about: ids and titles.
+    delete_many_targets: Option<Vec<(String, String)>>,
     /// The Scholara mark, drawn in the theme's colour.
     logo: Arc<RenderImage>,
     /// The collection form: the name of the collection.
@@ -586,6 +628,19 @@ impl ScholaraApp {
         // The command palette keeps its own query, highlight and scroll
         // state; the shell only tells it what the rows are.
         let command_state = cx.new(|cx| CommandState::new(window, cx));
+        let theme_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Theme name"));
+        let theme_hex_inputs: Vec<Entity<InputState>> = THEME_ROLES
+            .iter()
+            .map(|_| cx.new(|cx| InputState::new(window, cx).placeholder("#RRGGBB")))
+            .collect();
+        let theme_pickers: Vec<Entity<ColorPickerState>> = THEME_ROLES
+            .iter()
+            .map(|_| cx.new(|cx| ColorPickerState::new(window, cx)))
+            .collect();
+        let theme_io_path =
+            cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/theme.json"));
+        let backup_path =
+            cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/scholara-backup.zip"));
         let feed_name = cx.new(|cx| InputState::new(window, cx).placeholder("Feed name"));
         let feed_url =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://example.org/feed.xml"));
@@ -689,6 +744,24 @@ impl ScholaraApp {
             inspector_tags_expanded: false,
             sidebar_tags_expanded: false,
             theme: ThemeId::default(),
+            custom_themes: Vec::new(),
+            active_custom_theme: None,
+            theme_draft: None,
+            theme_draft_original: None,
+            theme_name_input,
+            theme_hex_inputs,
+            theme_pickers,
+            _theme_subscriptions: Vec::new(),
+            pending_theme_inputs: None,
+            theme_error: None,
+            theme_io_path,
+            backup_path,
+            backup_status: None,
+            backup_restore_armed: false,
+            backup_task: None,
+            checked_ids: Vec::new(),
+            undo_trash_ids: Vec::new(),
+            delete_many_targets: None,
             logo: logo::render(palette::logo_stroke()),
             collection_name,
             collection_mode: None,
@@ -754,7 +827,14 @@ impl ScholaraApp {
         // The theme the user picked last time. It is applied before the
         // first frame, so the window never flashes the wrong colours.
         let saved = settings::load();
-        app.apply_theme(saved.theme, cx);
+        app.theme = saved.theme;
+        app.custom_themes = saved.custom_themes.clone();
+        match saved.active_custom().cloned() {
+            Some(custom) => {
+                app.apply_custom_theme(&custom, cx);
+            }
+            None => app.apply_theme(saved.theme, cx),
+        }
         // The group this library belongs to, if the user set one up before.
         app.pending_group = Some(saved.group.clone());
         if let Err(e) = settings::save(&saved) {
@@ -782,6 +862,49 @@ impl ScholaraApp {
         });
 
         app._search_subscription = Some(subscription);
+
+        // The custom-theme editor: name, hex fields and colour pickers
+        // all edit the draft and preview it live (persisted only on
+        // Save). Subscriptions live as long as the app.
+        let mut theme_subscriptions = Vec::new();
+        theme_subscriptions.push(cx.subscribe(&app.theme_name_input, |this, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                let value = this
+                    .theme_name_input
+                    .read_with(cx, |state, _| state.value().to_string());
+                if let Some(draft) = &mut this.theme_draft {
+                    draft.name = value;
+                }
+                cx.notify();
+            }
+        }));
+        for (index, role) in THEME_ROLES.iter().enumerate() {
+            let role = *role;
+            let hex_input = app.theme_hex_inputs[index].clone();
+            theme_subscriptions.push(cx.subscribe_in(
+                &hex_input,
+                window,
+                move |this, input, event, window, cx| {
+                    if !matches!(event, InputEvent::Change) {
+                        return;
+                    }
+                    let value = input.read(cx).value().to_string();
+                    this.theme_draft_color_changed(role, &value, window, cx);
+                },
+            ));
+            let picker = app.theme_pickers[index].clone();
+            theme_subscriptions.push(cx.subscribe_in(
+                &picker,
+                window,
+                move |this, _, event, window, cx| {
+                    if let ColorPickerEvent::Change(Some(color)) = event {
+                        let hex = theme::rgba_hex(gpui::Rgba::from(*color));
+                        this.theme_draft_color_changed(role, &hex, window, cx);
+                    }
+                },
+            ));
+        }
+        app._theme_subscriptions = theme_subscriptions;
         if let Some(path) = app.pdf_path.clone() {
             app.open_pdf(path, cx);
         }
@@ -808,6 +931,24 @@ impl ScholaraApp {
     fn apply_theme(&mut self, id: ThemeId, cx: &mut Context<Self>) {
         theme::set_active_theme(id);
         self.theme = id;
+        self.active_custom_theme = None;
+        self.refresh_theme_chrome(cx);
+    }
+
+    /// Switch the shell to a custom scheme (live preview and the real
+    /// thing share this path; persisting is the caller's job).
+    fn apply_custom_theme(&mut self, custom: &CustomTheme, cx: &mut Context<Self>) -> bool {
+        if !theme::set_active_custom_theme(custom) {
+            return false;
+        }
+        self.active_custom_theme = Some(custom.name.clone());
+        self.refresh_theme_chrome(cx);
+        true
+    }
+
+    /// Repaint the parts that cache the scheme: the component library's
+    /// light/dark mode and the brand mark.
+    fn refresh_theme_chrome(&mut self, cx: &mut Context<Self>) {
         // The component library draws its own widgets (inputs, buttons)
         // from its own theme, so it has to follow the shell's light/dark
         // choice.
@@ -817,12 +958,34 @@ impl ScholaraApp {
         cx.notify();
     }
 
-    /// Pick a scheme and remember it.
-    fn choose_theme(&mut self, id: ThemeId, cx: &mut Context<Self>) {
-        self.apply_theme(id, cx);
+    /// The scheme currently in use, in the shared format.
+    fn resolved_theme(&self) -> CustomTheme {
+        if let Some(name) = &self.active_custom_theme
+            && let Some(custom) = self
+                .custom_themes
+                .iter()
+                .find(|theme| theme.name.eq_ignore_ascii_case(name))
+        {
+            return custom.clone();
+        }
+        self.theme.custom_theme()
+    }
+
+    /// Persist the theme state (built-in fallback, custom list, active
+    /// custom) into settings.json, preserving everything else in it.
+    fn persist_theme_state(&mut self) -> Result<(), String> {
         let mut saved = settings::load();
-        saved.theme = id;
-        match settings::save(&saved) {
+        saved.theme = self.theme;
+        saved.custom_themes = self.custom_themes.clone();
+        saved.active_custom_theme = self.active_custom_theme.clone();
+        settings::save(&saved)
+    }
+
+    /// Pick a built-in scheme and remember it.
+    fn choose_theme(&mut self, id: ThemeId, cx: &mut Context<Self>) {
+        self.theme_draft = None;
+        self.apply_theme(id, cx);
+        match self.persist_theme_state() {
             Ok(()) => {
                 self.status_message = format!("Theme: {}", id.label());
             }
@@ -830,6 +993,461 @@ impl ScholaraApp {
                 self.status_message = format!("Theme changed, but it could not be saved: {e}");
             }
         }
+        cx.notify();
+    }
+
+    /// Pick a custom scheme and remember it.
+    fn choose_custom_theme(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(custom) = self
+            .custom_themes
+            .iter()
+            .find(|theme| theme.name.eq_ignore_ascii_case(name))
+            .cloned()
+        else {
+            self.theme_error = Some(format!("No custom theme named {name:?}"));
+            cx.notify();
+            return;
+        };
+        self.theme_draft = None;
+        if !self.apply_custom_theme(&custom, cx) {
+            self.theme_error = Some(format!(
+                "Theme {:?} has an invalid colour and cannot be applied",
+                custom.name
+            ));
+            cx.notify();
+            return;
+        }
+        match self.persist_theme_state() {
+            Ok(()) => {
+                self.status_message = format!("Theme: {}", custom.name);
+                self.theme_error = None;
+            }
+            Err(e) => {
+                self.status_message = format!("Theme changed, but it could not be saved: {e}");
+            }
+        }
+        cx.notify();
+    }
+
+    /// Open the editor on a fresh theme seeded from the active scheme.
+    fn open_new_theme(&mut self, cx: &mut Context<Self>) {
+        let mut draft = self.resolved_theme();
+        draft.name = "My theme".into();
+        // A name that does not collide, so Save works first try.
+        let mut suffix = 2;
+        while self
+            .custom_themes
+            .iter()
+            .any(|theme| theme.name.eq_ignore_ascii_case(&draft.name))
+        {
+            draft.name = format!("My theme {suffix}");
+            suffix += 1;
+        }
+        self.theme_draft_original = None;
+        self.theme_error = None;
+        self.pending_theme_inputs = Some(draft.clone());
+        self.theme_draft = Some(draft);
+        cx.notify();
+    }
+
+    /// Open the editor on a stored custom theme, previewing it live.
+    fn open_edit_theme(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(draft) = self
+            .custom_themes
+            .iter()
+            .find(|theme| theme.name.eq_ignore_ascii_case(name))
+            .cloned()
+        else {
+            return;
+        };
+        self.theme_draft_original = Some(draft.name.clone());
+        self.theme_error = None;
+        self.pending_theme_inputs = Some(draft.clone());
+        self.apply_custom_theme(&draft, cx);
+        self.theme_draft = Some(draft);
+        cx.notify();
+    }
+
+    /// Close the editor without saving; the persisted scheme repaints,
+    /// undoing the live preview.
+    fn cancel_theme_edit(&mut self, cx: &mut Context<Self>) {
+        self.theme_draft = None;
+        self.theme_draft_original = None;
+        self.theme_error = None;
+        let saved = settings::load();
+        self.theme = saved.theme;
+        self.custom_themes = saved.custom_themes.clone();
+        match saved.active_custom().cloned() {
+            Some(custom) => {
+                self.apply_custom_theme(&custom, cx);
+            }
+            None => self.apply_theme(saved.theme, cx),
+        }
+        cx.notify();
+    }
+
+    /// One editor colour changed (hex field or picker): update the
+    /// draft, sync the other control, preview live. Invalid hex keeps
+    /// the last good preview and waits for Save to complain properly.
+    fn theme_draft_color_changed(
+        &mut self,
+        role: &'static str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = &mut self.theme_draft else {
+            return;
+        };
+        draft.colors.set(role, value.trim().to_owned());
+        let draft = draft.clone();
+        // Sync hex field and picker to the same value. `set_value`
+        // emits no change event, so this cannot feed back.
+        if let Some(index) = THEME_ROLES.iter().position(|r| *r == role) {
+            let hex_input = self.theme_hex_inputs[index].clone();
+            let current = hex_input.read_with(cx, |state, _| state.value().to_string());
+            if current != value {
+                let value = value.to_owned();
+                hex_input.update(cx, |state, cx| state.set_value(value, window, cx));
+            }
+            if let Some(palette) = theme::Palette::from_custom(&draft) {
+                let color = match role {
+                    "app_bg" => palette.app_bg,
+                    "panel_bg" => palette.panel_bg,
+                    "bar_bg" => palette.bar_bg,
+                    "card_bg" => palette.card_bg,
+                    "card_active_bg" => palette.card_active_bg,
+                    "border" => palette.border,
+                    "text" => palette.text,
+                    "text_muted" => palette.text_muted,
+                    "text_faint" => palette.text_faint,
+                    "accent" => palette.accent,
+                    "tag_bg" => palette.tag_bg,
+                    "tag_text" => palette.tag_text,
+                    "button_bg" => palette.button_bg,
+                    "button_hover_bg" => palette.button_hover_bg,
+                    "code_bg" => palette.code_bg,
+                    "logo_stroke" => palette.logo_stroke,
+                    "logo_badge_bg" => palette.logo_badge_bg,
+                    _ => palette.on_accent,
+                };
+                let picker = self.theme_pickers[index].clone();
+                picker.update(cx, |state, cx| {
+                    state.set_value(gpui::Hsla::from(color), window, cx);
+                });
+            }
+        }
+        // Live preview: paint the draft, persist nothing yet.
+        if draft.validate().is_ok() {
+            theme::set_active_custom_theme(&draft);
+            self.refresh_theme_chrome(cx);
+        }
+        cx.notify();
+    }
+
+    /// Save the draft as a custom theme and make it active.
+    fn save_theme_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(mut draft) = self.theme_draft.clone() else {
+            return;
+        };
+        draft.name = self
+            .theme_name_input
+            .read_with(cx, |state, _| state.value().to_string());
+        if let Err(e) = draft.validate_custom() {
+            self.theme_error = Some(e.to_string());
+            cx.notify();
+            return;
+        }
+        let draft = draft.normalized();
+        let original = self.theme_draft_original.clone();
+        if self.custom_themes.iter().any(|theme| {
+            theme.name.eq_ignore_ascii_case(&draft.name)
+                && !original
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&theme.name))
+        }) {
+            self.theme_error = Some(format!(
+                "A custom theme named {:?} already exists",
+                draft.name
+            ));
+            cx.notify();
+            return;
+        }
+        match original.as_deref().and_then(|name| {
+            self.custom_themes
+                .iter()
+                .position(|theme| theme.name.eq_ignore_ascii_case(name))
+        }) {
+            Some(index) => self.custom_themes[index] = draft.clone(),
+            None => self.custom_themes.push(draft.clone()),
+        }
+        self.theme_draft = None;
+        self.theme_draft_original = None;
+        self.theme_error = None;
+        self.apply_custom_theme(&draft, cx);
+        match self.persist_theme_state() {
+            Ok(()) => {
+                self.status_message = format!("Theme saved: {}", draft.name);
+            }
+            Err(e) => {
+                self.theme_error = Some(format!("Theme could not be saved: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Delete a custom theme; the active one falls back to the built-in.
+    fn delete_custom_theme(&mut self, name: &str, cx: &mut Context<Self>) {
+        let was_active = self
+            .active_custom_theme
+            .as_deref()
+            .is_some_and(|active| active.eq_ignore_ascii_case(name));
+        self.custom_themes
+            .retain(|theme| !theme.name.eq_ignore_ascii_case(name));
+        if self
+            .theme_draft_original
+            .as_deref()
+            .is_some_and(|original| original.eq_ignore_ascii_case(name))
+        {
+            self.theme_draft = None;
+            self.theme_draft_original = None;
+        }
+        if was_active {
+            let fallback = self.theme;
+            self.apply_theme(fallback, cx);
+        }
+        match self.persist_theme_state() {
+            Ok(()) => {
+                self.status_message = format!("Deleted theme {name:?}");
+                self.theme_error = None;
+            }
+            Err(e) => {
+                self.theme_error = Some(format!("Theme could not be deleted: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Export a theme (the draft when given, else a stored custom theme
+    /// or a built-in by name) to the path in the import/export field.
+    fn export_theme_file(&mut self, theme: &CustomTheme, cx: &mut Context<Self>) {
+        let path = self
+            .theme_io_path
+            .read_with(cx, |state, _| state.value().to_string());
+        let path = path.trim();
+        if path.is_empty() {
+            self.theme_error = Some("Give a file path to export the theme to.".into());
+            cx.notify();
+            return;
+        }
+        if let Err(e) = theme.validate() {
+            self.theme_error = Some(e.to_string());
+            cx.notify();
+            return;
+        }
+        let text = serde_json::to_string_pretty(&theme.normalized()).unwrap_or_default();
+        match std::fs::write(path, format!("{text}\n")) {
+            Ok(()) => {
+                self.theme_error = None;
+                self.status_message = format!("Exported theme {:?} to {path}", theme.name);
+            }
+            Err(e) => {
+                self.theme_error = Some(format!("Could not write {path}: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Import a theme JSON file from the import/export path field, store
+    /// it, and open it in the editor so it previews before applying.
+    fn import_theme_file(&mut self, cx: &mut Context<Self>) {
+        let path = self
+            .theme_io_path
+            .read_with(cx, |state, _| state.value().to_string());
+        let path = path.trim().to_owned();
+        if path.is_empty() {
+            self.theme_error = Some("Give a theme JSON file path to import.".into());
+            cx.notify();
+            return;
+        }
+        let imported = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Could not read {path}: {e}"))
+            .and_then(|text| {
+                serde_json::from_str::<CustomTheme>(&text)
+                    .map_err(|e| format!("{path} is not a theme file: {e}"))
+            })
+            .and_then(|theme| {
+                theme
+                    .validate_custom()
+                    .map(|()| theme.normalized())
+                    .map_err(|e| e.to_string())
+            });
+        let imported = match imported {
+            Ok(theme) => theme,
+            Err(e) => {
+                self.theme_error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let warnings: Vec<String> = imported
+            .contrast_warnings()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        match self
+            .custom_themes
+            .iter()
+            .position(|theme| theme.name.eq_ignore_ascii_case(&imported.name))
+        {
+            Some(index) => self.custom_themes[index] = imported.clone(),
+            None => self.custom_themes.push(imported.clone()),
+        }
+        if let Err(e) = self.persist_theme_state() {
+            self.theme_error = Some(format!("Imported theme could not be saved: {e}"));
+            cx.notify();
+            return;
+        }
+        self.theme_error = (!warnings.is_empty()).then(|| warnings.join("; "));
+        self.status_message = format!("Imported theme {:?}", imported.name);
+        self.open_edit_theme(&imported.name.clone(), cx);
+    }
+
+    /// The archive path from the backup field, absolute so the daemon
+    /// (whose working directory may differ) writes where the user said.
+    fn backup_archive_path(&self, cx: &mut Context<Self>) -> Option<PathBuf> {
+        let path = self
+            .backup_path
+            .read_with(cx, |state, _| state.value().to_string());
+        let path = path.trim();
+        if path.is_empty() {
+            return None;
+        }
+        Some(std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path)))
+    }
+
+    /// Back up now, through the daemon (the single writer snapshots
+    /// under its lock; docs/BACKUP.md).
+    fn backup_now(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.backup_archive_path(cx) else {
+            self.backup_status = Some("Give a backup file path first.".into());
+            cx.notify();
+            return;
+        };
+        self.backup_restore_armed = false;
+        self.backup_status = Some("Backing up…".into());
+        let socket = socket_path();
+        let settings = settings::config_path();
+        let task = cx.spawn(async move |this, cx| {
+            let result = daemon_request(
+                &socket,
+                "library.backup.create",
+                serde_json::json!({
+                    "path": path.to_string_lossy(),
+                    "settings_path": settings.to_string_lossy(),
+                }),
+            )
+            .await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
+                match result {
+                    Ok(report) => {
+                        let missing = report["missing_attachments"].as_array().map_or(0, Vec::len);
+                        this.backup_status = Some(format!(
+                            "Backed up to {} ({} attachments{})",
+                            report["path"].as_str().unwrap_or_default(),
+                            report["attachments_included"].as_u64().unwrap_or(0),
+                            if missing > 0 {
+                                format!(", {missing} attachment files not on this device")
+                            } else {
+                                String::new()
+                            }
+                        ));
+                        this.status_message = "Backup written".into();
+                    }
+                    Err(e) => {
+                        this.backup_status = Some(format!("Backup failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.backup_task = Some(task);
+        cx.notify();
+    }
+
+    /// Restore from the backup field's archive, through the daemon.
+    /// The first click arms it; the confirmation click (in Settings,
+    /// with the safety-copy note beside it) runs it.
+    fn restore_backup_now(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.backup_archive_path(cx) else {
+            self.backup_status = Some("Give a backup file path first.".into());
+            cx.notify();
+            return;
+        };
+        if !self.backup_restore_armed {
+            self.backup_restore_armed = true;
+            self.backup_status = Some(format!(
+                "Restore {}? The current library and settings are replaced; \
+                 timestamped safety copies are kept beside them.",
+                path.display()
+            ));
+            cx.notify();
+            return;
+        }
+        self.backup_restore_armed = false;
+        self.backup_status = Some("Restoring…".into());
+        let socket = socket_path();
+        let settings_path = settings::config_path();
+        let task = cx.spawn(async move |this, cx| {
+            let result = daemon_request(
+                &socket,
+                "library.backup.restore",
+                serde_json::json!({
+                    "path": path.to_string_lossy(),
+                    "settings_path": settings_path.to_string_lossy(),
+                }),
+            )
+            .await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
+                match result {
+                    Ok(report) => {
+                        // The library file was replaced: reopen the
+                        // read handle, drop selection state, and pick
+                        // up the restored settings/theme.
+                        if let Some(store) = &this.store {
+                            let _ = store.reopen();
+                        }
+                        this.selected = None;
+                        this.checked_ids.clear();
+                        this.undo_trash_ids.clear();
+                        let saved = settings::load();
+                        this.theme = saved.theme;
+                        this.custom_themes = saved.custom_themes.clone();
+                        this.theme_draft = None;
+                        match saved.active_custom().cloned() {
+                            Some(custom) => {
+                                this.apply_custom_theme(&custom, cx);
+                            }
+                            None => this.apply_theme(saved.theme, cx),
+                        }
+                        this.backup_status = Some(format!(
+                            "Restored backup from {}. Safety copy of the previous library: {}",
+                            report["created_at"].as_str().unwrap_or_default(),
+                            report["safety_db"]
+                                .as_str()
+                                .unwrap_or("(none — there was no library yet)")
+                        ));
+                        this.status_message = "Library restored from backup".into();
+                        this.reload(cx);
+                    }
+                    Err(e) => {
+                        this.backup_status = Some(format!("Restore failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.backup_task = Some(task);
         cx.notify();
     }
 
@@ -1024,6 +1642,7 @@ impl ScholaraApp {
         cx: &mut Context<Self>,
     ) {
         self.delete_target = Some((id, title));
+        self.delete_many_targets = None;
         self.delete_return_modal = return_modal;
         self.delete_error = None;
         self.modal = Some(Modal::DeletePaper);
@@ -1038,9 +1657,134 @@ impl ScholaraApp {
         self.confirm_delete_paper(item.id, item.title, None, cx);
     }
 
+    /// Tick or untick a paper in the library list.
+    fn toggle_checked(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(index) = self.checked_ids.iter().position(|checked| checked == &id) {
+            self.checked_ids.remove(index);
+        } else {
+            self.checked_ids.push(id);
+        }
+        cx.notify();
+    }
+
+    /// Ask before moving every ticked paper to the trash.
+    fn confirm_delete_checked(&mut self, cx: &mut Context<Self>) {
+        if self.checked_ids.is_empty() {
+            return;
+        }
+        let targets: Vec<(String, String)> = self
+            .checked_ids
+            .iter()
+            .map(|id| {
+                let title = self
+                    .items
+                    .iter()
+                    .find(|item| &item.id == id)
+                    .map(|item| item.title.clone())
+                    .unwrap_or_else(|| id.clone());
+                (id.clone(), title)
+            })
+            .collect();
+        self.delete_many_targets = Some(targets);
+        self.delete_target = None;
+        self.delete_return_modal = None;
+        self.delete_error = None;
+        self.modal = Some(Modal::DeletePaper);
+        cx.notify();
+    }
+
+    /// Move every paper the dialog is about to the trash, through the
+    /// daemon, and offer Undo in the status line afterwards.
+    fn submit_delete_many(&mut self, cx: &mut Context<Self>) {
+        let Some(targets) = self.delete_many_targets.clone() else {
+            return;
+        };
+        let ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
+        let socket = socket_path();
+        let task = cx.spawn(async move |this, cx| {
+            let result = delete_many_items(&socket, &ids).await;
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
+                Ok((deleted, failed)) => {
+                    let count = deleted.len();
+                    this.undo_trash_ids = deleted.clone();
+                    this.checked_ids
+                        .retain(|id| !deleted.iter().any(|done| done == id));
+                    if this
+                        .selected
+                        .as_ref()
+                        .is_some_and(|item| deleted.iter().any(|done| done == &item.id))
+                    {
+                        this.selected = None;
+                        this.notes.clear();
+                        this.annotations.clear();
+                        this.attachments.clear();
+                    }
+                    this.delete_many_targets = None;
+                    this.modal = None;
+                    this.status_message = if failed.is_empty() {
+                        format!(
+                            "Moved {count} paper{} to the trash — Undo restores them",
+                            if count == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        format!(
+                            "Moved {count} to the trash; {} could not be deleted",
+                            failed.len()
+                        )
+                    };
+                    this.reload(cx);
+                }
+                Err(e) => {
+                    this.delete_error = Some(format!("Could not delete: {e}"));
+                    cx.notify();
+                }
+            });
+        });
+        self.delete_task = Some(task);
+    }
+
+    /// Undo the last move-to-trash: restore those papers.
+    fn undo_trash(&mut self, cx: &mut Context<Self>) {
+        if self.undo_trash_ids.is_empty() {
+            return;
+        }
+        let ids = std::mem::take(&mut self.undo_trash_ids);
+        let count = ids.len();
+        let socket = socket_path();
+        let task = cx.spawn(async move |this, cx| {
+            let mut restored = 0;
+            let mut first_error = None;
+            for id in &ids {
+                match restore_item(&socket, id).await {
+                    Ok(()) => restored += 1,
+                    Err(e) => {
+                        if first_error.is_none() {
+                            first_error = Some(e);
+                        }
+                    }
+                }
+            }
+            let _ = this.update(cx, |this: &mut ScholaraApp, cx| {
+                this.status_message = match first_error {
+                    None => format!(
+                        "Restored {restored} paper{} from the trash",
+                        if restored == 1 { "" } else { "s" }
+                    ),
+                    Some(e) => format!("Restored {restored} of {count}; {e}"),
+                };
+                this.reload(cx);
+            });
+        });
+        self.trash_task = Some(task);
+    }
+
     /// Move the paper the dialog is about to the trash, through the
     /// daemon. The dialog stays open on failure.
     fn submit_delete_paper(&mut self, cx: &mut Context<Self>) {
+        if self.delete_many_targets.is_some() {
+            self.submit_delete_many(cx);
+            return;
+        }
         let Some((id, title)) = self.delete_target.clone() else {
             return;
         };
@@ -1049,7 +1793,10 @@ impl ScholaraApp {
             let result = delete_item(&socket, &id).await;
             let _ = this.update(cx, |this: &mut ScholaraApp, cx| match result {
                 Ok(()) => {
-                    this.status_message = format!("Moved “{title}” to the trash");
+                    this.status_message =
+                        format!("Moved “{title}” to the trash — Undo restores it");
+                    this.undo_trash_ids = vec![id.clone()];
+                    this.checked_ids.retain(|checked| checked != &id);
                     if this.selected.as_ref().is_some_and(|item| item.id == id) {
                         this.selected = None;
                         this.notes.clear();
@@ -1691,6 +2438,7 @@ impl ScholaraApp {
 
     /// Switch the library scope (All / Favorites / Unfiled / Trash).
     fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        self.checked_ids.clear();
         self.scope = scope.clone();
         self.workspace = Workspace::Library;
         self.filter.collection_id = None;
@@ -2382,6 +3130,46 @@ impl Render for ScholaraApp {
             // The password is session-only and is never restored.
         }
 
+        if let Some(draft) = self.pending_theme_inputs.take() {
+            let name = draft.name.clone();
+            self.theme_name_input
+                .update(cx, |state, cx| state.set_value(name, window, cx));
+            for (index, role) in THEME_ROLES.iter().enumerate() {
+                if let Some(hex) = draft.colors.get(role) {
+                    let hex = hex.to_owned();
+                    self.theme_hex_inputs[index]
+                        .update(cx, |state, cx| state.set_value(hex, window, cx));
+                }
+            }
+            if let Some(palette) = theme::Palette::from_custom(&draft) {
+                let colors = [
+                    palette.app_bg,
+                    palette.panel_bg,
+                    palette.bar_bg,
+                    palette.card_bg,
+                    palette.card_active_bg,
+                    palette.border,
+                    palette.text,
+                    palette.text_muted,
+                    palette.text_faint,
+                    palette.accent,
+                    palette.tag_bg,
+                    palette.tag_text,
+                    palette.button_bg,
+                    palette.button_hover_bg,
+                    palette.code_bg,
+                    palette.logo_stroke,
+                    palette.logo_badge_bg,
+                    palette.on_accent,
+                ];
+                for (picker, color) in self.theme_pickers.iter().zip(colors) {
+                    picker.update(cx, |state, cx| {
+                        state.set_value(gpui::Hsla::from(color), window, cx);
+                    });
+                }
+            }
+        }
+
         if let Some(body) = self.pending_note.take() {
             self.note_editor
                 .update(cx, |state, cx| state.set_value(body, window, cx));
@@ -2463,6 +3251,7 @@ impl ScholaraApp {
         search: Entity<InputState>,
         _cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let undo_entity = entity.clone();
         let version = env!("CARGO_PKG_VERSION");
         // The palette button owns its own handle, so its closure does not
         // take the entity the rest of the bar uses.
@@ -2538,7 +3327,9 @@ impl ScholaraApp {
                                             .truncate()
                                             .child(format!(
                                                 "v{version} · local-first · {}",
-                                                self.theme.label()
+                                                self.active_custom_theme.clone().unwrap_or_else(
+                                                    || { self.theme.label().to_owned() }
+                                                )
                                             )),
                                     ),
                             ),
@@ -2695,26 +3486,54 @@ impl ScholaraApp {
                             ),
                     ),
             )
-            .when(!self.status_message.is_empty(), |this| {
-                this.child(
-                    div()
-                        .h(px(24.))
-                        .w_full()
-                        .px(px(16.))
-                        .bg(palette::bar_bg())
-                        .border_t_1()
-                        .border_color(palette::border())
-                        .flex()
-                        .items_center()
-                        .text_size(px(11.))
-                        .text_color(palette::text_muted())
-                        // The strip is one line tall. A long message used to
-                        // wrap and print over the workspace below it.
-                        .min_w(px(0.))
-                        .truncate()
-                        .child(self.status_message.clone()),
-                )
-            })
+            .when(
+                !self.status_message.is_empty() || !self.undo_trash_ids.is_empty(),
+                |this| {
+                    let undo_entity = undo_entity.clone();
+                    let undo_count = self.undo_trash_ids.len();
+                    this.child(
+                        div()
+                            .h(px(24.))
+                            .w_full()
+                            .px(px(16.))
+                            .bg(palette::bar_bg())
+                            .border_t_1()
+                            .border_color(palette::border())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(palette::text_muted())
+                                    .child(self.status_message.clone()),
+                            )
+                            .when(undo_count > 0, |this| {
+                                this.child(
+                                    div()
+                                        .id("btn-undo-trash")
+                                        .flex_shrink_0()
+                                        .px(px(8.))
+                                        .rounded_sm()
+                                        .bg(palette::button_bg())
+                                        .hover(|style| style.bg(palette::button_hover_bg()))
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(palette::accent())
+                                        .cursor_pointer()
+                                        .child(format!("Undo ({undo_count})"))
+                                        .on_click(move |_, _window, cx| {
+                                            undo_entity.update(cx, |this, cx| this.undo_trash(cx));
+                                        }),
+                                )
+                            }),
+                    )
+                },
+            )
     }
 
     /// A flat, clickable button.
@@ -2983,7 +3802,7 @@ impl ScholaraApp {
         // The theme picker: every scheme with a swatch of its own colours.
         let mut theme_rows = div().flex().flex_col().gap(px(6.));
         for id in ThemeId::ALL {
-            let active = self.theme == id;
+            let active = self.active_custom_theme.is_none() && self.theme == id;
             let select_entity = entity.clone();
             let swatch = id.palette();
             theme_rows = theme_rows.child(
@@ -3271,6 +4090,8 @@ impl ScholaraApp {
                             .child("APPEARANCE"),
                     )
                     .child(theme_rows)
+                    .child(self.custom_themes_section(entity.clone()))
+                    .child(self.backup_section(entity.clone()))
                     .child(
                         div()
                             .text_size(px(10.))
@@ -3361,6 +4182,399 @@ impl ScholaraApp {
                             )),
                     ),
             )
+    }
+
+    /// A small labelled button for the Settings sections.
+    fn settings_button(
+        &self,
+        id: String,
+        label: &str,
+        entity: Entity<ScholaraApp>,
+        on_click: impl Fn(&mut ScholaraApp, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .h(px(28.))
+            .px(px(10.))
+            .rounded_md()
+            .flex_shrink_0()
+            .bg(palette::button_bg())
+            .hover(|style| style.bg(palette::button_hover_bg()))
+            .flex()
+            .items_center()
+            .text_size(px(11.))
+            .text_color(palette::text())
+            .cursor_pointer()
+            .child(label.to_owned())
+            .on_click(move |_, _window, cx| {
+                entity.update(cx, |this, cx| on_click(this, cx));
+            })
+    }
+
+    /// Settings → Appearance → Custom themes: the stored schemes, the
+    /// editor (name, dark flag, one hex field + colour picker + swatch
+    /// per role, live preview, contrast warnings), and import/export by
+    /// file path — the path-input pattern the other dialogs use.
+    fn custom_themes_section(&self, entity: Entity<ScholaraApp>) -> Div {
+        let mut section = div().flex().flex_col().gap(px(6.)).child(
+            div()
+                .text_size(px(10.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(palette::text_faint())
+                .mt(px(6.))
+                .child("CUSTOM THEMES"),
+        );
+
+        for custom in &self.custom_themes {
+            let active = self
+                .active_custom_theme
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&custom.name));
+            let swatch = theme::Palette::from_custom(custom);
+            let name = custom.name.clone();
+            let use_name = name.clone();
+            let edit_name = name.clone();
+            let export_theme = custom.clone();
+            let delete_name = name.clone();
+            section = section.child(
+                div()
+                    .id(format!("custom-theme-{name}"))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded_md()
+                    .bg(if active {
+                        palette::card_active_bg()
+                    } else {
+                        palette::card_bg()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette::accent()
+                    } else {
+                        palette::border()
+                    })
+                    .child(
+                        div().flex().flex_row().gap(px(2.)).children(
+                            swatch
+                                .map(|p| [p.app_bg, p.panel_bg, p.accent, p.logo_stroke])
+                                .unwrap_or([palette::card_bg(); 4])
+                                .into_iter()
+                                .map(|color| {
+                                    div()
+                                        .size(px(14.))
+                                        .rounded_sm()
+                                        .bg(color)
+                                        .border_1()
+                                        .border_color(palette::border())
+                                }),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(palette::text())
+                                    .truncate()
+                                    .child(name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(palette::text_muted())
+                                    .child(if custom.is_dark {
+                                        "Custom · dark"
+                                    } else {
+                                        "Custom · light"
+                                    }),
+                            ),
+                    )
+                    .child(self.settings_button(
+                        format!("btn-use-theme-{name}"),
+                        if active { "Active" } else { "Use" },
+                        entity.clone(),
+                        move |this, cx| this.choose_custom_theme(&use_name.clone(), cx),
+                    ))
+                    .child(self.settings_button(
+                        format!("btn-edit-theme-{name}"),
+                        "Edit",
+                        entity.clone(),
+                        move |this, cx| this.open_edit_theme(&edit_name.clone(), cx),
+                    ))
+                    .child(self.settings_button(
+                        format!("btn-export-theme-{name}"),
+                        "Export",
+                        entity.clone(),
+                        move |this, cx| {
+                            let theme = export_theme.clone();
+                            this.export_theme_file(&theme, cx);
+                        },
+                    ))
+                    .child(self.settings_button(
+                        format!("btn-delete-theme-{name}"),
+                        "Delete",
+                        entity.clone(),
+                        move |this, cx| this.delete_custom_theme(&delete_name.clone(), cx),
+                    )),
+            );
+        }
+
+        section = section.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(self.settings_button(
+                    "btn-new-theme".into(),
+                    "New theme",
+                    entity.clone(),
+                    |this, cx| this.open_new_theme(cx),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(Input::new(&self.theme_io_path).h(px(30.))),
+                )
+                .child(self.settings_button(
+                    "btn-import-theme".into(),
+                    "Import",
+                    entity.clone(),
+                    |this, cx| this.import_theme_file(cx),
+                )),
+        );
+
+        if let Some(draft) = &self.theme_draft {
+            let warnings = draft.contrast_warnings();
+            let mut editor = div()
+                .id("theme-editor")
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .p(px(10.))
+                .rounded_md()
+                .bg(palette::card_bg())
+                .border_1()
+                .border_color(palette::accent())
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette::text())
+                        .child(if self.theme_draft_original.is_some() {
+                            "Edit theme — previewing live, Save keeps it"
+                        } else {
+                            "New theme — previewing live, Save keeps it"
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(Input::new(&self.theme_name_input).h(px(30.))),
+                        )
+                        .child(self.settings_button(
+                            "btn-theme-dark-toggle".into(),
+                            if draft.is_dark { "Dark" } else { "Light" },
+                            entity.clone(),
+                            |this, cx| {
+                                if let Some(draft) = &mut this.theme_draft {
+                                    draft.is_dark = !draft.is_dark;
+                                    let draft = draft.clone();
+                                    theme::set_active_custom_theme(&draft);
+                                    this.refresh_theme_chrome(cx);
+                                }
+                                cx.notify();
+                            },
+                        )),
+                );
+            for (index, role) in THEME_ROLES.iter().enumerate() {
+                let hex = draft.colors.get(role).unwrap_or_default().to_owned();
+                let swatch =
+                    palette::parse_hex_color(&hex).unwrap_or_else(|| gpui::rgba(0x00000000));
+                editor = editor.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .w(px(118.))
+                                .flex_shrink_0()
+                                .text_size(px(11.))
+                                .text_color(palette::text_muted())
+                                .child(*role),
+                        )
+                        .child(
+                            div()
+                                .size(px(20.))
+                                .flex_shrink_0()
+                                .rounded_sm()
+                                .bg(swatch)
+                                .border_1()
+                                .border_color(palette::border()),
+                        )
+                        .child(
+                            div()
+                                .w(px(104.))
+                                .flex_shrink_0()
+                                .child(Input::new(&self.theme_hex_inputs[index]).h(px(28.))),
+                        )
+                        .child(ColorPicker::new(&self.theme_pickers[index]).small()),
+                );
+            }
+            for warning in &warnings {
+                editor = editor.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(palette::accent())
+                        .child(format!("Contrast warning: {warning}")),
+                );
+            }
+            if let Some(error) = &self.theme_error {
+                editor = editor.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(palette::accent())
+                        .child(error.clone()),
+                );
+            }
+            let export_draft = draft.clone();
+            editor = editor.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.))
+                    .justify_end()
+                    .child(self.settings_button(
+                        "btn-export-draft-theme".into(),
+                        "Export draft",
+                        entity.clone(),
+                        move |this, cx| {
+                            let theme = export_draft.clone();
+                            this.export_theme_file(&theme, cx);
+                        },
+                    ))
+                    .child(self.settings_button(
+                        "btn-cancel-theme".into(),
+                        "Cancel",
+                        entity.clone(),
+                        |this, cx| this.cancel_theme_edit(cx),
+                    ))
+                    .child(self.settings_button(
+                        "btn-save-theme".into(),
+                        "Save theme",
+                        entity.clone(),
+                        |this, cx| this.save_theme_draft(cx),
+                    )),
+            );
+            section = section.child(editor);
+        } else if let Some(error) = &self.theme_error {
+            section = section.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(palette::accent())
+                    .child(error.clone()),
+            );
+        }
+
+        section.child(
+            div()
+                .text_size(px(10.))
+                .text_color(palette::text_faint())
+                .child(
+                    "Export writes the theme JSON to the path above; Import reads it. \
+                     Custom themes live in settings.json with the theme choice.",
+                ),
+        )
+    }
+
+    /// Settings → Backup: one archive path, Backup now, and Restore
+    /// with its two-click confirmation and safety-copy note.
+    fn backup_section(&self, entity: Entity<ScholaraApp>) -> Div {
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(palette::text_faint())
+                    .mt(px(6.))
+                    .child("BACKUP"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(palette::text_muted())
+                    .child(
+                        "One zip with the library, settings and attachment files. \
+                         Restore validates the archive first and keeps timestamped \
+                         safety copies of the current library and settings beside them.",
+                    ),
+            )
+            .child(Input::new(&self.backup_path).h(px(30.)))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.))
+                    .child(self.settings_button(
+                        "btn-backup-now".into(),
+                        "Backup now",
+                        entity.clone(),
+                        |this, cx| this.backup_now(cx),
+                    ))
+                    .child(self.settings_button(
+                        "btn-restore-backup".into(),
+                        if self.backup_restore_armed {
+                            "Confirm restore"
+                        } else {
+                            "Restore from backup"
+                        },
+                        entity.clone(),
+                        |this, cx| this.restore_backup_now(cx),
+                    ))
+                    .when(self.backup_restore_armed, |this| {
+                        this.child(self.settings_button(
+                            "btn-cancel-restore-backup".into(),
+                            "Cancel",
+                            entity.clone(),
+                            |this, cx| {
+                                this.backup_restore_armed = false;
+                                this.backup_status = None;
+                                cx.notify();
+                            },
+                        ))
+                    }),
+            );
+        if let Some(status) = &self.backup_status {
+            section = section.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(palette::text_muted())
+                    .child(status.clone()),
+            );
+        }
+        section
     }
 
     /// The collection dialog: create, rename or delete a collection.
@@ -4560,11 +5774,38 @@ impl ScholaraApp {
     /// shape as the permanent-delete one, but the wording says plainly
     /// that this one can be undone from the Trash.
     fn delete_paper_modal(&self, entity: Entity<ScholaraApp>, _cx: &mut Context<Self>) -> Div {
-        let title = self
-            .delete_target
-            .as_ref()
-            .map(|(_, title)| title.clone())
-            .unwrap_or_default();
+        let body = match &self.delete_many_targets {
+            Some(targets) => {
+                let titles: Vec<String> = targets
+                    .iter()
+                    .take(5)
+                    .map(|(_, title)| format!("“{title}”"))
+                    .collect();
+                let more = if targets.len() > 5 {
+                    format!(" and {} more", targets.len() - 5)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "Move {} papers to the trash? {}{more}. They leave the library, \
+                     but nothing is erased: restore them any time from the Trash, \
+                     or with Undo right after.",
+                    targets.len(),
+                    titles.join(", ")
+                )
+            }
+            None => {
+                let title = self
+                    .delete_target
+                    .as_ref()
+                    .map(|(_, title)| title.clone())
+                    .unwrap_or_default();
+                format!(
+                    "Move “{title}” to the trash? It leaves the library, \
+                     but nothing is erased: restore it any time from the Trash."
+                )
+            }
+        };
         div()
             .flex_1()
             .flex()
@@ -4598,10 +5839,7 @@ impl ScholaraApp {
                         div()
                             .text_size(px(11.))
                             .text_color(palette::text_muted())
-                            .child(format!(
-                                "Move “{title}” to the trash? It leaves the library, \
-                                 but nothing is erased: restore it any time from the Trash."
-                            )),
+                            .child(body),
                     )
                     .when(self.delete_error.is_some(), |this| {
                         this.child(
@@ -4629,6 +5867,7 @@ impl ScholaraApp {
                                 entity.clone(),
                                 |this, cx| {
                                     this.delete_target = None;
+                                    this.delete_many_targets = None;
                                     this.modal = this.delete_return_modal.take();
                                     cx.notify();
                                 },
@@ -5421,6 +6660,12 @@ impl ScholaraApp {
         for id in ThemeId::ALL {
             command_rows.push((format!("Theme: {}", id.label()), PaletteAction::Theme(id)));
         }
+        for custom in &self.custom_themes {
+            command_rows.push((
+                format!("Theme: {}", custom.name),
+                PaletteAction::CustomTheme(custom.name.clone()),
+            ));
+        }
         for (label, action) in command_rows {
             if query.is_empty() || label.to_lowercase().contains(&query) {
                 actions.push(action);
@@ -5639,6 +6884,10 @@ impl ScholaraApp {
                 // The palette is gone, so the new scheme is the whole window.
                 self.modal = None;
                 self.choose_theme(id, cx);
+            }
+            PaletteAction::CustomTheme(name) => {
+                self.modal = None;
+                self.choose_custom_theme(&name, cx);
             }
         }
     }
@@ -6896,7 +8145,10 @@ impl ScholaraApp {
 
         let cards = self.items.iter().map(|item| {
             let entity = entity.clone();
+            let check_entity = entity.clone();
             let id = item.id.clone();
+            let check_id = item.id.clone();
+            let checked = self.checked_ids.iter().any(|checked| checked == &item.id);
             let active = selected_id.as_deref() == Some(item.id.as_str());
             div()
                 .id(format!("item-{id}"))
@@ -6919,13 +8171,55 @@ impl ScholaraApp {
                 .cursor_pointer()
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(palette::text())
-                        .line_height(px(18.))
-                        // A very long title takes two lines and no more.
-                        .line_clamp(2)
-                        .child(item.title.clone()),
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(8.))
+                        // Tick box for multi-delete; clicking it must not
+                        // also select the paper.
+                        .child(
+                            div()
+                                .id(format!("check-{check_id}"))
+                                .size(px(18.))
+                                .flex_shrink_0()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(if checked {
+                                    palette::accent()
+                                } else {
+                                    palette::text_faint()
+                                })
+                                .bg(if checked {
+                                    palette::accent()
+                                } else {
+                                    gpui::rgba(0x00000000)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette::on_accent())
+                                .child(if checked { "✓" } else { "" })
+                                .on_click(move |_, _window, cx| {
+                                    cx.stop_propagation();
+                                    check_entity.update(cx, |this, cx| {
+                                        this.toggle_checked(check_id.clone(), cx)
+                                    });
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette::text())
+                                .line_height(px(18.))
+                                // A very long title takes two lines and no more.
+                                .line_clamp(2)
+                                .child(item.title.clone()),
+                        ),
                 )
                 .child(
                     div()
@@ -7023,6 +8317,24 @@ impl ScholaraApp {
                     .truncate()
                     .child(format!("{title} · {} papers", self.counts.all)),
             )
+            .when(!self.checked_ids.is_empty(), |this| {
+                let count = self.checked_ids.len();
+                this.child(self.settings_button(
+                    "btn-delete-checked".into(),
+                    &format!("Move {count} to trash"),
+                    entity.clone(),
+                    |this, cx| this.confirm_delete_checked(cx),
+                ))
+                .child(self.settings_button(
+                    "btn-clear-checked".into(),
+                    "Clear ticks",
+                    entity.clone(),
+                    |this, cx| {
+                        this.checked_ids.clear();
+                        cx.notify();
+                    },
+                ))
+            })
             .child(self.sort_control(entity.clone()));
 
         // Passage hits inside PDFs, above the paper cards: the exact
@@ -8622,6 +9934,36 @@ async fn delete_item(socket: &Path, id: &str) -> Result<(), String> {
     .map(|_| ())
 }
 
+/// Move many papers to the trash: `(deleted, failed ids)`.
+async fn delete_many_items(
+    socket: &Path,
+    ids: &[String],
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let value = daemon_request(
+        socket,
+        "library.delete_many",
+        serde_json::json!({ "ids": ids, "now_millis": now_millis() }),
+    )
+    .await?;
+    let deleted = value["deleted"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| row.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let failed = value["failed"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((deleted, failed))
+}
+
 /// Restore a trashed paper to the library.
 async fn restore_item(socket: &Path, id: &str) -> Result<(), String> {
     daemon_request(
@@ -9230,6 +10572,82 @@ mod window_tests {
         });
         assert_eq!(query, "beta");
         assert_eq!(papers, vec!["Fake Beta Paper".to_owned()]);
+    }
+
+    #[gpui::test]
+    fn settings_custom_theme_editor_and_backup_render(cx: &mut TestAppContext) {
+        let (db_path, _ids) = seeded_library(&["Fake Alpha Paper"]);
+        cx.update(gpui_component::init);
+        let (app, cx) = cx.add_window_view(|window, cx| {
+            ScholaraApp::new(db_path, test_fonts(), None, window, cx)
+        });
+        cx.run_until_parked();
+        redraw(cx);
+
+        // Open Settings and the custom-theme editor: the draft previews
+        // live and every role gets a hex field and a picker.
+        app.update(cx, |app, cx| {
+            app.modal = Some(Modal::Settings);
+            app.open_new_theme(cx);
+        });
+        redraw(cx);
+        let (modal, draft_name, hex_fields, pickers) = app.update(cx, |app, _cx| {
+            (
+                app.modal,
+                app.theme_draft.as_ref().map(|draft| draft.name.clone()),
+                app.theme_hex_inputs.len(),
+                app.theme_pickers.len(),
+            )
+        });
+        assert_eq!(modal, Some(Modal::Settings));
+        assert!(draft_name.is_some(), "editor draft is open");
+        assert_eq!(hex_fields, THEME_ROLES.len());
+        assert_eq!(pickers, THEME_ROLES.len());
+
+        // Save persists to the isolated settings file and applies;
+        // deleting it falls back to the built-in. Cleaned up either way
+        // so other tests see the settings they expect.
+        app.update(cx, |app, cx| app.save_theme_draft(cx));
+        redraw(cx);
+        let (active, stored) = app.update(cx, |app, _cx| {
+            (
+                app.active_custom_theme.clone(),
+                settings::load().custom_themes.len(),
+            )
+        });
+        assert!(active.is_some(), "saved theme is active");
+        assert!(stored >= 1, "saved theme persisted");
+        if let Some(name) = active {
+            app.update(cx, |app, cx| app.delete_custom_theme(&name, cx));
+        }
+        redraw(cx);
+        let active_after = app.update(cx, |app, _cx| app.active_custom_theme.clone());
+        assert_eq!(active_after, None, "delete falls back to the built-in");
+    }
+
+    #[gpui::test]
+    fn multi_check_delete_confirmation_lists_every_paper(cx: &mut TestAppContext) {
+        let (db_path, ids) = seeded_library(&["Fake Alpha Paper", "Fake Beta Paper"]);
+        cx.update(gpui_component::init);
+        let (app, cx) = cx.add_window_view(|window, cx| {
+            ScholaraApp::new(db_path, test_fonts(), None, window, cx)
+        });
+        cx.run_until_parked();
+        redraw(cx);
+
+        app.update(cx, |app, cx| {
+            app.toggle_checked(ids[0].clone(), cx);
+            app.toggle_checked(ids[1].clone(), cx);
+            app.confirm_delete_checked(cx);
+        });
+        redraw(cx);
+        let (modal, targets) =
+            app.update(cx, |app, _cx| (app.modal, app.delete_many_targets.clone()));
+        assert_eq!(modal, Some(Modal::DeletePaper));
+        let targets = targets.expect("multi-delete targets");
+        assert_eq!(targets.len(), 2);
+        assert!(targets.iter().any(|(_, title)| title == "Fake Alpha Paper"));
+        assert!(targets.iter().any(|(_, title)| title == "Fake Beta Paper"));
     }
 
     #[gpui::test]

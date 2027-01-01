@@ -44,6 +44,9 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 scholara-ai = { path = "../scholara-ai" }
+# Shared headless settings-file/theme operations (the CLI uses the same
+# code, so the two shells cannot drift on where settings live).
+scholara-core = { path = "../scholara-core" }
 scholara-models = { path = "../scholara-models" }
 scholara-bib = { path = "../scholara-bib" }
 scholara-db = { path = "../scholara-db" }

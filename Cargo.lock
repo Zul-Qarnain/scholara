@@ -6941,6 +6941,7 @@ dependencies = [
  "reqwest",
  "scholara-ai",
  "scholara-bib",
+ "scholara-core",
  "scholara-db",
  "scholara-ipc",
  "scholara-models",
