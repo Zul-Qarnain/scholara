@@ -15,6 +15,7 @@
 		8765D39AE360624E1915A049 /* DetailsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 327D378C8BD07FCC03B43EED /* DetailsView.swift */; };
 		D6ED8AE13B35F8D00C456FF2 /* OverlaysView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACC38ED7DD01CEC82527E82A /* OverlaysView.swift */; };
 		3B470A4842A66B34E24F4FEB /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 142628B49A69A480626D163C /* ContentView.swift */; };
+		AA11000000000000000000A1 /* Network.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB22000000000000000000B2 /* Network.swift */; };
 		64C7FE7BD54F7D285608F6A1 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA24B2C129BBFF764DBF117D /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -28,6 +29,7 @@
 		327D378C8BD07FCC03B43EED /* DetailsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetailsView.swift; sourceTree = "<group>"; };
 		ACC38ED7DD01CEC82527E82A /* OverlaysView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverlaysView.swift; sourceTree = "<group>"; };
 		142628B49A69A480626D163C /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		BB22000000000000000000B2 /* Network.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Network.swift; sourceTree = "<group>"; };
 		AA24B2C129BBFF764DBF117D /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		51D5ABE438E4780BEA420A7A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -62,6 +64,7 @@
 				327D378C8BD07FCC03B43EED /* DetailsView.swift */,
 				ACC38ED7DD01CEC82527E82A /* OverlaysView.swift */,
 				142628B49A69A480626D163C /* ContentView.swift */,
+				BB22000000000000000000B2 /* Network.swift */,
 				AA24B2C129BBFF764DBF117D /* Assets.xcassets */,
 				51D5ABE438E4780BEA420A7A /* Info.plist */,
 			);
@@ -153,6 +156,7 @@
 				8765D39AE360624E1915A049 /* DetailsView.swift in Sources */,
 				D6ED8AE13B35F8D00C456FF2 /* OverlaysView.swift in Sources */,
 				3B470A4842A66B34E24F4FEB /* ContentView.swift in Sources */,
+				AA11000000000000000000A1 /* Network.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

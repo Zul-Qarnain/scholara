@@ -29,7 +29,6 @@ public class SettingsActivity extends Activity
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         theme = Theme.load(this);
-        Ui.applyWindow(this, theme);
         buildUi();
         if ("backup".equals(getIntent().getStringExtra("focus"))) {
             scroll.post(() -> scroll.smoothScrollTo(0, backupSection.getTop()));
@@ -46,15 +45,20 @@ public class SettingsActivity extends Activity
         // Returning from the theme editor / backup restore: rebuild so
         // custom-theme rows and colours are current.
         theme = Theme.load(this);
-        Ui.applyWindow(this, theme);
         buildUi();
     }
 
     private void buildUi() {
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(theme.appBg);
-        root.addView(Ui.topBar(this, theme, this));
+        // Bar colour behind the system bars; shell padded inside.
+        android.widget.FrameLayout root = new android.widget.FrameLayout(this);
+        root.setBackgroundColor(theme.barBg);
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        shell.setBackgroundColor(theme.appBg);
+        root.addView(shell, new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        shell.addView(Ui.topBar(this, theme, this));
 
         scroll = new ScrollView(this);
         LinearLayout column = new LinearLayout(this);
@@ -62,9 +66,9 @@ public class SettingsActivity extends Activity
         column.setPadding(Ui.dp(this, 16), Ui.dp(this, 14),
                 Ui.dp(this, 16), Ui.dp(this, 28));
         scroll.addView(column);
-        root.addView(scroll, new LinearLayout.LayoutParams(
+        shell.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        root.addView(Ui.bottomNav(this, theme, this, "settings"));
+        shell.addView(Ui.bottomNav(this, theme, this, "settings"));
 
         LinearLayout headingRow = new LinearLayout(this);
         headingRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -157,12 +161,27 @@ public class SettingsActivity extends Activity
         // UPDATES
         column.addView(Ui.sectionLabel(this, theme, "UPDATES"),
                 Ui.stacked(this, 24));
-        column.addView(Ui.button(this, theme, "Check for updates", v -> {
-            Ui.toast(this, "Opening the Scholara releases page…");
-            Dialogs.openUrl(this, "https://github.com/Zul-Qarnain/scholara/releases");
-        }), Ui.stacked(this, 8));
+        boolean autoCheck = Updates.autoCheckEnabled(this);
+        TextView autoToggle = Ui.button(this, theme,
+                "Automatically check for updates: " + (autoCheck ? "On" : "Off"),
+                false, autoCheck, v -> {
+                    boolean next = !Updates.autoCheckEnabled(this);
+                    Updates.setAutoCheckEnabled(this, next);
+                    ((TextView) v).setText("Automatically check for updates: "
+                            + (next ? "On" : "Off"));
+                });
+        autoToggle.setGravity(Gravity.CENTER_VERTICAL);
+        column.addView(autoToggle, Ui.stacked(this, 8));
+        column.addView(Ui.text(this,
+                "When on, Scholara checks GitHub Releases at launch and "
+                        + "asks before downloading anything. Nothing "
+                        + "installs silently.",
+                13, theme.textMuted, false), Ui.stacked(this, 8));
+        column.addView(Ui.button(this, theme, "Check for updates",
+                v -> Updates.check(this, theme, true)), Ui.stacked(this, 10));
 
         setContentView(root);
+        Ui.applyWindow(this, theme, shell, null);
     }
 
     /** One appearance row: swatch preview, name, subtitle, ✓, edit. */
@@ -310,6 +329,7 @@ public class SettingsActivity extends Activity
         Intent intent = new Intent(this, MainActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
                 | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        intent.putExtra("screen", "library");
         startActivity(intent);
     }
 

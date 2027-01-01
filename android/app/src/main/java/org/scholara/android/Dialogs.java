@@ -26,9 +26,9 @@ import java.util.Map;
 /**
  * The dialogs every screen shares: add-by-identifier, manual add,
  * BibTeX/RIS import, sync, the command palette and confirmations.
- * Wording matches iOS exactly. Actions that need the desktop core or
- * the network (metadata fetching, group sync) say so instead of
- * faking success; everything else really writes to {@link LocalDb}.
+ * Wording matches iOS exactly. Add-by-identifier really fetches
+ * metadata (see {@link Metadata}); group sync still says so instead
+ * of faking success. Everything writes to {@link LocalDb}.
  */
 public final class Dialogs {
 
@@ -67,11 +67,10 @@ public final class Dialogs {
         LinearLayout column = Ui.panelColumn(activity);
         column.addView(Ui.text(activity, "Add by identifier", 19, theme.text, true));
         column.addView(Ui.text(activity,
-                "Paste a DOI, arXiv ID, ISBN or PMID. It is saved to this "
-                        + "device's library straight away; fetching full "
-                        + "metadata needs the desktop core and is not bundled "
-                        + "on the phone yet, so you may want to edit the "
-                        + "title and authors afterwards.",
+                "Paste a DOI, arXiv ID, ISBN or PMID (a doi.org link "
+                        + "works too). Scholara fetches the title, authors "
+                        + "and year from Crossref, arXiv, Open Library or "
+                        + "PubMed and saves the paper to this device.",
                 14, theme.textMuted, false), Ui.stacked(activity, 8));
 
         EditText field = Ui.input(activity, theme, "10.0000/example.alpha", false);
@@ -85,14 +84,35 @@ public final class Dialogs {
         error.setVisibility(View.GONE);
         column.addView(error, Ui.stacked(activity, 8));
 
+        // Shown only after a failed fetch: saving the bare identifier
+        // stays possible offline, but it is the user's explicit call.
+        TextView saveOnly = Ui.button(activity, theme,
+                "Save identifier only (no metadata)", null);
+        saveOnly.setVisibility(View.GONE);
+        column.addView(saveOnly, Ui.stacked(activity, 10));
+
         LinearLayout buttons = new LinearLayout(activity);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
         buttons.setGravity(Gravity.END);
         column.addView(buttons, Ui.stacked(activity, 16));
 
         Dialog dialog = Ui.showPanel(activity, theme, column);
+        saveOnly.setOnClickListener(v -> {
+            String value = MobileLogic.normaliseIdentifier(
+                    field.getText().toString());
+            String kind = MobileLogic.identifierKind(value);
+            if (kind == null) {
+                return;
+            }
+            String id = addByIdentifier(activity, kind, value);
+            dialog.dismiss();
+            Ui.toast(activity, kind + " saved. Edit it to add the "
+                    + "title and authors.");
+            host.manualAdded(id);
+        });
         buttons.addView(Ui.button(activity, theme, "Cancel", v -> dialog.dismiss()));
-        buttons.addView(Ui.button(activity, theme, "Add", true, false, v -> {
+        TextView addButton = Ui.button(activity, theme, "Add", true, false, null);
+        addButton.setOnClickListener(v -> {
             String value = MobileLogic.normaliseIdentifier(
                     field.getText().toString());
             String kind = MobileLogic.identifierKind(value);
@@ -102,12 +122,48 @@ public final class Dialogs {
                 error.setVisibility(View.VISIBLE);
                 return;
             }
-            String id = addByIdentifier(activity, kind, value);
-            dialog.dismiss();
-            Ui.toast(activity, kind + " saved to this device's library. "
-                    + "Edit it to add the title and authors.");
-            host.manualAdded(id);
-        }), Ui.wrap(activity, 8, 0));
+            JSONObject duplicate = Metadata.findDuplicate(activity, kind, value);
+            if (duplicate != null) {
+                error.setText("Already in your library: \u201c"
+                        + Ui.str(duplicate, "title") + "\u201d. "
+                        + "No second copy was added.");
+                error.setVisibility(View.VISIBLE);
+                saveOnly.setVisibility(View.GONE);
+                return;
+            }
+            error.setVisibility(View.GONE);
+            saveOnly.setVisibility(View.GONE);
+            addButton.setText("Fetching\u2026");
+            addButton.setEnabled(false);
+            field.setEnabled(false);
+            Metadata.fetch(kind, value, new Metadata.Callback() {
+                @Override
+                public void onFetched(MobileLogic.FetchedPaper paper) {
+                    if (activity.isFinishing()) {
+                        return;
+                    }
+                    String id = addFetched(activity, paper);
+                    dialog.dismiss();
+                    Ui.toast(activity, "Added: " + paper.title
+                            + " (via " + paper.source + ")");
+                    host.manualAdded(id);
+                }
+
+                @Override
+                public void onError(String message) {
+                    if (activity.isFinishing()) {
+                        return;
+                    }
+                    addButton.setText("Add");
+                    addButton.setEnabled(true);
+                    field.setEnabled(true);
+                    error.setText(message);
+                    error.setVisibility(View.VISIBLE);
+                    saveOnly.setVisibility(View.VISIBLE);
+                }
+            });
+        });
+        buttons.addView(addButton, Ui.wrap(activity, 8, 0));
 
         TextView manual = Ui.text(activity, "Add manually instead", 15,
                 theme.accent, false);
@@ -121,17 +177,32 @@ public final class Dialogs {
         column.addView(manual);
     }
 
-    /** Local create for a recognised identifier (no metadata invented). */
-    static String addByIdentifier(Activity activity, String kind, String value) {
-        JSONObject item = manualRecord(kind + ": " + value, "", "", "",
-                "DOI".equals(kind) ? value : "", "", "journal-article");
+    /** Insert a fetched record with its real metadata. */
+    static String addFetched(Activity activity, MobileLogic.FetchedPaper paper) {
+        JSONObject item = manualRecord(paper.title, paper.authors, paper.year,
+                paper.venue, paper.doi, "", paper.type);
         try {
-            if ("arXiv ID".equals(kind)) {
-                item.put("url", "https://arxiv.org/abs/"
-                        + value.replaceFirst("(?i)^arxiv:", ""));
-            } else if ("ISBN".equals(kind)) {
-                item.put("item_type", "book");
-            }
+            item.put("url", paper.url);
+            item.put("abstract_text", paper.abstractText);
+        } catch (JSONException ignored) {
+            // Plain strings cannot fail to serialise.
+        }
+        return LocalDb.get(activity).insert(item);
+    }
+
+    /**
+     * Local create for a recognised identifier with no metadata —
+     * only the explicit offline fallback now. The canonical doi/url
+     * pair is stored so duplicate detection still recognises it.
+     */
+    static String addByIdentifier(Activity activity, String kind, String value) {
+        String[] doiAndUrl = MobileLogic.storedDoiAndUrl(kind, value);
+        JSONObject item = manualRecord(kind + ": " + value, "", "", "",
+                doiAndUrl[0], "", "ISBN".equals(kind) ? "book"
+                        : "arXiv ID".equals(kind) ? "preprint"
+                        : "journal-article");
+        try {
+            item.put("url", doiAndUrl[1]);
         } catch (JSONException ignored) {
             // Plain strings cannot fail to serialise.
         }
@@ -194,12 +265,21 @@ public final class Dialogs {
                 error.setVisibility(View.VISIBLE);
                 return;
             }
+            String doiText = MobileLogic.normaliseIdentifier(
+                    doi.getText().toString());
+            if (!doiText.isEmpty()
+                    && Metadata.findDuplicate(activity, "DOI", doiText) != null) {
+                error.setText("A paper with this DOI is already in your "
+                        + "library. No second copy was added.");
+                error.setVisibility(View.VISIBLE);
+                return;
+            }
             JSONObject item = manualRecord(
                     titleText,
                     authors.getText().toString().trim(),
                     year.getText().toString().trim(),
                     venue.getText().toString().trim(),
-                    doi.getText().toString().trim(),
+                    doiText,
                     tags.getText().toString().trim(),
                     MANUAL_TYPES[typeIndex[0]]);
             String id = LocalDb.get(activity).insert(item);

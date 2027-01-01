@@ -15,21 +15,30 @@ seeded example library shipped as if it were the user's.
 - **Top bar:** ☰ hamburger (48dp/pt) + logo + `Scholara` on one line,
   ellipsised, minimum width 72, never wraps; icon actions ＋, ⌕ and ⋮
   overflow (Command palette, Import BibTeX/RIS, Sync, Backup,
-  Settings). Below 360dp/pt the search icon collapses into the
+  Settings). Every glyph is 24dp/pt in a 48dp/pt target, one optical
+  baseline. Below 360dp/pt the search icon collapses into the
   overflow. No version subtitle in the bar — it lives in the drawer
   footer and Settings.
-- **Bottom navigation:** Library / Search / centre ＋ Add (accent
-  circle) / Queue / Settings, 64 + gesture-bar/home-indicator inset.
-- **Drawer:** edge-swipe or ☰, width min(85vw, 320), scrim tap,
+- **Bottom navigation:** Library (home) / Search / centre ＋ Add
+  (52dp/pt accent circle, centred) / Queue / Settings, 64 +
+  gesture-bar/home-indicator inset. Icon (24 in a 28 box) and label
+  (12 in a 16 box) baselines align across tabs; the selected tab has
+  a filled pill, so home is obvious and one tap away from Queue,
+  Search, Settings and Details. Android Back from any non-home scope
+  returns to Library before exiting.
+- **Drawer:** edge-swipe or ☰, full-height (paints under the status
+  and navigation bars, content padded clear of them), width
+  min(85vw, 320), 16dp/pt radius on the free edge, shadow, scrim tap,
   swipe, ✕ or Back closes. Header is the library switcher
   (`My Library · local-first`); sections LIBRARY (All Papers,
   Favorites, Unfiled, Reading Queue, Trash, Duplicates, with counts),
   COLLECTIONS, SAVED SEARCHES, FEEDS, TAGS, GROUP; footer is
   Settings + version.
 - **Library:** scope heading + count, Sort `Newest` / `Oldest` /
-  `Year ↓` / `A–Z`, paper cards (title max 2 lines ellipsised,
-  metadata 1 line, tags scroll horizontally, star/status never
-  overlap text). Long-press starts multi-select.
+  `Year ↓` / `A–Z` chips (all exactly 40dp/pt tall, same padding),
+  paper cards (title max 2 lines ellipsised, metadata 1 line, tags
+  scroll horizontally, star/status never overlap text). Long-press
+  starts multi-select, with Select all / Deselect all.
 - **Details:** full-screen inspector — Details/Edit, Star, ABSTRACT,
   READING, TAGS, RELATED, CITATION, NOTES, ATTACHMENTS, Delete.
 - **Empty first launch:** logo, "Your library is empty", Add by
@@ -45,9 +54,13 @@ seeded example library shipped as if it were the user's.
   840dp tablet/foldable; font scale 100% / 115% / 130% with no
   wrapping or clipping of titles, labels or buttons.
 - Safe areas via platform insets only (WindowInsets on Android,
-  safeAreaInsets on iOS): status bar tinted to the bar colour,
-  cutout, gesture/3-button navigation and keyboard. Never hardcode
-  inset heights; no black shade.
+  safeAreaInsets on iOS): the status-bar and navigation-bar strips
+  are painted the theme's bar colour in every theme (Midnight and
+  Parchment alike — the alpha.9 black bars were the unpainted
+  default window background showing through decor padding), with
+  light/dark system icons per theme; cutout, gesture/3-button
+  navigation and keyboard insets pad the shell, never hardcoded
+  heights. Applied on every screen and on theme change.
 - Touch targets ≥48dp/pt everywhere.
 - Empty states for library, collection, search results, trash, queue.
 - The logo is tinted with the theme's logo stroke — cream on
@@ -61,11 +74,25 @@ seeded example library shipped as if it were the user's.
   `library.json`. Neither is the desktop `scholara-db` schema and
   neither pretends to be synced. Delete really moves rows to Trash;
   restore, permanent delete and empty trash really mutate the store,
-  with confirmation and Undo. Add manually and add-by-identifier
-  (validated locally, saved immediately, no metadata invented) and
-  BibTeX/RIS import (file picker or paste) all write locally.
-  Metadata fetching, group sync, feeds and PDF attachment storage
-  need the desktop core and say so in the UI.
+  with confirmation and Undo. Add manually and BibTeX/RIS import
+  (file picker or paste) write locally. Add-by-identifier really
+  fetches metadata (no API key): Crossref then OpenAlex for DOIs,
+  the arXiv API for arXiv ids and 10.48550/arXiv.* DOIs (DataCite,
+  so Crossref 404s them), Open Library then Google Books for ISBNs,
+  PubMed for PMIDs; pasted doi.org/arxiv.org/PubMed URLs normalise,
+  duplicates are blocked by normalised identifier key (arXiv DOI ≡
+  bare arXiv id), and a failed fetch offers an explicit
+  save-identifier-only fallback. Group sync, feeds and PDF
+  attachment storage still need the desktop core and say so.
+- **Updates:** both apps check GitHub Releases
+  (Zul-Qarnain/scholara, list endpoint so alpha prereleases count)
+  at launch when the Settings "Automatically check for updates"
+  toggle is on (persisted, default on), plus a manual Check for
+  updates. A newer version asks first — never a silent install.
+  Android downloads the APK asset, verifies size and SHA-256 digest
+  when provided, walks the unknown-sources permission, and hands
+  off to the system installer; iOS notifies and opens the release
+  page.
 - **Backup** is one zip: `manifest.json`
   (`{"format":"scholara-backup","version":1,...}`), the platform
   library payload (`library.sqlite` on Android, `library.json` on

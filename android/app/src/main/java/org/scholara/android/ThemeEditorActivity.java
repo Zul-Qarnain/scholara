@@ -67,7 +67,6 @@ public class ThemeEditorActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         theme = Theme.load(this);
-        Ui.applyWindow(this, theme);
         originalName = getIntent().getStringExtra("themeName");
         buildUi();
         MobileLogic.ThemeData start = null;
@@ -88,9 +87,15 @@ public class ThemeEditorActivity extends Activity {
     }
 
     private void buildUi() {
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(theme.appBg);
+        // Bar colour behind the system bars; shell padded inside.
+        android.widget.FrameLayout root = new android.widget.FrameLayout(this);
+        root.setBackgroundColor(theme.barBg);
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        shell.setBackgroundColor(theme.appBg);
+        root.addView(shell, new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
 
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
@@ -103,7 +108,7 @@ public class ThemeEditorActivity extends Activity {
                 19, theme.text, true), 1);
         bar.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        root.addView(bar);
+        shell.addView(bar);
 
         ScrollView scroll = new ScrollView(this);
         LinearLayout column = new LinearLayout(this);
@@ -111,7 +116,7 @@ public class ThemeEditorActivity extends Activity {
         column.setPadding(Ui.dp(this, 16), Ui.dp(this, 14),
                 Ui.dp(this, 16), Ui.dp(this, 28));
         scroll.addView(column);
-        root.addView(scroll, new LinearLayout.LayoutParams(
+        shell.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         column.addView(Ui.sectionLabel(this, theme, "NAME"));
@@ -177,6 +182,7 @@ public class ThemeEditorActivity extends Activity {
         }
 
         setContentView(root);
+        Ui.applyWindow(this, theme, shell, null);
     }
 
     private View roleRow(String role, String label) {

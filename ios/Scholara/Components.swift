@@ -31,7 +31,9 @@ struct LogoBadge: View {
     }
 }
 
-/// A 48pt icon button (☰, ＋, ⌕, ⋮, ✕…).
+/// A 48pt icon button (☰, ＋, ⌕, ⋮, ✕…): every glyph the same
+/// 24pt in the same 48pt square, so a row sits on one baseline.
+/// Identical on Android.
 struct IconButton: View {
     let palette: Palette
     let glyph: String
@@ -41,8 +43,9 @@ struct IconButton: View {
     var body: some View {
         Button(action: action) {
             Text(glyph)
-                .font(.system(size: 20))
+                .font(.system(size: 24))
                 .foregroundColor(palette.text)
+                .lineLimit(1)
                 .frame(width: 48, height: 48)
                 .contentShape(Rectangle())
         }
@@ -162,6 +165,37 @@ struct StyledTextField: View {
     }
 }
 
+/// A sort chip: every chip exactly 40pt tall, same 14pt horizontal
+/// padding and 13pt label, selected one outlined in accent.
+/// Identical on Android.
+struct SortChip: View {
+    let palette: Palette
+    let title: String
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 13, weight: selected ? .bold : .semibold))
+                .foregroundColor(palette.text)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 14)
+                .frame(height: 40)
+                .background(selected ? palette.cardActiveBg : palette.buttonBg)
+                .cornerRadius(8)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(selected ? palette.accent : Color.clear,
+                                lineWidth: 1)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 /// The v3 top bar: ☰ (48pt) + logo + "Scholara" (one line,
 /// ellipsised, min width 72, never wraps) + ＋ / ⌕ / ⋮ icon actions.
 /// Below 360pt the search icon collapses into the overflow. Overflow
@@ -181,7 +215,7 @@ struct TopBar: View {
     @State private var showOverflow = false
 
     var body: some View {
-        HStack(alignment: .center, spacing: 2) {
+        HStack(alignment: .center, spacing: 0) {
             IconButton(palette: palette, glyph: "☰",
                        label: "Open navigation drawer", action: onDrawer)
             Button(action: onDrawer) {
@@ -211,8 +245,7 @@ struct TopBar: View {
             }
         }
         .padding(.horizontal, 4)
-        .padding(.vertical, 4)
-        .frame(minHeight: 56)
+        .frame(height: 56)
         .background(palette.barBg)
         .confirmationDialog("Scholara", isPresented: $showOverflow,
                             titleVisibility: .visible) {
@@ -246,42 +279,51 @@ struct BottomNav: View {
 
             Button(action: onAdd) {
                 Text("＋")
-                    .font(.system(size: 24, weight: .bold))
+                    .font(.system(size: 28, weight: .bold))
                     .foregroundColor(palette.onAccent)
+                    .lineLimit(1)
                     .frame(width: 52, height: 52)
                     .background(palette.accent)
                     .clipShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Add paper")
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, minHeight: 56)
 
             item(glyph: "☰", label: "Queue", key: "queue", action: onQueue)
             item(glyph: "⚙", label: "Settings", key: "settings", action: onSettings)
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 4)
-        .frame(minHeight: 64)
+        .frame(height: 64)
         .background(palette.barBg)
     }
 
+    /// 24pt glyph in a fixed 28pt box over a 12pt label in a fixed
+    /// 16pt box, centred in a 56pt cell — baselines line up across
+    /// tabs. The selected tab (Library is home) gets a filled pill.
     private func item(glyph: String, label: String, key: String,
                       action: @escaping () -> Void) -> some View {
         let isActive = active == key
         return Button(action: action) {
-            VStack(spacing: 2) {
+            VStack(spacing: 0) {
                 Text(glyph)
-                    .font(.system(size: 19, weight: isActive ? .bold : .regular))
+                    .font(.system(size: 24, weight: isActive ? .bold : .regular))
+                    .lineLimit(1)
+                    .frame(height: 28)
                 Text(label)
                     .font(.system(size: 12, weight: isActive ? .bold : .regular))
                     .lineLimit(1)
+                    .frame(height: 16)
             }
             .foregroundColor(isActive ? palette.accent : palette.textMuted)
             .frame(maxWidth: .infinity, minHeight: 56)
+            .background(isActive ? palette.cardActiveBg : Color.clear)
+            .cornerRadius(12)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(label)
+        .accessibilityLabel(label == "Library" ? "Library (home)" : label)
     }
 }
 

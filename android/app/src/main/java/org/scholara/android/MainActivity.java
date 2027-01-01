@@ -75,6 +75,8 @@ public class MainActivity extends Activity
     private LinearLayout listColumn;
     private LinearLayout detailPane;
     private LinearLayout bottomNavHost;
+    private LinearLayout shell;
+    private ScrollView drawerScroll;
     private FrameLayout drawerLayer;
     private LinearLayout drawerColumn;
     private final Map<String, TextView> sortButtons = new HashMap<>();
@@ -91,7 +93,6 @@ public class MainActivity extends Activity
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         theme = Theme.load(this);
-        Ui.applyWindow(this, theme);
         Store.migrateManualItems(this);
         // CI screenshot routing may ask for the labelled demo library;
         // normal launches never seed anything.
@@ -102,6 +103,7 @@ public class MainActivity extends Activity
         loadData();
         renderAll();
         routeScreen(getIntent().getStringExtra("screen"));
+        Updates.autoCheck(this, theme);
     }
 
     private void routeScreen(String screen) {
@@ -168,6 +170,12 @@ public class MainActivity extends Activity
         if ("import".equals(intent.getStringExtra("action"))) {
             onImport();
         }
+        String screen = intent.getStringExtra("screen");
+        if ("library".equals(screen)) {
+            onLibrary();
+        } else if (screen != null) {
+            routeScreen(screen);
+        }
     }
 
     @Override
@@ -196,13 +204,10 @@ public class MainActivity extends Activity
         } else if (!selected.isEmpty()) {
             selected.clear();
             renderAll();
-        } else if (searchActive) {
-            searchActive = false;
-            query = "";
-            if (searchBox != null) {
-                searchBox.setText("");
-            }
-            renderAll();
+        } else if (searchActive || !"all".equals(scopeKind)) {
+            // Back from Queue/Trash/a collection/search goes home
+            // (Library) first; only home itself exits.
+            onLibrary();
         } else {
             super.onBackPressed();
         }
@@ -212,15 +217,19 @@ public class MainActivity extends Activity
 
     private void buildUi() {
         root = new Ui.EdgeSwipeLayout(this);
-        root.setBackgroundColor(theme.appBg);
+        // Bar colour behind the system bars; the shell (app colour)
+        // is padded inside the safe area by Ui.applyWindow, while
+        // the drawer overlay paints full-height over both.
+        root.setBackgroundColor(theme.barBg);
         root.setOnEdgeSwipe(() -> {
             if (!permanentDrawer()) {
                 openDrawer();
             }
         });
 
-        LinearLayout shell = new LinearLayout(this);
+        shell = new LinearLayout(this);
         shell.setOrientation(LinearLayout.VERTICAL);
+        shell.setBackgroundColor(theme.appBg);
         shell.addView(Ui.topBar(this, theme, this));
 
         searchRow = new LinearLayout(this);
@@ -255,8 +264,10 @@ public class MainActivity extends Activity
         drawerColumn.setOrientation(LinearLayout.VERTICAL);
         drawerColumn.setPadding(Ui.dp(this, 14), Ui.dp(this, 14),
                 Ui.dp(this, 14), Ui.dp(this, 20));
-        ScrollView drawerScroll = new ScrollView(this);
-        drawerScroll.setBackgroundColor(theme.panelBg);
+        drawerScroll = new ScrollView(this);
+        drawerScroll.setBackground(Ui.drawerBackground(this, theme));
+        drawerScroll.setElevation(Ui.dp(this, 16));
+        drawerScroll.setVerticalScrollBarEnabled(false);
         drawerScroll.addView(drawerColumn);
         if (permanentDrawer()) {
             body.addView(drawerScroll, new LinearLayout.LayoutParams(
@@ -322,6 +333,18 @@ public class MainActivity extends Activity
         }
 
         setContentView(root);
+        Ui.applyWindow(this, theme, shell, (left, top, right, bottom) -> {
+            // The overlay drawer is full-height; pad only its content
+            // clear of the status/navigation bars. The permanent
+            // tablet drawer already sits inside the padded shell.
+            if (drawerScroll != null) {
+                if (permanentDrawer()) {
+                    drawerScroll.setPadding(0, 0, 0, 0);
+                } else {
+                    drawerScroll.setPadding(0, top, 0, bottom);
+                }
+            }
+        });
     }
 
     private void renderAll() {
@@ -362,6 +385,29 @@ public class MainActivity extends Activity
                         v -> confirmTrash(new ArrayList<>(selected))));
             }
             headerColumn.addView(bar);
+            LinearLayout selectRow = new LinearLayout(this);
+            selectRow.setOrientation(LinearLayout.HORIZONTAL);
+            selectRow.setGravity(Gravity.CENTER_VERTICAL);
+            List<JSONObject> visible = scopedItems();
+            boolean allSelected = !visible.isEmpty()
+                    && selected.size() >= visible.size();
+            selectRow.addView(Ui.button(this, theme, "Select all",
+                    false, allSelected, v -> {
+                        for (JSONObject item : scopedItems()) {
+                            selected.add(item.optString("id"));
+                        }
+                        renderAll();
+                    }), new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            TextView deselect = Ui.button(this, theme, "Deselect all", v -> {
+                selected.clear();
+                renderAll();
+            });
+            LinearLayout.LayoutParams deselectParams = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            deselectParams.leftMargin = Ui.dp(this, 8);
+            selectRow.addView(deselect, deselectParams);
+            headerColumn.addView(selectRow, Ui.stacked(this, 8));
             return;
         }
 
@@ -373,18 +419,21 @@ public class MainActivity extends Activity
         LinearLayout sortRow = new LinearLayout(this);
         sortRow.setOrientation(LinearLayout.HORIZONTAL);
         sortRow.setGravity(Gravity.CENTER_VERTICAL);
-        sortRow.addView(Ui.text(this, "Sort", 13, theme.textFaint, false));
+        TextView sortLabel = Ui.text(this, "Sort", 13, theme.textFaint, false);
+        sortLabel.setIncludeFontPadding(false);
+        sortLabel.setGravity(Gravity.CENTER_VERTICAL);
+        sortRow.addView(sortLabel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 40)));
         String[][] sorts = {
                 {"newest", "Newest"}, {"oldest", "Oldest"},
                 {"year", "Year ↓"}, {"az", "A–Z"}};
         for (String[] entry : sorts) {
             String key = entry[0];
-            TextView button = Ui.button(this, theme, entry[1],
-                    false, key.equals(sort), v -> {
+            TextView button = Ui.sortChip(this, theme, entry[1],
+                    key.equals(sort), v -> {
                         sort = key;
                         renderAll();
                     });
-            button.setTextSize(13);
             sortButtons.put(key, button);
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1141,11 +1190,12 @@ public class MainActivity extends Activity
         }
         row.setPadding(Ui.dp(this, 10), Ui.dp(this, 6),
                 Ui.dp(this, 10), Ui.dp(this, 6));
-        TextView iconView = Ui.text(this, icon, 16,
+        TextView iconView = Ui.text(this, icon, 20,
                 isSelected ? theme.text : theme.textMuted, false);
+        iconView.setIncludeFontPadding(false);
         iconView.setGravity(Gravity.CENTER);
         row.addView(iconView, new LinearLayout.LayoutParams(
-                Ui.dp(this, 28), ViewGroup.LayoutParams.WRAP_CONTENT));
+                Ui.dp(this, 28), Ui.dp(this, 28)));
         row.addView(Ui.oneLine(Ui.text(this, label, 15,
                         isSelected ? theme.text : theme.textMuted, isSelected), 1),
                 new LinearLayout.LayoutParams(0,
@@ -1250,6 +1300,7 @@ public class MainActivity extends Activity
 
     @Override
     public void onLibrary() {
+        closeDrawer();
         searchActive = false;
         query = "";
         if (searchBox != null) {
