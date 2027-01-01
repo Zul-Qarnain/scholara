@@ -198,10 +198,12 @@ fn backup_and_restore_route_through_the_daemon() {
             .spawn()
             .expect("spawn daemon"),
     );
-    // Wait for the socket to accept.
+    // Wait for the daemon to accept: on Windows the socket is a named
+    // pipe with no filesystem entry, so poll the IPC instead.
     let mut up = false;
     for _ in 0..100 {
-        if socket.exists() {
+        let (ok, _, _) = cli.run_with(&["--socket", socket.to_str().unwrap()], &["list"]);
+        if ok {
             up = true;
             break;
         }

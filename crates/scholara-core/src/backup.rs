@@ -290,7 +290,7 @@ pub(crate) fn write_backup_archive(
             return Err(error);
         }
     };
-    std::fs::rename(&tmp_output, output).inspect_err(|_| {
+    rename_over(&tmp_output, output).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp_output);
     })?;
     let bytes = std::fs::metadata(output).map(|m| m.len()).unwrap_or(0);
@@ -549,6 +549,22 @@ fn safety_path(original: &Path, stamp: &str) -> PathBuf {
     }
 }
 
+/// Rename over an existing file on every platform: Windows refuses to
+/// rename onto an existing destination, so remove it and retry there.
+fn rename_over(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    match std::fs::rename(tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            if dest.exists() {
+                std::fs::remove_file(dest)?;
+                std::fs::rename(tmp, dest)
+            } else {
+                Err(first)
+            }
+        }
+    }
+}
+
 fn install_file(src: &Path, dest: &Path) -> Result<(), BackupError> {
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
@@ -561,7 +577,7 @@ fn install_file(src: &Path, dest: &Path) -> Result<(), BackupError> {
         let file = std::fs::File::open(&tmp)?;
         file.sync_all()?;
     }
-    std::fs::rename(&tmp, dest).inspect_err(|_| {
+    rename_over(&tmp, dest).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })?;
     Ok(())
