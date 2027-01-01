@@ -7,7 +7,13 @@ extension Font {
     /// system text size, unlike a fixed `.system(size:)`.
     static func app(_ size: CGFloat, weight: Font.Weight = .regular,
                     design: Font.Design = .default) -> Font {
-        let base = Font.system(size: size, relativeTo: .body).weight(weight)
+        // SwiftUI has no Font.system(size:relativeTo:); scale the
+        // point size with UIFontMetrics so Dynamic Type applies.
+        // Views re-render when the content size category changes,
+        // so the scaled value stays current.
+        let scaled = UIFontMetrics(forTextStyle: .body)
+            .scaledValue(for: size)
+        let base = Font.system(size: scaled).weight(weight)
         return design == .monospaced ? base.monospaced() : base
     }
 }

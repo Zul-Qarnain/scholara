@@ -114,8 +114,8 @@ struct AddView: View {
                     .font(.app(13))
                     .foregroundColor(palette.textMuted)
             }
-        } else if let fetchError = fetchError {
-            Text(fetchError)
+        } else if let errorText = fetchError {
+            Text(errorText)
                 .font(.app(13))
                 .foregroundColor(Color(hex: 0xf87171))
                 .fixedSize(horizontal: false, vertical: true)

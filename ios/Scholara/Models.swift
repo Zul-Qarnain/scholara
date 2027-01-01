@@ -2150,7 +2150,7 @@ enum IdentifierValidator {
         let cleanDoi = normalised(doi)
         if isDOI(cleanDoi) {
             result.insert(key(kind: .doi, value: cleanDoi))
-            if let arxiv = arxivId(fromDoi: cleanDoi) {
+            if let arxiv = Self.arxivId(fromDoi: cleanDoi) {
                 result.insert(key(kind: .arxiv, value: arxiv))
             }
         }
