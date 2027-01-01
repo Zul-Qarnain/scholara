@@ -1,7 +1,8 @@
 name: ios
 
-# The iOS app: a SwiftUI shell in ios/ with the same design as desktop and
-# Android (no Cupertino redesign). It does not link the Rust core yet — see
+# The iOS app: a SwiftUI shell in ios/ with the mobile v3 design,
+# identical to Android (docs/MOBILE_UI.md). The library starts empty
+# and persists on-device; it does not link the Rust core yet — see
 # ios/README.md for the TODO and the honest limits.
 #
 # Runs only on tagged releases and manual dispatches (dispatch is how a
@@ -81,23 +82,41 @@ jobs:
           mkdir -p screenshots
           # SCHOLARA_SCREEN routing is built into the app for exactly this
           # (see DebugRouting in ios/Scholara/Models.swift); simctl passes
-          # SIMCTL_CHILD_* variables through to the launched app.
-          for screen in library sidebar details add palette settings; do
+          # SIMCTL_CHILD_* variables through to the launched app. The
+          # empty-library shot comes first, before SCHOLARA_DEMO=1 loads
+          # the labelled example library for the populated screens.
+          shot() {
             xcrun simctl terminate "$SIM_UDID" org.scholara.ios || true
-            SIMCTL_CHILD_SCHOLARA_SCREEN="$screen" \
+            SIMCTL_CHILD_SCHOLARA_SCREEN="$1" SIMCTL_CHILD_SCHOLARA_DEMO="$2" \
               xcrun simctl launch "$SIM_UDID" org.scholara.ios
             sleep 4
-            xcrun simctl io "$SIM_UDID" screenshot "screenshots/ios-$screen.png"
-          done
-          # Prove the other two palettes render, not just Midnight.
+            xcrun simctl io "$SIM_UDID" screenshot "screenshots/ios-$3.png"
+          }
+          shot empty 0 empty
+          shot drawer 1 drawer
+          shot library 1 library
+          shot details 1 details
+          shot delete 1 delete
+          shot backup 1 backup
+          shot theme-editor 1 theme-editor
+          shot settings 1 settings
+          shot add 1 add
+          shot palette 1 palette
+          # Prove the other two palettes render, not just Midnight
+          # (Parchment also proves the ink logo is visible).
           for theme in parchment ink; do
             xcrun simctl terminate "$SIM_UDID" org.scholara.ios || true
             SIMCTL_CHILD_SCHOLARA_SCREEN="library" \
+            SIMCTL_CHILD_SCHOLARA_DEMO="1" \
             SIMCTL_CHILD_SCHOLARA_THEME="$theme" \
               xcrun simctl launch "$SIM_UDID" org.scholara.ios
             sleep 4
             xcrun simctl io "$SIM_UDID" screenshot "screenshots/ios-library-$theme.png"
           done
+          # Large Dynamic Type (~font scale 1.3+) must not wrap/clip.
+          xcrun simctl ui "$SIM_UDID" content_size extra-extra-extra-large || true
+          shot library 1 library-large-type
+          xcrun simctl ui "$SIM_UDID" content_size medium || true
           ls -lh screenshots/
 
       - name: Zip the simulator app

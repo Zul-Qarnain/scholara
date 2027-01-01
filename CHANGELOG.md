@@ -4,7 +4,7 @@ All notable changes to Scholara are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.0-alpha.9] — 2027-01-01
 
 ### Added
 - **Custom themes.** The three built-in schemes are now expressed in a
@@ -31,6 +31,24 @@ All notable changes to Scholara are documented here, following
   Undo in the status line); `scholara delete <id> [<id>…]` and IPC
   `library.delete_many` do the same. Trash restore / permanent
   delete / empty-trash were already reachable and stay as they were.
+### Changed
+- **Mobile v3 (Android + iOS, identical layout/labels/tokens).** The
+  phone UI no longer copies the desktop bar literally: hamburger +
+  edge-swipe drawer with scrim, one-line ellipsised title, icon
+  actions + overflow, bottom navigation with centre Add, safe-area
+  insets (no black shade), 48dp/pt touch targets, tablet panes, and
+  the logo tinted per theme (ink on Parchment). The library starts
+  **empty** — example papers load only from the labelled Settings
+  demo action — and is writable on-device (Android SQLite, iOS
+  Codable `library.json`): delete to Trash, restore, permanent
+  delete, empty trash, long-press multi-select, confirmation + Undo.
+  Add manually, add-by-identifier local create, and BibTeX/RIS import
+  work locally. New: single-file backup export/restore (zip with
+  manifest, library payload and settings; safety copy before
+  restore; restorable across Android/iOS) and custom themes (editor
+  with all 18 roles, live preview, contrast warning, JSON
+  import/export in the shared shape). Sync and identifier metadata
+  fetching still say so in-app instead of faking success.
 
 ## [0.1.0-alpha.8] — 2027-01-01
 

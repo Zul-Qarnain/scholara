@@ -1,29 +1,94 @@
-# Mobile UI — one design, same as desktop
+# Mobile UI v3 — one design on Android and iOS
 
-Scholara's Android (`android/`) and iOS (`ios/`) apps share **one** user
-interface, and that interface is the desktop interface
-(`crates/scholara-ui`) stacked narrow — not a separate mobile design.
-There is no bottom navigation bar, no floating action button, and no
-platform-specific redesign: Android and iOS show the same screens, the
-same labels in the same order, and the same colours. If a desktop element
-changes, both mobile apps change with it.
+Scholara's Android (`android/`) and iOS (`ios/`) apps share **one**
+mobile interface: identical layout, labels and colour tokens on both
+platforms, keeping the desktop identity (Midnight/Parchment/Ink,
+Library/Collections/Saved Searches/Feeds/Tags/Group, the Details
+inspector sections) adapted to a phone instead of copying the desktop
+bar literally. Mobile v2 copied the desktop top bar and failed on a
+real phone — the title wrapped ("Schola/ra"), the status-bar inset
+left a black shade, the sidebar had no discoverable affordance, and a
+seeded example library shipped as if it were the user's.
 
-## Layout mapping (desktop → mobile)
+## Layout
 
-| Desktop | Mobile |
-| --- | --- |
-| Top bar: logo badge, `Scholara`, `v<version> · local-first · <theme>`, search field, `⌘K`, `+ Add`, `Import`, `Sync`, settings gear | Same top bar; the search field wraps to a second row. Same labels, same order. |
-| Left sidebar: LIBRARY (All Papers, Favorites, Unfiled, Trash, Reading Queue, Duplicates, with counts), COLLECTIONS, SAVED SEARCHES, FEEDS, TAGS, GROUP | Slide-over drawer with identical sections, labels, order and counts. |
-| Centre pane: `Library` tab chip, `Library · N papers`, Sort `Newest` / `Oldest` / `Year ↓` / `A–Z`, paper cards | Full-width list, identical header, sort control and cards. Selected card: accent border on the active-card background. |
-| Right inspector: Details, title/authors/venue/DOI, Star, ABSTRACT, READING, TAGS, RELATED, CITATION (monospace BibLaTeX, copy buttons), NOTES, ATTACHMENTS, Delete | Full-screen Details with identical sections in identical order. |
-| Add-by-identifier dialog, command palette (`⌘K`, IN PDFs + COMMANDS), Settings panel | Same dialog, palette and settings screens, same wording. |
+- **Top bar:** ☰ hamburger (48dp/pt) + logo + `Scholara` on one line,
+  ellipsised, minimum width 72, never wraps; icon actions ＋, ⌕ and ⋮
+  overflow (Command palette, Import BibTeX/RIS, Sync, Backup,
+  Settings). Below 360dp/pt the search icon collapses into the
+  overflow. No version subtitle in the bar — it lives in the drawer
+  footer and Settings.
+- **Bottom navigation:** Library / Search / centre ＋ Add (accent
+  circle) / Queue / Settings, 64 + gesture-bar/home-indicator inset.
+- **Drawer:** edge-swipe or ☰, width min(85vw, 320), scrim tap,
+  swipe, ✕ or Back closes. Header is the library switcher
+  (`My Library · local-first`); sections LIBRARY (All Papers,
+  Favorites, Unfiled, Reading Queue, Trash, Duplicates, with counts),
+  COLLECTIONS, SAVED SEARCHES, FEEDS, TAGS, GROUP; footer is
+  Settings + version.
+- **Library:** scope heading + count, Sort `Newest` / `Oldest` /
+  `Year ↓` / `A–Z`, paper cards (title max 2 lines ellipsised,
+  metadata 1 line, tags scroll horizontally, star/status never
+  overlap text). Long-press starts multi-select.
+- **Details:** full-screen inspector — Details/Edit, Star, ABSTRACT,
+  READING, TAGS, RELATED, CITATION, NOTES, ATTACHMENTS, Delete.
+- **Empty first launch:** logo, "Your library is empty", Add by
+  identifier / Import library (BibTeX/RIS) / Set up sync. No example
+  papers ship; the demo library loads only from the explicitly
+  labelled "Load example library (demo)" action in Settings.
+- **Tablet:** ≥600dp/pt a permanent 240 drawer; ≥840dp/pt a details
+  pane beside the list. Same components, no separate design language.
+
+## Responsive rules
+
+- Verify widths 320 / 360 / 390 / 412 / 430dp phones and 600 / 768 /
+  840dp tablet/foldable; font scale 100% / 115% / 130% with no
+  wrapping or clipping of titles, labels or buttons.
+- Safe areas via platform insets only (WindowInsets on Android,
+  safeAreaInsets on iOS): status bar tinted to the bar colour,
+  cutout, gesture/3-button navigation and keyboard. Never hardcode
+  inset heights; no black shade.
+- Touch targets ≥48dp/pt everywhere.
+- Empty states for library, collection, search results, trash, queue.
+- The logo is tinted with the theme's logo stroke — cream on
+  Midnight/Ink, ink on Parchment — visible in every theme.
+
+## Data, delete, backup, themes
+
+- Each phone owns a writable library in app storage and is its only
+  writer (the mobile edition of the single-writer rule): Android a
+  SQLite file (`library.sqlite`, `LocalDb`), iOS a Codable
+  `library.json`. Neither is the desktop `scholara-db` schema and
+  neither pretends to be synced. Delete really moves rows to Trash;
+  restore, permanent delete and empty trash really mutate the store,
+  with confirmation and Undo. Add manually and add-by-identifier
+  (validated locally, saved immediately, no metadata invented) and
+  BibTeX/RIS import (file picker or paste) all write locally.
+  Metadata fetching, group sync, feeds and PDF attachment storage
+  need the desktop core and say so in the UI.
+- **Backup** is one zip: `manifest.json`
+  (`{"format":"scholara-backup","version":1,...}`), the platform
+  library payload (`library.sqlite` on Android, `library.json` on
+  iOS), a `library.json` copy on Android so backups restore across
+  platforms, and `settings.json` (theme choice, custom themes,
+  notes, collections, saved searches). Entries are stored
+  uncompressed so both platforms' readers handle the container.
+  Restore validates the manifest, confirms, and writes a safety copy
+  of the current state before replacing anything.
+- **Custom themes:** Midnight/Parchment/Ink remain, plus user themes
+  edited in-app (name, dark/light, hex + swatches for all 18 roles,
+  live preview, hex validation, contrast warning). Import/export is
+  exactly
+  `{"name":...,"is_dark":bool,"colors":{"app_bg":"#0A1018",...}}`
+  with roles `app_bg, panel_bg, bar_bg, card_bg, card_active_bg,
+  border, text, text_muted, text_faint, accent, tag_bg, tag_text,
+  button_bg, button_hover_bg, code_bg, logo_stroke, logo_badge_bg,
+  on_accent` — the same shape on both platforms.
 
 ## Design tokens
 
-Tokens are copied from `crates/scholara-ui/src/theme.rs`; that file is the
-source of truth. Radii stay small and desktop-like (6–8 px), separators
-are 1 px hairlines in the border colour, and the accent is used sparingly
-(selected card, primary action, active sort/theme).
+Tokens are copied from `crates/scholara-ui/src/theme.rs`; that file is
+the source of truth for the three builtins.
 
 ### Midnight (default, dark)
 
@@ -59,18 +124,8 @@ muted `#B9A58C`, faint `#8A7862`, accent `#D9A441`, tag `#3A2F1C` /
 `#E8C789`, button `#2A231C`, code `#0F0D0B`, logo `#F2E4D4` on
 `#2C241C`, on-accent `#241A08`.
 
-Theme subtitles are the desktop ones: Midnight — "Blue-slate dark theme ·
-matches the app mockup"; Parchment — "Warm paper light theme · the logo
-in ink"; Ink — "Warm dark theme · the logo in cream, gold accent". The
-chosen theme is a per-device preference, like `settings.json` on desktop.
-
-## Data and honesty rules
-
-- Android reads a real `library.sqlite` through the Rust core
-  (`scholara-android` JNI bridge, read-only — the single-writer rule is
-  untouched). iOS currently ships the same seeded example library in a
-  Swift model; wiring it to the Rust core over FFI is tracked as future
-  work in `ios/README.md`.
-- Bundled example records are clearly fake placeholders on both platforms.
-- Actions the mobile core cannot do yet (sync, import, fetching metadata)
-  say so in the UI. Nothing fakes success.
+Theme subtitles are the desktop ones: Midnight — "Blue-slate dark
+theme · matches the app mockup"; Parchment — "Warm paper light theme
+· the logo in ink"; Ink — "Warm dark theme · the logo in cream, gold
+accent". The chosen theme is a per-device preference, like
+`settings.json` on desktop.
